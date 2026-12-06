@@ -23,6 +23,7 @@ import { execCommand } from '../adapters/exec.mjs';
 import {
   computeNextCronRun,
   getZonedParts,
+  isValidTimeZone,
   matchesCron,
   matchTopic,
   parseCron,
@@ -399,14 +400,18 @@ export function createHub({
   // Scheduler helpers
   // -------------------------------------------------------------------------
   function computeNextScheduleRun(s) {
-    if (!s.enabled) return null;
+    if (!s || !s.enabled) return null;
     if (s.maxRuns && s.runCount >= s.maxRuns) return null;
-    if (s.triggerType === 'once') {
-      const ts = Date.parse(s.runAt);
-      return Number.isNaN(ts) ? null : ts;
-    }
-    if (s.triggerType === 'cron') {
-      return computeNextCronRun(s.cron, s.timezone || DEFAULT_TZ, Date.now());
+    try {
+      if (s.triggerType === 'once') {
+        const ts = Date.parse(s.runAt);
+        return Number.isNaN(ts) ? null : ts;
+      }
+      if (s.triggerType === 'cron') {
+        return computeNextCronRun(s.cron, s.timezone || DEFAULT_TZ, Date.now());
+      }
+    } catch {
+      return null;
     }
     return null;
   }
@@ -1461,6 +1466,13 @@ export function createHub({
       }
 
       const timezoneValue = String(params.timezone || DEFAULT_TZ).trim();
+      if (!isValidTimeZone(timezoneValue)) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: `Invalid timeZone "${timezoneValue}" (use an IANA timezone like "America/New_York" or "UTC")`,
+        };
+      }
       let cron = '';
       let runAt = '';
       let eventTopic = '';

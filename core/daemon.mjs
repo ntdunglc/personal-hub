@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAdapter } from '../adapters/index.mjs';
+import { isValidTimeZone } from './cron.mjs';
 import { createHttpHandler } from './http.mjs';
 import { createHub } from './hub.mjs';
 
@@ -129,6 +130,11 @@ try {
   process.stderr.write(`Error: ${err.message}\n`);
   process.exit(2);
 }
+const timezoneOverride = args.timezone ?? process.env.PERSONAL_HUB_TIMEZONE;
+if (timezoneOverride !== undefined && String(timezoneOverride).trim() !== '' && !isValidTimeZone(timezoneOverride)) {
+  process.stderr.write(`Error: Invalid timeZone "${timezoneOverride}" (use an IANA timezone like "America/New_York" or "UTC")\n`);
+  process.exit(2);
+}
 const httpHost = String(args.httpHost || process.env.PERSONAL_HUB_HTTP_HOST || '127.0.0.1').trim() || '127.0.0.1';
 const adapter = createAdapter(args.adapter);
 
@@ -137,7 +143,7 @@ const hub = createHub({
   dataDir,
   defaultDataDir: join(homedir(), '.personal-hub'),
   adapter,
-  timezone: args.timezone,
+  timezone: timezoneOverride ? String(timezoneOverride).trim() : undefined,
   onExit: (code) => {
     try { httpServer?.close(); } catch {}
     process.exit(code);

@@ -938,18 +938,23 @@ function resolveReplyTarget(n) {
   return null;
 }
 
+function updateWakeMessageLabel(target, kind = 'direct') {
+  const clean = String(target || '').trim();
+  if (clean) {
+    const labelTarget = /^[0-9a-f]{8}-/i.test(clean) ? `${clean.slice(0, 8)}…` : `@${clean}`;
+    $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via Personal Hub (${hubState.adapter || 'adapter'}) to ${labelTarget}`;
+  } else {
+    $('#msg-target-label').textContent = `Choose any registered agent (or session ID) to message via Personal Hub (${hubState.adapter || 'adapter'})`;
+  }
+}
+
 function openWakeMessageModal(target = '', title = '', kind = 'direct') {
   const form = $('#form-message');
   form.reset();
   form.elements.target.value = target;
   if (form.elements.kind) form.elements.kind.value = kind || 'direct';
   if (title) form.elements.title.value = title;
-  if (target) {
-    const labelTarget = /^[0-9a-f]{8}-/i.test(target) ? `${target.slice(0, 8)}…` : `@${target}`;
-    $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via Personal Hub (${hubState.adapter || 'adapter'}) to ${labelTarget}`;
-  } else {
-    $('#msg-target-label').textContent = `Send a direct message via Personal Hub (${hubState.adapter || 'adapter'})`;
-  }
+  updateWakeMessageLabel(target, kind);
   $('#dlg-message').showModal();
   if (!target) form.elements.target.focus();
   else form.elements.message.focus();
@@ -1532,7 +1537,11 @@ $('#btn-quota-refresh')?.addEventListener('click', async () => {
     } else {
       hubState.quota = res;
       renderQuota();
-      showToast('Quota refreshed');
+      if (res.supported && Array.isArray(res.buckets) && res.buckets.length > 0) {
+        showToast('Quota refreshed');
+      } else {
+        showToast(res.reason || 'No quota data returned');
+      }
     }
   } catch (err) {
     showToast(`Quota refresh failed: ${err.message}`);
@@ -1579,8 +1588,14 @@ $('#activity-filters').addEventListener('click', (e) => {
 });
 
 $('#btn-open-new-msg').addEventListener('click', () => {
-  const chief = (hubState.agents || []).find((a) => a.name === 'chief-of-staff');
-  openWakeMessageModal(chief ? chief.name : '', '', 'direct');
+  const agents = hubState.agents || [];
+  const chief = agents.find((a) => a.name === 'chief-of-staff');
+  const defaultTarget = chief ? chief.name : (agents[0]?.name || '');
+  openWakeMessageModal(defaultTarget, '', 'direct');
+});
+$('#msg-target-input')?.addEventListener('input', (e) => {
+  const kind = $('#form-message')?.elements?.kind?.value || 'direct';
+  updateWakeMessageLabel(e.target.value, kind);
 });
 
 $('#btn-copy-store').addEventListener('click', () => {
@@ -1686,8 +1701,14 @@ $('#panel-agents').addEventListener('click', async (e) => {
 });
 
 $('#submit-message').addEventListener('click', async () => {
-  const fd = new FormData($('#form-message'));
+  const form = $('#form-message');
+  const fd = new FormData(form);
   const payload = Object.fromEntries(fd.entries());
+  payload.target = String(payload.target || '').trim();
+  if (!payload.target) {
+    form.elements.target?.focus();
+    return showToast('Please choose a recipient agent');
+  }
   payload.from = 'user-ui';
   const res = await postJson('/api/agents/send', payload);
   if (!res.ok) return showToast(`Failed: ${res.delivery?.error || res.error}`);
@@ -1712,7 +1733,11 @@ $('#sched-trigger-type').addEventListener('change', syncScheduleFields);
 $('#sched-action').addEventListener('change', syncScheduleFields);
 
 $('#btn-open-schedule').addEventListener('click', () => {
-  $('#form-schedule').reset();
+  const form = $('#form-schedule');
+  form.reset();
+  if (form.elements.timezone) {
+    form.elements.timezone.value = hubState.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  }
   syncScheduleFields();
   $('#dlg-schedule').showModal();
 });

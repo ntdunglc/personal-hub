@@ -15,7 +15,7 @@ node scripts/test-isolated.mjs
 ```
 
 What `scripts/test-isolated.mjs` verifies:
-- **Syntax**: `node --check` across all 15 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **Syntax**: `node --check` across all 16 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
 - **All 13 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, and `hub_inbox` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
@@ -41,7 +41,7 @@ Open `http://127.0.0.1:3777` in a browser.
 - **Console & network cleanliness**: Zero console errors and zero `404` requests (standalone mode must **not** request `/preload.js`).
 - **Form cancellation**: Opening modals (`+ Register Agent`, `Create Schedule`, `Send Message`, `Emit Event`) and clicking `Cancel` or `✕` closes cleanly even when required fields are empty (`formnovalidate`).
 - **Agent registration & Quick-Switch**: Registering an agent updates the Quick-Switch table and Agents card list immediately.
-- **Email-style Threaded Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab (`?v=13`) grouping related messages into chronological threads (`threadId` / `inReplyTo`, collapsing middle read messages on >3-message threads); sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply stays in-thread, and operational events/schedules/spawns appear under **Logs & Events**.
+- **Email-style Threaded Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab (`?v=18`, bump `?v=N` on UI changes) grouping related messages into chronological threads (`threadId` / `inReplyTo`, collapsing middle read messages on >3-message threads); sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply stays in-thread, and operational events/schedules/spawns appear under **Logs & Events**.
 - **Store / Runtime Inspector**: Store tab displays `Adapter: noop` alongside your temporary `Data Dir` and `IPC Socket`.
 - **Responsive layout**: Verify narrow sidebar/mobile layout (`~320px`) stacks cleanly without horizontal overflow, and desktop width (`>= 760px`) renders the side-by-side Inbox list + Reader split.
 

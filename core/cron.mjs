@@ -70,6 +70,17 @@ export function parseCron(expr) {
   };
 }
 
+export function isValidTimeZone(tz) {
+  const s = String(tz || '').trim();
+  if (!s) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: s });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getZonedParts(date, timeZone = 'America/New_York') {
   const dtf = new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -110,6 +121,7 @@ export function matchesCron(parsed, date, timeZone = 'America/New_York') {
 }
 
 export function computeNextCronRun(expr, timeZone = 'America/New_York', fromMs = Date.now()) {
+  if (!isValidTimeZone(timeZone)) return null;
   let parsed;
   try {
     parsed = parseCron(expr);
@@ -126,7 +138,8 @@ export function computeNextCronRun(expr, timeZone = 'America/New_York', fromMs =
     const d = new Date(cursor);
     const z = getZonedParts(d, timeZone);
     if (!parsed.month.has(z.month)) {
-      cursor += 24 * 60 * 60 * 1000;
+      const minsLeft = (23 - z.hour) * 60 + (60 - z.minute);
+      cursor += Math.max(1, minsLeft) * 60000;
       continue;
     }
     const domOk = parsed.dom.has(z.dom);

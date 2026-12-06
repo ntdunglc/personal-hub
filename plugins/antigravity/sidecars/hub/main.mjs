@@ -4,10 +4,15 @@
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { Response, SidecarApp } from 'sidecar_sdk';
+import { pathToFileURL } from 'node:url';
 import { createAdapter } from '../../../../adapters/index.mjs';
 import { getApiRouteTable, readUiAsset } from '../../../../core/http.mjs';
 import { createHub } from '../../../../core/hub.mjs';
+
+const sdkModule = process.env.PERSONAL_HUB_SIDECAR_SDK
+  ? await import(pathToFileURL(process.env.PERSONAL_HUB_SIDECAR_SDK).href)
+  : await import('sidecar_sdk');
+const { Response, SidecarApp } = sdkModule;
 
 const DEFAULT_AGY_DATA_DIR = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
 const AGY_HEAD_INJECT = '  <script src="/preload.js"></script>';

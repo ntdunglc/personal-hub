@@ -72,7 +72,7 @@ personal-hub/
 
 ### 1. Standalone / Any MCP Host (Claude Desktop, Claude Code, Cursor, Codex, Gemini CLI)
 
-Zero external dependencies — requires only Node.js >= 18. Start the daemon (defaults to `~/.personal-hub` and auto-detects `command` or `noop` adapter):
+Zero external dependencies — requires only Node.js >= 18. Start the daemon (defaults to `~/.personal-hub`; auto-detects `command` if `PERSONAL_HUB_CMD_SPAWN`/`PERSONAL_HUB_CMD_SEND` is set, else `antigravity` if `agentapi` is installed on the host, else `noop` — override anytime with `--adapter=noop|command|antigravity`):
 
 ```bash
 # Quick start with localhost Web UI & REST API on http://127.0.0.1:3777:

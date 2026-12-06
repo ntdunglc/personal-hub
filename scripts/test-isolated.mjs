@@ -55,6 +55,7 @@ for (const file of ALL_JS_FILES) {
 }
 console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} JS/MJS files.`);
 
+const { computeNextCronRun, isValidTimeZone } = await import(pathToFileURL(CORE_CRON_MJS).href);
 const { createHub } = await import(pathToFileURL(CORE_HUB_MJS).href);
 const { createNoopAdapter } = await import(pathToFileURL(ADAPTER_NOOP_MJS).href);
 const { createAntigravityAdapter } = await import(pathToFileURL(ADAPTER_AGY_MJS).href);
@@ -66,48 +67,30 @@ const stateFile = join(tmpDir, 'state.json');
 const agentApiLog = join(tmpDir, 'agentapi-calls.jsonl');
 const failFlagPath = join(tmpDir, 'fail-agentapi.flag');
 
-// Mock sidecar_sdk via Node --import loader hook
-const mockSdkLoader = join(tmpDir, 'mock-sdk-loader.mjs');
+// Node >= 18 compatible mock sidecar_sdk module injected via PERSONAL_HUB_SIDECAR_SDK
+const mockSidecarSdk = join(tmpDir, 'mock-sidecar-sdk.mjs');
 writeFileSync(
-  mockSdkLoader,
-  `import { registerHooks } from 'node:module';
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === 'sidecar_sdk') return { shortCircuit: true, url: 'virtual:sidecar_sdk' };
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === 'virtual:sidecar_sdk') {
-      return {
-        shortCircuit: true,
-        format: 'module',
-        source: \`
-          import { writeFileSync } from 'node:fs';
-          export class Response { constructor(body, opts = {}) { this.body = body; this.opts = opts; } }
-          export class SidecarApp {
-            constructor() { this.pages = {}; this.apis = []; }
-            page(path, fn) { this.pages[path] = fn; }
-            api(path, fn, method = 'GET') { this.apis.push({ path, fn, method }); }
-            async run() {
-              const out = process.env.MOCK_UI_SNAPSHOT_FILE;
-              if (out) {
-                const cssEntry = this.apis.find((a) => a.path === '/styles.css');
-                const cssRes = cssEntry ? await cssEntry.fn() : null;
-                writeFileSync(out, JSON.stringify({
-                  indexHtml: this.pages['/'] ? await this.pages['/']() : '',
-                  appJs: this.pages['/app.js'] ? await this.pages['/app.js']() : '',
-                  stylesCss: cssRes?.body || '',
-                  apiRoutes: this.apis.map((a) => a.method + ' ' + a.path),
-                }));
-              }
-            }
-          }
-        \`,
-      };
+  mockSidecarSdk,
+  `import { writeFileSync } from 'node:fs';
+export class Response { constructor(body, opts = {}) { this.body = body; this.opts = opts; } }
+export class SidecarApp {
+  constructor() { this.pages = {}; this.apis = []; }
+  page(path, fn) { this.pages[path] = fn; }
+  api(path, fn, method = 'GET') { this.apis.push({ path, fn, method }); }
+  async run() {
+    const out = process.env.MOCK_UI_SNAPSHOT_FILE;
+    if (out) {
+      const cssEntry = this.apis.find((a) => a.path === '/styles.css');
+      const cssRes = cssEntry ? await cssEntry.fn() : null;
+      writeFileSync(out, JSON.stringify({
+        indexHtml: this.pages['/'] ? await this.pages['/']() : '',
+        appJs: this.pages['/app.js'] ? await this.pages['/app.js']() : '',
+        stylesCss: cssRes?.body || '',
+        apiRoutes: this.apis.map((a) => a.method + ' ' + a.path),
+      }));
     }
-    return nextLoad(url, context);
-  },
-});
+  }
+}
 `
 );
 
@@ -249,11 +232,12 @@ try {
   // 2. Boot isolated sidecar daemon
   sidecar = spawn(
     process.execPath,
-    ['--import', pathToFileURL(mockSdkLoader).href, MAIN_MJS],
+    [MAIN_MJS],
     {
       env: {
         ...process.env,
         PERSONAL_HUB_DATA_DIR: tmpDir,
+        PERSONAL_HUB_SIDECAR_SDK: mockSidecarSdk,
         ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -594,11 +578,12 @@ try {
   // Boot sidecar2 against seeded state and trigger deterministic tick
   sidecar = spawn(
     process.execPath,
-    ['--import', pathToFileURL(mockSdkLoader).href, MAIN_MJS],
+    [MAIN_MJS],
     {
       env: {
         ...process.env,
         PERSONAL_HUB_DATA_DIR: tmpDir,
+        PERSONAL_HUB_SIDECAR_SDK: mockSidecarSdk,
         ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
         PERSONAL_HUB_RETRY_DELAYS_MS: '120,120,120',
       },
@@ -1013,17 +998,20 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=17') && uiHtml.includes('/app.js?v=17'));
+      assert.ok(uiHtml.includes('/styles.css?v=18') && uiHtml.includes('/app.js?v=18'));
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
       assert.ok(uiHtml.includes('<link rel="icon"'), 'Inline SVG favicon should be present in index.html');
       assert.ok(uiHtml.includes('id="model-presets"'), 'Schedule modal should use model-presets datalist');
       assert.ok(!uiHtml.includes('name="conversationId" required'), 'Register modal conversationId input should be optional');
+      assert.ok(uiHtml.includes('id="msg-target-input"'), 'New Message modal must have a visible recipient input');
+      assert.ok(!uiHtml.includes('<input type="hidden" name="target">'), 'New Message modal must not use a hidden target input');
+      assert.ok(uiHtml.includes('<code>personal_hub_mcp</code>') && !uiHtml.includes('`personal_hub_mcp`'), 'Store card must use <code> instead of literal backticks');
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=17`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=18`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1037,7 +1025,7 @@ try {
           uiJsText.includes('data-quick-reply-target')
       );
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=17`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=18`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1450,6 +1438,64 @@ try {
       assert.equal(invalidRegAs.ok, true);
       assert.match(String(invalidRegAs.registrationError || ''), /registerAs must be an object/i);
 
+      // Invalid timezone in createSchedule must return HTTP 400 and leave /api/state & hub_schedule_list healthy
+      {
+        const badTzRes = await fetch(`${noopHttpUrl}/api/schedules/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Bad Timezone Job',
+            triggerType: 'cron',
+            cron: '0 9 * * *',
+            timezone: 'Mars/Olympus_Mons',
+            action: 'notify_user',
+            prompt: 'Should be rejected cleanly',
+          }),
+        });
+        assert.equal(badTzRes.status, 400, 'Invalid timezone must return HTTP 400');
+        const badTzJson = await badTzRes.json();
+        assert.equal(badTzJson.ok, false);
+        assert.match(String(badTzJson.error || ''), /Invalid timeZone/i);
+
+        const stateAfterBadTz = await fetch(`${noopHttpUrl}/api/state`);
+        assert.equal(stateAfterBadTz.status, 200, '/api/state must remain 200 after rejected timezone');
+        const listAfterBadTz = await noopMcp.callTool('hub_schedule_list');
+        assert.equal(listAfterBadTz.data.ok, true);
+        assert.ok(!listAfterBadTz.data.schedules.some((s) => s.name === 'Bad Timezone Job'));
+      }
+
+      // Cron month fast-forward regression test: Jan 31 15:00 EST -> Feb 1 09:00 EST (2026, not 2027!)
+      {
+        assert.equal(isValidTimeZone('America/New_York'), true);
+        assert.equal(isValidTimeZone('Mars/Olympus_Mons'), false);
+        const feb1Next = computeNextCronRun(
+          '0 9 1 2 *',
+          'America/New_York',
+          Date.parse('2026-01-31T15:00:00-05:00')
+        );
+        assert.equal(
+          new Date(feb1Next).toISOString(),
+          '2026-02-01T14:00:00.000Z',
+          'computeNextCronRun must reset to 00:00 when advancing across non-matching months'
+        );
+        assert.equal(computeNextCronRun('0 9 * * *', 'Mars/Olympus_Mons'), null);
+      }
+
+      // >2MB POST body must return clean HTTP 413 without ECONNRESET and keep daemon healthy
+      {
+        const oversizedBody = JSON.stringify({ name: 'big', description: 'x'.repeat(2 * 1024 * 1024 + 1024) });
+        const bigRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: oversizedBody,
+        });
+        assert.equal(bigRes.status, 413, 'Oversized POST (>2MiB) must return clean HTTP 413');
+        const bigJson = await bigRes.json();
+        assert.equal(bigJson.ok, false);
+        const healthAfterBig = await fetch(`${noopHttpUrl}/health`);
+        assert.equal(healthAfterBig.status, 200, 'Daemon must stay healthy after 413');
+      }
+
       const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
       assert.equal(apiStateRes.status, 200);
       const apiState = await apiStateRes.json();
@@ -1782,11 +1828,12 @@ if (op === 'spawn') {
   const agyUiSnapshot = join(tmpDir, 'agy-ui-snapshot.json');
   const symSidecar = spawn(
     process.execPath,
-    ['--import', pathToFileURL(mockSdkLoader).href, join(linkedPluginDir, 'sidecars', 'hub', 'main.mjs')],
+    [join(linkedPluginDir, 'sidecars', 'hub', 'main.mjs')],
     {
       env: {
         ...process.env,
         PERSONAL_HUB_DATA_DIR: symDataDir,
+        PERSONAL_HUB_SIDECAR_SDK: mockSidecarSdk,
         ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
         MOCK_UI_SNAPSHOT_FILE: agyUiSnapshot,
       },

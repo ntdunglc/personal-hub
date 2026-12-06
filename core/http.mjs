@@ -81,20 +81,36 @@ export function readUiAsset(name, { uiDir = DEFAULT_UI_DIR, headInject = '' } = 
   return content;
 }
 
+const MAX_DRAIN_BYTES = 16 * 1024 * 1024;
+
 function readJsonBody(req, { requireJsonContentType = false } = {}) {
   return new Promise((resolvePromise, reject) => {
+    const contentLen = Number(req.headers?.['content-length'] || 0);
     let bytes = 0;
+    let tooLarge = Number.isFinite(contentLen) && contentLen > MAX_BODY_BYTES;
     const chunks = [];
     req.on('data', (chunk) => {
       bytes += chunk.length;
       if (bytes > MAX_BODY_BYTES) {
-        req.destroy();
-        reject(new Error('Request body too large'));
+        tooLarge = true;
+        chunks.length = 0;
+        if (bytes > MAX_DRAIN_BYTES) {
+          req.destroy();
+          const err = new Error('Payload Too Large (max 2 MiB)');
+          err.statusCode = 413;
+          reject(err);
+        }
         return;
       }
-      chunks.push(chunk);
+      if (!tooLarge) chunks.push(chunk);
     });
     req.on('end', () => {
+      if (tooLarge) {
+        const err = new Error('Payload Too Large (max 2 MiB)');
+        err.statusCode = 413;
+        reject(err);
+        return;
+      }
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
         resolvePromise({});
@@ -109,7 +125,9 @@ function readJsonBody(req, { requireJsonContentType = false } = {}) {
       try {
         resolvePromise(JSON.parse(raw));
       } catch {
-        reject(new Error('Invalid JSON request body'));
+        const err = new Error('Invalid JSON request body');
+        err.statusCode = 400;
+        reject(err);
       }
     });
     req.on('error', reject);
@@ -197,11 +215,23 @@ export function createHttpHandler(hub, { uiDir = DEFAULT_UI_DIR, headInject = ''
       try {
         const body = method === 'POST' ? await readJsonBody(req, { requireJsonContentType: true }) : {};
         const result = await handler(body);
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify(result));
+        const status =
+          result && result.ok === false && Number.isInteger(result.statusCode)
+            ? result.statusCode
+            : 200;
+        if (result && Object.prototype.hasOwnProperty.call(result, 'statusCode')) {
+          const { statusCode: _omit, ...cleanResult } = result;
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(cleanResult));
+        } else {
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(result));
+        }
       } catch (err) {
         const status = err?.statusCode || (/too large|Invalid JSON/i.test(String(err?.message)) ? 400 : 500);
-        res.writeHead(status, { 'Content-Type': 'application/json' });
+        const headers = { 'Content-Type': 'application/json' };
+        if (status === 413) headers.Connection = 'close';
+        res.writeHead(status, headers);
         res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
       }
       return;
