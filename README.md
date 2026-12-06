@@ -1,25 +1,41 @@
 # Personal Hub
 
-An always-on, runtime-agnostic personal agent hub: persistent cron/one-shot/event scheduling, native user & agent-to-agent notifications, standalone session spawning (`hub_spawn_session`), linked session handoffs (`hub_handoff_agent`), 3-tier org hierarchy, and pluggable runtime adapters — packaged with both a standalone Node.js daemon (`core/daemon.mjs`) and a thin Antigravity plugin + Aux-Pane Web UI wrapper.
+An always-on, runtime-agnostic personal agent hub structured as a clean multi-host monorepo: persistent cron/one-shot/event scheduling, native user & agent-to-agent notifications, standalone session spawning (`hub_spawn_session`), linked session handoffs (`hub_handoff_agent`), 3-tier org hierarchy, and pluggable runtime adapters — with **all Antigravity-specific files cleanly encapsulated under `plugins/antigravity/`** alongside room for future host plugins (`plugins/codex/`, `plugins/claude-code/`, etc.).
 
-## Architecture
+## Repository Layout
 
-- **`core/` (100% Runtime-Agnostic, Zero Host Dependencies)**:
-  - `core/hub.mjs`: Shared Personal Hub engine (`createHub`) managing atomic `state.json` persistence, 15s scheduler loop (missed-cron `catchUp` + bounded wake-retry), 3-tier agent registry (`chief-of-staff` → `long-running` → `worker`), linked `handoffHistory`, `hub_spawn_session`, pub/sub events, and owner-only Unix domain socket IPC (`hub.sock`).
-  - `core/cron.mjs`: Zero-dependency 5-field cron parser (with IANA timezones) and wildcard topic matcher.
-  - `core/daemon.mjs`: Standalone daemon (`node core/daemon.mjs`, optional `--data-dir=...`, `--adapter=...`, `--http-port=...`) requiring zero `sidecar_sdk`.
-- **`adapters/` (Pluggable Session Runtimes)**:
-  - `adapters/antigravity.mjs`: Invokes Antigravity's `agentapi` CLI (`new-conversation`, `send-message`, `get-conversation-metadata`).
-  - `adapters/command.mjs`: Shell-free command template adapter driven by `PERSONAL_HUB_CMD_SPAWN`, `PERSONAL_HUB_CMD_SEND`, and `PERSONAL_HUB_CMD_META` (using safe `execCommand` tokenization + `HUB_*` env vars and `{{PLACEHOLDER}}` argv tokens, ideal for Claude Code, Codex, Gemini CLI, OpenCode, or custom scripts).
-  - `adapters/noop.mjs`: In-memory/no-op adapter for headless MCP hosts or notification/registry-only usage.
-  - `adapters/index.mjs`: `createAdapter(name)` supporting `PERSONAL_HUB_ADAPTER` or auto-detection (`antigravity` → `command` → `noop`).
-- **`mcp/server.mjs` (13-Tool Zero-Dependency Stdio MCP Server)**:
-  - Works with any MCP host; supports both `sessionId` and `conversationId` aliases, `PERSONAL_HUB_SESSION_ID` / `PERSONAL_HUB_PROJECT_ID` (and Antigravity env vars), automatic `PERSONAL_HUB_DATA_DIR` detection, and offline read fallback.
-- **`skills/` (5 Portable Runtime-Agnostic Skills)**:
-  - `personal-hub`, `chief-of-staff`, `long-running-agent`, `agent-home`, `handoff`.
-- **Thin Antigravity Plugin Wrapper (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `sidecars/hub/`)**:
-  - `sidecars/hub/main.mjs`: Mounts the Aux-Pane Web UI (`sidecar://personal-hub/hub/`) on `SidecarApp` and delegates all Hub engine work to `core/hub.mjs` + `adapters/antigravity.mjs`.
-  - `rules/AGENTS.md`: Antigravity-specific rules (Aux-Pane pill link, same-session scheduling preference, `hub_spawn_session` over `invoke_subagent`, AGY default paths/env mapping).
+```text
+personal-hub/
+├── core/                      # 100% runtime-agnostic Hub engine, cron parser, standalone daemon
+│   ├── hub.mjs                # createHub() engine, registry, scheduler, IPC, ops.spawnSession
+│   ├── cron.mjs               # Zero-dependency 5-field cron & wildcard topic matcher
+│   └── daemon.mjs             # Standalone Node.js daemon (zero sidecar_sdk dependency)
+├── adapters/                  # Pluggable runtime adapters
+│   ├── antigravity.mjs        # Antigravity CLI adapter (new-conversation, send-message, metadata)
+│   ├── command.mjs            # Shell-free PERSONAL_HUB_CMD_* adapter (Claude Code, Codex, Gemini CLI, etc.)
+│   ├── noop.mjs               # In-memory / no-op adapter for headless hosts
+│   ├── exec.mjs               # Safe spawn helper (shell: false)
+│   └── index.mjs              # createAdapter() resolver & auto-detection
+├── mcp/
+│   └── server.mjs             # Zero-dependency 13-tool stdio JSON-RPC 2.0 MCP server
+├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
+│   ├── personal-hub/SKILL.md
+│   ├── chief-of-staff/SKILL.md
+│   ├── long-running-agent/SKILL.md
+│   ├── agent-home/SKILL.md
+│   └── handoff/SKILL.md
+├── plugins/
+│   └── antigravity/           # Encapsulated Antigravity plugin (only AGY-specific files live here)
+│       ├── plugin.json
+│       ├── mcp_config.json
+│       ├── mcp/server.mjs     # 1-line shim pointing to ../../../mcp/server.mjs
+│       ├── rules/AGENTS.md    # Always-on Antigravity rules (plain markdown)
+│       ├── assets/logo.svg
+│       ├── skills -> ../../skills
+│       └── sidecars/hub/      # SidecarApp wrapper + Aux-Pane Web UI (index.html, app.js, styles.css)
+└── scripts/
+    └── test-isolated.mjs      # Zero-dependency isolated E2E, symlink, & portability test harness
+```
 
 ## Key Features
 
@@ -65,23 +81,22 @@ PERSONAL_HUB_CMD_SEND='["/path/to/send-message.sh", "{{SESSION_ID}}"]' \
 node core/daemon.mjs --data-dir="$HOME/.personal-hub"
 ```
 
-Then register `mcp/server.mjs` in your MCP client config (pointing `PERSONAL_HUB_DATA_DIR` if customized, and optionally copying `skills/*` into your agent's skills directory). Commands invoked by `adapters/command.mjs` receive context both via `HUB_SESSION_ID`, `HUB_TITLE`, `HUB_MODEL`, `HUB_PROMPT`, and `HUB_MESSAGE` env vars and safe `execFile` argv placeholders (`{{SESSION_ID}}`, `{{PROMPT}}`, `{{MESSAGE}}`, `{{TITLE}}`, `{{MODEL}}`, `{{PROFILE}}`) — never passed through `/bin/sh`.
+Then point your MCP host at `node /path/to/personal-hub/mcp/server.mjs` and copy or symlink `skills/*` into your agent's skills folder. Commands invoked by `adapters/command.mjs` receive context via `HUB_SESSION_ID`, `HUB_TITLE`, `HUB_MODEL`, `HUB_PROMPT`, and `HUB_MESSAGE` env vars and safe `execFile` argv placeholders (`{{SESSION_ID}}`, `{{PROMPT}}`, `{{MESSAGE}}`, `{{TITLE}}`, `{{MODEL}}`, `{{PROFILE}}`) — never passed through `/bin/sh`.
 
 ### 2. Antigravity Plugin Installation
 
-Install via the Antigravity CLI or clone into `~/.gemini/config/plugins/personal-hub`:
+Clone this repo into your workspace and symlink (or copy) `plugins/antigravity/` into Antigravity's plugins folder:
 
 ```bash
-agy plugin install <repo-url>
-# or manually:
-git clone <repo-url> ~/.gemini/config/plugins/personal-hub
+git clone <repo-url> ~/workspace/personal-hub
+ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the sidecar wrapper (`sidecars/hub/main.mjs`) runs with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, and loads `rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, exposes the 13 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (tests `core/daemon.mjs` with `noop` & `command` adapters, the thin AGY `sidecars/hub/main.mjs` wrapper, all 13 MCP tools, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-cron `catchUp` + retry backoff, `offlineFallback`, and skill portability):
+Run the zero-dependency isolated test suite (verifies all 14 JS/MJS files, `core/daemon.mjs` with `noop` & `command` adapters, `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin dir, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, `offlineFallback`, and zero host-specific strings across `skills/`):
 
 ```bash
 npm test
@@ -89,7 +104,7 @@ npm test
 node scripts/test-isolated.mjs
 ```
 
-Always pass `npm test` and PII/portability checks before reloading the live sidecar via `{ "op": "reload" }` over `~/.gemini/antigravity/personal-hub/hub.sock`.
+Always pass `npm test` and PII/portability checks before reloading the live Antigravity sidecar via `{ "op": "reload" }` over `~/.gemini/antigravity/personal-hub/hub.sock`.
 
 ## Requirements
 

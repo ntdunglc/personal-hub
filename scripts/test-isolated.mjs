@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,9 +21,10 @@ const ADAPTER_AGY_MJS = join(ROOT, 'adapters', 'antigravity.mjs');
 const ADAPTER_CMD_MJS = join(ROOT, 'adapters', 'command.mjs');
 const ADAPTER_NOOP_MJS = join(ROOT, 'adapters', 'noop.mjs');
 const ADAPTER_INDEX_MJS = join(ROOT, 'adapters', 'index.mjs');
-const MAIN_MJS = join(ROOT, 'sidecars', 'hub', 'main.mjs');
-const APP_JS = join(ROOT, 'sidecars', 'hub', 'app.js');
-const CRON_MJS = join(ROOT, 'sidecars', 'hub', 'cron.mjs');
+const MAIN_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'main.mjs');
+const APP_JS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'app.js');
+const CRON_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'cron.mjs');
+const AGY_MCP_MJS = join(ROOT, 'plugins', 'antigravity', 'mcp', 'server.mjs');
 const MCP_MJS = join(ROOT, 'mcp', 'server.mjs');
 const SELF_TEST_MJS = join(ROOT, 'scripts', 'test-isolated.mjs');
 
@@ -39,6 +40,7 @@ const ALL_JS_FILES = [
   MAIN_MJS,
   APP_JS,
   CRON_MJS,
+  AGY_MCP_MJS,
   MCP_MJS,
   SELF_TEST_MJS,
 ];
@@ -133,8 +135,8 @@ function rpc(op, params = {}) {
   return rpcOnSocket(sockPath, op, params);
 }
 
-function createMcpClient(envOverrides = {}, dataDirOverride = tmpDir) {
-  const child = spawn(process.execPath, [MCP_MJS], {
+function createMcpClient(envOverrides = {}, dataDirOverride = tmpDir, serverScript = MCP_MJS) {
+  const child = spawn(process.execPath, [serverScript], {
     env: {
       ...process.env,
       PERSONAL_HUB_DATA_DIR: dataDirOverride,
@@ -1051,6 +1053,46 @@ if (op === 'spawn') {
     assert.equal(match, null, `Skill ${skillName}/SKILL.md contains host-specific string: ${match?.[0]}`);
   }
   console.log('[test-isolated] Portability verified for all 5 skills.');
+
+  // 21. Symlinked plugins/antigravity invocation test (sidecar main.mjs, MCP shim, and skills symlink)
+  const linkedPluginDir = join(tmpDir, 'linked-agy-plugin');
+  symlinkSync(join(ROOT, 'plugins', 'antigravity'), linkedPluginDir, 'dir');
+  for (const skillName of ['personal-hub', 'chief-of-staff', 'long-running-agent', 'agent-home', 'handoff']) {
+    const linkedSkillPath = join(linkedPluginDir, 'skills', skillName, 'SKILL.md');
+    assert.ok(existsSync(linkedSkillPath), `Linked skill missing: ${skillName}`);
+  }
+
+  const symDataDir = join(tmpDir, 'sym-agy-data');
+  const symSock = join(symDataDir, 'hub.sock');
+  const symSidecar = spawn(
+    process.execPath,
+    ['--import', pathToFileURL(mockSdkLoader).href, join(linkedPluginDir, 'sidecars', 'hub', 'main.mjs')],
+    {
+      env: {
+        ...process.env,
+        PERSONAL_HUB_DATA_DIR: symDataDir,
+        ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  try {
+    for (let i = 0; i < 60 && !existsSync(symSock); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(existsSync(symSock), 'Symlinked AGY sidecar hub.sock did not appear');
+    const symMcp = createMcpClient({}, symDataDir, join(linkedPluginDir, 'mcp', 'server.mjs'));
+    try {
+      const symStatus = await symMcp.callTool('hub_status');
+      assert.equal(symStatus.data.ok, true);
+      assert.equal(symStatus.data.adapter, 'antigravity');
+      assert.equal(symStatus.data.dataDir, symDataDir);
+    } finally {
+      await symMcp.close();
+    }
+  } finally {
+    if (symSidecar.exitCode === null) symSidecar.kill('SIGTERM');
+  }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
 } finally {

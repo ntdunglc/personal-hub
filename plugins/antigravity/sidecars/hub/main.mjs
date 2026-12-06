@@ -7,8 +7,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { createAdapter } from '../../adapters/index.mjs';
-import { createHub } from '../../core/hub.mjs';
+import { createAdapter } from '../../../../adapters/index.mjs';
+import { createHub } from '../../../../core/hub.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_AGY_DATA_DIR = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
