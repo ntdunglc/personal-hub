@@ -161,7 +161,7 @@ function render() {
 function formatAgentType(t) {
   if (t === 'chief-of-staff') return { label: '★ Chief of Staff', shortLabel: 'chief', cls: 'type-cos', rank: 0 };
   if (t === 'worker') return { label: '⚙ Worker', shortLabel: 'worker', cls: '', rank: 2 };
-  return { label: '● Long-Running', shortLabel: 'long-running', cls: 'accent', rank: 1 };
+  return { label: '● Lead', shortLabel: 'lead', cls: 'accent', rank: 1 };
 }
 
 function agentStatusClass(effectiveStatus) {
@@ -186,7 +186,7 @@ function renderQuickSwitchTable(list) {
   }
   const sorted = sortAgentsByHierarchy(list);
   const rows = sorted.map((a) => {
-    const aType = a.agentType || 'long-running';
+    const aType = a.agentType || 'lead';
     const typeMeta = formatAgentType(aType);
     const stClass = agentStatusClass(a.effectiveStatus);
     const gen = Number(a.generation) || 1;
@@ -226,7 +226,7 @@ function renderQuickSwitchTable(list) {
         <thead>
           <tr>
             <th>Agent</th>
-            <th>Tier</th>
+            <th>Role</th>
             <th class="col-reports-to">Reports To</th>
             <th>Actions</th>
           </tr>
@@ -239,9 +239,9 @@ function renderQuickSwitchTable(list) {
 function renderAgents() {
   const q = agentQuery.trim().toLowerCase();
   const list = (hubState.agents || []).filter((a) => {
-    const aType = a.agentType || 'long-running';
+    const aType = a.agentType || 'lead';
     if (agentFilter === 'online' && !['online', 'idle', 'busy'].includes(a.effectiveStatus)) return false;
-    if (['chief-of-staff', 'long-running', 'worker'].includes(agentFilter) && aType !== agentFilter) return false;
+    if (['chief-of-staff', 'lead', 'worker'].includes(agentFilter) && aType !== agentFilter) return false;
     if (q) {
       const hay = [
         a.name, a.displayName, aType, a.reportsTo, a.role, a.description,
@@ -260,7 +260,7 @@ function renderAgents() {
     return;
   }
   $('#agents-list').innerHTML = list.map((a) => {
-    const aType = a.agentType || 'long-running';
+    const aType = a.agentType || 'lead';
     const typeMeta = formatAgentType(aType);
     const stClass = agentStatusClass(a.effectiveStatus);
     const directReports = Array.isArray(a.directReports) ? a.directReports : [];
@@ -718,14 +718,14 @@ $('#btn-copy-store').addEventListener('click', () => {
 function openRegisterModal(agent = null) {
   const form = $('#form-register');
   form.reset();
-  form.elements.agentType.value = 'long-running';
+  form.elements.agentType.value = 'lead';
   form.elements.discoverable.checked = true;
-  $('#dlg-register-title').textContent = agent ? `Edit Agent @${agent.name}` : 'Register Long-Running Agent';
+  $('#dlg-register-title').textContent = agent ? `Edit Agent @${agent.name}` : 'Register Agent';
   if (agent) {
     form.elements.name.value = agent.name || '';
     form.elements.status.value = agent.status || 'online';
     form.elements.conversationId.value = agent.conversationId || '';
-    form.elements.agentType.value = agent.agentType || 'long-running';
+    form.elements.agentType.value = agent.agentType || 'lead';
     form.elements.reportsTo.value = agent.reportsTo || '';
     form.elements.role.value = agent.role || '';
     form.elements.ttlMinutes.value = agent.ttlMinutes ?? 120;

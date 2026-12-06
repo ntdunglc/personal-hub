@@ -52,11 +52,11 @@ Before cutting over, audit **every owned resource** so nothing is left dangling:
 [Session Handoff from <agent-name-or-id> (<old-session-id>)]
 
 You are taking over as the standalone session for: **<Role / Domain Name>**.
-Read the `agent-home` skill (and `long-running-agent` or `chief-of-staff` if applicable).
+Read the `agent-home` skill (and `team-lead` or `chief-of-staff` if applicable).
 
-## 1. Identity & Chain of Command
+## 1. Identity & Reporting Line
 - Retiring session ID (`oldSessionId`): `<old-session-id>`
-- Registered Hub name: `<agent-name>` (type: `<chief-of-staff | long-running | worker>`)
+- Registered Hub name: `<agent-name>` (type: `<chief-of-staff | lead | worker>`)
 - Durable Home Folder (`homeDir`): `<homeDir path>` (or `"None"` for stateless workers)
 - Reports to: `<manager-name>` (`<manager-session-id>`)
 - Workspace: `<workspace-path>`

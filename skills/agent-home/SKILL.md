@@ -4,7 +4,7 @@ description: >-
   Canonical specification and operating guide for Durable Agent Home Folders
   (homeDir) in Personal Hub. Use when initializing, reading, updating, auditing,
   or handing off persistent memory and operating files for chief-of-staff,
-  long-running agents, or recurring worker agents.
+  domain leads, or recurring worker agents.
 ---
 
 # Durable Agent Home Folder (`homeDir`)
@@ -29,8 +29,7 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 
 - **`mandate.md`**: The agent's **job, mission, and purpose** — owned
   deliverables, success criteria, in-scope vs. out-of-scope boundaries, and
-  reporting line (`chief-of-staff` and `long-running`; added when a worker is
-  promoted).
+  reporting line (`chief-of-staff` and `lead`; added when a worker is promoted).
 - **`rules.md`**: Standing operating rules, **user-specific preferences**,
   guardrails, governance constraints, and pre-authorized actions (learned and
   evolved over time as the user gives feedback).
@@ -47,13 +46,13 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 
 ---
 
-## 2. Layout by Agent Tier
+## 2. Layout by Team Role
 
-| Agent Tier (`agentType`) | `homeDir` Behavior | Required / Recommended Files |
+| Team Role (`agentType`) | `homeDir` Behavior | Required / Recommended Files |
 | :--- | :--- | :--- |
 | **`chief-of-staff`** | Auto-defaulted to `<DATA_DIR>/agents/chief-of-staff/` | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
-| **`long-running`** | Auto-defaulted to `<DATA_DIR>/agents/<name>/` (unless custom `homeDir` passed) | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
-| **Recurring / domain `worker`** | Optional opt-in (pass `homeDir` explicitly on `hub_register_agent`) | Lightweight layout: `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`. No `mandate.md` required until promoted to `long-running` |
+| **`lead`** | Auto-defaulted to `<DATA_DIR>/agents/<name>/` (unless custom `homeDir` passed) | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
+| **Recurring / domain `worker`** | Optional opt-in (pass `homeDir` explicitly on `hub_register_agent`) | Lightweight layout: `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`. No `mandate.md` required until promoted to `lead` |
 | **One-off `worker`** | Folderless (`homeDir: ""`) | None — self-contained in task brief |
 
 ---
@@ -73,7 +72,7 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 1. **Read on startup or wake**: Read `mandate.md` (if applicable), `rules.md`,
    `state.json`, and `handoff.md` (if present) before taking action.
 2. **Initialize on onboarding**: Create `mandate.md` (for `chief-of-staff` /
-   `long-running`), `rules.md`, and `state.json` when onboarded or promoted.
+   `lead`), `rules.md`, and `state.json` when onboarded or promoted.
 3. **Update concisely after meaningful runs**: Persist user feedback and new
    guardrails into `rules.md`, updated cursors/IDs/paths into `state.json`, and
    key discoveries into `notes.md` (or `docs/`).

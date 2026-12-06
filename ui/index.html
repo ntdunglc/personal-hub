@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
-  <link rel="stylesheet" href="/styles.css?v=10">
+  <link rel="stylesheet" href="/styles.css?v=11">
 </head>
 <body>
   <header class="topbar">
@@ -47,7 +47,7 @@
           <div class="filter-pills" id="agent-filters" role="group" aria-label="Filter agents by type or status">
             <button type="button" class="pill" data-afilter="all" aria-pressed="true">All</button>
             <button type="button" class="pill" data-afilter="chief-of-staff" aria-pressed="false">Chief of Staff</button>
-            <button type="button" class="pill" data-afilter="long-running" aria-pressed="false">Long-Running</button>
+            <button type="button" class="pill" data-afilter="lead" aria-pressed="false">Leads</button>
             <button type="button" class="pill" data-afilter="worker" aria-pressed="false">Workers</button>
             <button type="button" class="pill" data-afilter="online" aria-pressed="false">Online</button>
           </div>
@@ -147,11 +147,11 @@
     </div>
   </div>
 
-  <!-- MODAL: Register / Edit Long-Running Agent -->
+  <!-- MODAL: Register / Edit Agent -->
   <dialog id="dlg-register" closedby="any" aria-labelledby="dlg-register-title">
     <form method="dialog" id="form-register" class="dlg-form">
       <div class="dlg-head">
-        <h2 id="dlg-register-title">Register Long-Running Agent</h2>
+        <h2 id="dlg-register-title">Register Agent</h2>
         <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
@@ -170,7 +170,7 @@
         <div class="grid-2">
           <label>Agent Type
             <select name="agentType">
-              <option value="long-running">long-running</option>
+              <option value="lead">lead</option>
               <option value="chief-of-staff">chief-of-staff</option>
               <option value="worker">worker</option>
             </select>
@@ -284,7 +284,7 @@
         <datalist id="agent-names-datalist"></datalist>
 
         <div class="grid-2">
-          <label id="row-model">Model Tier
+          <label id="row-model">Model
             <select name="model">
               <option value="flash">flash</option>
               <option value="pro">pro</option>
@@ -377,6 +377,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=10"></script>
+  <script src="/app.js?v=11"></script>
 </body>
 </html>

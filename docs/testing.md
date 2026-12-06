@@ -19,7 +19,7 @@ What `scripts/test-isolated.mjs` verifies:
 - **All 13 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, and `hub_inbox` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
-- **Registry, Lineage & Security**: 3-tier org hierarchy enforcement (`chief-of-staff` → `long-running` → `worker`), `homeDir` containment & legacy normalization, linked `handoffHistory` cutovers, offline state fallback, macOS 104-byte socket path guard, and programmatic zero-host-string portability assertions across `skills/` and `ui/`.
+- **Registry, Lineage & Security**: Team depth validation (`chief-of-staff` → `lead` → `worker`), legacy `state.json` migration, `homeDir` containment & normalization, linked `handoffHistory` cutovers, offline state fallback, macOS 104-byte socket path guard, and programmatic zero-host-string portability assertions across `skills/` and `ui/`.
 
 ---
 
@@ -60,7 +60,7 @@ Beyond automated assertions, periodically audit real-world visual UX and multi-a
 
 ### Visual & UX Quality
 - **Scannability**: Agent status badges (`online`, `idle`, `busy`, `stale`, `offline`), `Gen N` handoff indicators, and schedule statuses are legible at a glance.
-- **Hierarchy clarity**: Reporting lines (`chief-of-staff` → `long-running` → `worker`) and `directReports` counts stand out clearly in Quick-Switch and agent cards.
+- **Role clarity**: Team roles (`chief-of-staff` · `lead` · `worker`), reporting links, and `directReports` counts stand out clearly in Quick-Switch and agent cards.
 - **Inbox ergonomics**: Messages read like a clean email client (clear sender, `kind` badge, subject, snippet preview, timestamp, and crisp action buttons).
 - **Theme spacing & contrast**: Text contrast, borders, focus rings, and padding hold up comfortably in both **dark** and **light** color schemes across standalone browsers and host Aux-Pane views.
 - **Responsive ergonomics & modal flow**: Clean transitions between `~320–390px` narrow panes and `1280px+` wide viewports; dialogs dismiss effortlessly with `Cancel`, `✕`, or `Esc`.

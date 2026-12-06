@@ -1,6 +1,6 @@
 # Personal Hub — Antigravity Runtime Bindings
 
-Follow these Antigravity-specific rules alongside the portable `personal-hub`, `chief-of-staff`, `long-running-agent`, `agent-home`, and `handoff` skills:
+Follow these Antigravity-specific rules alongside the portable `personal-hub`, `chief-of-staff`, `team-lead`, `agent-home`, and `handoff` skills:
 
 ## 1. UI Panel Shortcut
 - Always include `[Personal Hub](sidecar://personal-hub/hub/)` in your reply whenever creating, updating, or auditing Personal Hub schedules, agent registrations, spawns, or handoffs so the user can open the Aux-Pane dashboard in one click.
@@ -13,7 +13,7 @@ Follow these Antigravity-specific rules alongside the portable `personal-hub`, `
 - **Do NOT create standalone Antigravity new-session schedule sidecars** unless the user explicitly asks for an independent new-conversation automation.
 
 ## 3. Standalone Session Spawning (No `invoke_subagent`)
-- Never use `invoke_subagent` for `long-running` domain leads or standalone `worker` agents.
+- Never use `invoke_subagent` for domain `lead` sessions or standalone `worker` agents.
 - Always launch standalone sessions via **`hub_spawn_session`** (which invokes Antigravity's `antigravity` runtime adapter / `agentapi` under the hood) instead of `invoke_subagent`, so every spawned session has a real conversation UUID and is auditable in Personal Hub.
 
 ## 4. Antigravity Environment & Data Directory

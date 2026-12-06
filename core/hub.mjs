@@ -1,7 +1,7 @@
 // Runtime-agnostic Personal Hub core engine:
 //   1. Atomic state persistence (state.json) and durable agent homeDir support
 //   2. Persistent cron, one-shot, and event-triggered scheduler (catchUp + bounded retry)
-//   3. 3-tier agent registry, linked handoffHistory cutover, and peer discovery
+//   3. Collaborative agent registry (chief-of-staff, lead, worker), linked handoffHistory, and peer discovery
 //   4. Pluggable runtime adapter delegation (spawnSession, sendMessage, getSessionMetadata)
 //   5. Owner-only Unix domain socket IPC server (hub.sock)
 
@@ -28,7 +28,7 @@ import {
   parseCron,
 } from './cron.mjs';
 
-const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'long-running', 'worker']);
+const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
 const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
 const MAX_HANDOFF_HISTORY = 50;
 
@@ -211,13 +211,23 @@ export function createHub({
   function loadState() {
     try {
       const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-      return {
+      const agents = parsed.agents || {};
+      let migrated = false;
+      for (const a of Object.values(agents)) {
+        if (a && (a.agentType === 'long-running' || a.agentType === 'long_running')) {
+          a.agentType = 'lead';
+          migrated = true;
+        }
+      }
+      const loaded = {
         version: 1,
-        agents: parsed.agents || {},
+        agents,
         schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
         notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
         logs: Array.isArray(parsed.logs) ? parsed.logs : [],
       };
+      if (migrated) writeStateNow(loaded);
+      return loaded;
     } catch {
       const init = defaultState();
       writeStateNow(init);
@@ -287,7 +297,7 @@ export function createHub({
     return {
       ...a,
       sessionId: a.conversationId || '',
-      agentType: a.agentType || 'long-running',
+      agentType: a.agentType || 'lead',
       reportsTo: a.reportsTo || '',
       homeDir: a.homeDir || '',
       capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],
@@ -664,11 +674,11 @@ export function createHub({
       const now = Date.now();
       const prev = state.agents[name] || {};
 
-      let agentType = prev.agentType || 'long-running';
+      let agentType = prev.agentType || 'lead';
       if (params.agentType !== undefined && String(params.agentType).trim() !== '') {
         const candidate = String(params.agentType).trim().toLowerCase();
         if (!VALID_AGENT_TYPES.has(candidate)) {
-          return { ok: false, error: 'agentType must be "chief-of-staff", "long-running", or "worker"' };
+          return { ok: false, error: 'agentType must be "chief-of-staff", "lead", or "worker"' };
         }
         agentType = candidate;
       }
@@ -680,7 +690,7 @@ export function createHub({
       if (agentType === 'chief-of-staff' && reportsTo) {
         return {
           ok: false,
-          error: 'chief-of-staff must be top-level and cannot set reportsTo (3-tier hierarchy limit: chief-of-staff -> long-running -> worker)',
+          error: 'chief-of-staff operates at the top level and cannot set reportsTo (maximum depth: chief-of-staff -> lead -> worker)',
         };
       }
       if (reportsTo) {
@@ -694,17 +704,17 @@ export function createHub({
           if (manager.name === name) {
             return { ok: false, error: `Agent "${name}" cannot report to itself` };
           }
-          const managerType = manager.agentType || 'long-running';
-          if (agentType === 'long-running' && managerType !== 'chief-of-staff') {
+          const managerType = manager.agentType || 'lead';
+          if (agentType === 'lead' && managerType !== 'chief-of-staff') {
             return {
               ok: false,
-              error: `long-running agent "${name}" may only report to a chief-of-staff (not ${managerType} "${manager.name}") — 3-tier hierarchy limit: chief-of-staff -> long-running -> worker`,
+              error: `lead agent "${name}" may only report to chief-of-staff (not ${managerType} "${manager.name}") — maximum depth: chief-of-staff -> lead -> worker`,
             };
           }
-          if (agentType === 'worker' && managerType !== 'chief-of-staff' && managerType !== 'long-running') {
+          if (agentType === 'worker' && managerType !== 'chief-of-staff' && managerType !== 'lead') {
             return {
               ok: false,
-              error: `worker agent "${name}" cannot report to another ${managerType} ("${manager.name}") — 3-tier hierarchy limit: chief-of-staff -> long-running -> worker`,
+              error: `worker agent "${name}" cannot report to another ${managerType} ("${manager.name}") — maximum depth: chief-of-staff -> lead -> worker`,
             };
           }
         }
@@ -723,7 +733,7 @@ export function createHub({
 
       const requestedHomeDir = params.homeDir !== undefined ? normalizeWorkspacePath(params.homeDir) : '';
       let homeDir = requestedHomeDir || prev.homeDir || '';
-      if (!homeDir && (agentType === 'chief-of-staff' || agentType === 'long-running')) {
+      if (!homeDir && (agentType === 'chief-of-staff' || agentType === 'lead')) {
         homeDir = join(DATA_DIR, 'agents', name);
       }
       if (homeDir) {
@@ -765,7 +775,7 @@ export function createHub({
         previousConversationId,
         handoffHistory,
         stretchStartedAt,
-        role: String(params.role ?? prev.role ?? 'Long-running Agent').trim(),
+        role: String(params.role ?? prev.role ?? 'Domain Lead').trim(),
         description: String(params.description ?? prev.description ?? '').trim(),
         tags: params.tags !== undefined ? normalizeList(params.tags) : (prev.tags || []),
         subscriptions: params.subscriptions !== undefined ? normalizeList(params.subscriptions) : (prev.subscriptions || []),
@@ -961,7 +971,7 @@ export function createHub({
       const q = String(params.query || '').trim().toLowerCase();
 
       if (!includeHidden) list = list.filter((a) => a.discoverable !== false);
-      if (agentType) list = list.filter((a) => (a.agentType || 'long-running').toLowerCase() === agentType);
+      if (agentType) list = list.filter((a) => (a.agentType || 'lead').toLowerCase() === agentType);
       if (reportsToFilter) {
         const cleaned = reportsToFilter.replace(/^@+/, '');
         const targetIds = new Set([cleaned.toLowerCase()]);

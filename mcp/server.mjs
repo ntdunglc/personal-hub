@@ -36,7 +36,7 @@ const TOOLS = [
   {
     name: 'hub_register_agent',
     description:
-      'Register or heartbeat an agent session (chief-of-staff, long-running, or worker) in Personal Hub so other agents and the user can discover its capabilities, reporting hierarchy, and message it.',
+      'Register or heartbeat an agent session (chief-of-staff, lead, or worker) in Personal Hub so peers and the user can discover its capabilities, reporting line, and message it.',
     inputSchema: {
       type: 'object',
       required: ['name'],
@@ -44,17 +44,17 @@ const TOOLS = [
         name: { type: 'string', description: 'Short unique agent name (e.g. "chief-of-staff", "daily-digest", "ops-monitor").' },
         sessionId: { type: 'string', description: 'Agent session ID (alias for conversationId). Auto-populated from host environment if omitted.' },
         conversationId: { type: 'string', description: 'Agent session/conversation UUID so others and schedules can wake it. Auto-populated from host environment if omitted.' },
-        agentType: { type: 'string', enum: ['chief-of-staff', 'long-running', 'worker'], description: 'Agent hierarchy/lifecycle type (default: "long-running"; preserved on heartbeat updates).' },
-        reportsTo: { type: 'string', description: 'Registered agent name or sessionId/conversationId of this agent\'s manager (default: ""; preserved on heartbeat updates).' },
+        agentType: { type: 'string', enum: ['chief-of-staff', 'lead', 'worker'], description: 'Team role ("chief-of-staff", "lead", or "worker"; default: "lead"; preserved on heartbeat updates).' },
+        reportsTo: { type: 'string', description: 'Registered agent name or sessionId/conversationId to report upward to (default: ""; preserved on heartbeat updates).' },
         capabilities: { type: 'array', items: { type: 'string' }, description: 'Concrete tasks/skills peers can delegate to this agent (e.g. ["code-review", "deploy", "research"]).' },
         projectId: { type: 'string', description: 'Project identifier for project-scoped discovery. Auto-populated from host environment if omitted.' },
         discoverable: { type: 'boolean', description: 'Whether this agent appears in default peer discovery queries (default: true).' },
-        role: { type: 'string', description: 'Short role label (e.g. "Chief of Staff", "Daily Digest", "PR Reviewer").' },
+        role: { type: 'string', description: 'Short role label (e.g. "Chief of Staff", "Domain Lead", "PR Reviewer").' },
         description: { type: 'string', description: 'What this agent owns or can help peers with.' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Discovery tags (e.g. ["digest", "web", "monitor"]).' },
         subscriptions: { type: 'array', items: { type: 'string' }, description: 'Event topic patterns to wake up on (supports * wildcards, e.g. ["build.failed", "deploy.*"]).' },
         workspace: { type: 'string', description: 'Workspace directory path this agent operates in.' },
-        homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to <DATA_DIR>/agents/<name> for chief-of-staff and long-running agents; empty for workers unless provided).' },
+        homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to <DATA_DIR>/agents/<name> for chief-of-staff and lead agents; empty for workers unless provided).' },
         status: { type: 'string', enum: ['online', 'idle', 'busy', 'offline'], description: 'Current availability state (default: "online").' },
         ttlMinutes: { type: 'number', description: 'Minutes without heartbeat before marked stale (default: 120).' },
         metadata: { type: 'object', description: 'Optional structured JSON metadata object stored alongside the agent record.' },
@@ -71,7 +71,7 @@ const TOOLS = [
       properties: {
         prompt: { type: 'string', description: 'Initial task brief or prompt for the new standalone session.' },
         title: { type: 'string', description: 'Optional human-readable title for the spawned session.' },
-        model: { type: 'string', description: 'Optional model identifier/tier (default: "flash").' },
+        model: { type: 'string', description: 'Optional model identifier (default: "flash").' },
         profile: { type: 'string', description: 'Optional runtime profile name.' },
         from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
         registerAs: {
@@ -100,7 +100,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        agentType: { type: 'string', enum: ['chief-of-staff', 'long-running', 'worker'], description: 'Filter by exact agentType.' },
+        agentType: { type: 'string', enum: ['chief-of-staff', 'lead', 'worker'], description: 'Filter by exact agentType ("chief-of-staff", "lead", or "worker").' },
         reportsTo: { type: 'string', description: 'Filter to agents reporting to this manager (matches manager name, slug, sessionId, or conversationId).' },
         capability: { type: 'string', description: 'Filter by capability (case-insensitive substring or exact match in capabilities).' },
         workspace: { type: 'string', description: 'Filter by workspace directory path (exact or normalized match).' },
@@ -199,7 +199,7 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'Direct session ID to wake (alias for conversationId).' },
         conversationId: { type: 'string', description: 'Direct session/conversation UUID to wake (for action="wake_agent").' },
         fallbackNewConversation: { type: 'boolean', description: 'If wake_agent fails, spawn a fresh session instead (default: true).' },
-        model: { type: 'string', description: 'Model tier/ID when spawning a new session (default: "flash").' },
+        model: { type: 'string', description: 'Model ID when spawning a new session (default: "flash").' },
         title: { type: 'string', description: 'Title for the notification, message, or spawned session.' },
         prompt: { type: 'string', description: 'Prompt or notification body delivered when triggered.' },
         maxRuns: { type: 'number', description: 'Auto-disable after N runs (defaults to 1 for triggerType="once").' },
@@ -345,7 +345,7 @@ function enrichOfflineAgents(agentsObj) {
     return {
       ...a,
       sessionId: a.conversationId || '',
-      agentType: a.agentType || 'long-running',
+      agentType: a.agentType || 'lead',
       reportsTo: a.reportsTo || '',
       homeDir: a.homeDir || '',
       capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],

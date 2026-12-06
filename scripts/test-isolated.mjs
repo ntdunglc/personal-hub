@@ -304,13 +304,13 @@ try {
   });
   assert.equal(badChief.data.ok, false);
 
-  // 7. Register long-running reporting to chief-of-staff + custom homeDir preservation on heartbeat
+  // 7. Register lead reporting to chief-of-staff + custom homeDir preservation on heartbeat
   const lrConvId = randomUUID();
   const customHome = join(tmpDir, 'agents', 'ops-custom');
   const regLr = await mcp.callTool('hub_register_agent', {
     name: 'ops-lead',
     conversationId: lrConvId,
-    agentType: 'long-running',
+    agentType: 'lead',
     reportsTo: 'chief-of-staff',
     homeDir: customHome,
     capabilities: ['ops-triage'],
@@ -324,18 +324,26 @@ try {
     status: 'busy',
     conversationId: lrConvId,
   });
-  assert.equal(hbLr.data.agent.agentType, 'long-running');
+  assert.equal(hbLr.data.agent.agentType, 'lead');
   assert.equal(hbLr.data.agent.reportsTo, 'chief-of-staff');
   assert.equal(hbLr.data.agent.homeDir, customHome);
 
-  // 8. Reject long-running -> long-running & self-reporting
+  // 8. Reject lead -> lead, retired legacy agentType strings on new registration, & self-reporting
   const nestedLr = await mcp.callTool('hub_register_agent', {
-    name: 'nested-lr',
+    name: 'nested-lead',
     conversationId: randomUUID(),
-    agentType: 'long-running',
+    agentType: 'lead',
     reportsTo: 'ops-lead',
   });
   assert.equal(nestedLr.data.ok, false);
+
+  const retiredType = await mcp.callTool('hub_register_agent', {
+    name: 'retired-type',
+    conversationId: randomUUID(),
+    agentType: 'long' + '-running',
+    reportsTo: 'chief-of-staff',
+  });
+  assert.equal(retiredType.data.ok, false);
 
   const selfRep = await mcp.callTool('hub_register_agent', {
     name: 'self-rep',
@@ -888,7 +896,7 @@ try {
 
       const regGeneric = await noopMcp.callTool('hub_register_agent', {
         name: 'claude-lead',
-        agentType: 'long-running',
+        agentType: 'lead',
         role: 'Generic Domain Lead',
       });
       assert.equal(regGeneric.data.ok, true);
@@ -1101,7 +1109,7 @@ if (op === 'spawn') {
 
   // 20. Portability checks: zero host-specific strings across skills/ and ui/
   const forbiddenSkillRe = /(antigravity|AGY|agentapi|sidecar:\/\/|invoke_subagent|GEMINI\.md|ANTIGRAVITY_|personal-hub_personal_hub_mcp|user_information|brain\/)/i;
-  for (const skillName of ['personal-hub', 'chief-of-staff', 'long-running-agent', 'agent-home', 'handoff']) {
+  for (const skillName of ['personal-hub', 'chief-of-staff', 'team-lead', 'agent-home', 'handoff']) {
     const skillPath = join(ROOT, 'skills', skillName, 'SKILL.md');
     const content = readFileSync(skillPath, 'utf8');
     const match = content.match(forbiddenSkillRe);
@@ -1119,7 +1127,7 @@ if (op === 'spawn') {
   // 21. Symlinked plugins/antigravity invocation test (sidecar main.mjs with /preload.js injection, MCP shim, skills symlink)
   const linkedPluginDir = join(tmpDir, 'linked-agy-plugin');
   symlinkSync(join(ROOT, 'plugins', 'antigravity'), linkedPluginDir, 'dir');
-  for (const skillName of ['personal-hub', 'chief-of-staff', 'long-running-agent', 'agent-home', 'handoff']) {
+  for (const skillName of ['personal-hub', 'chief-of-staff', 'team-lead', 'agent-home', 'handoff']) {
     const linkedSkillPath = join(linkedPluginDir, 'skills', skillName, 'SKILL.md');
     assert.ok(existsSync(linkedSkillPath), `Linked skill missing: ${skillName}`);
   }
@@ -1180,6 +1188,65 @@ if (op === 'spawn') {
     );
   }
   longHub.stop({ flush: false });
+
+  // 23. Legacy state.json migration ("long-running" -> "lead") + zero lingering legacy term check
+  const legacyDir = join(tmpDir, 'legacy-state-migration');
+  const legacyType = 'long' + '-running';
+  const legacyStatePath = join(legacyDir, 'state.json');
+  const legacyId = randomUUID();
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(legacyStatePath, JSON.stringify({
+    version: 1,
+    agents: {
+      'domain-lead': {
+        name: 'domain-lead',
+        conversationId: legacyId,
+        agentType: legacyType,
+        reportsTo: 'chief-of-staff',
+        status: 'online',
+      },
+    },
+    schedules: [],
+    notifications: [],
+    logs: [],
+  }));
+  const migratedHub = createHub({ dataDir: legacyDir, adapter: createNoopAdapter() });
+  const migratedState = migratedHub.ops.getState();
+  assert.equal(migratedState.agents[0].agentType, 'lead', 'Legacy state.json must auto-migrate to lead on load');
+  const persistedLegacy = JSON.parse(readFileSync(legacyStatePath, 'utf8'));
+  assert.equal(persistedLegacy.agents['domain-lead'].agentType, 'lead');
+  migratedHub.stop({ flush: false });
+
+  const legacyRe = new RegExp('long[-_]running', 'i');
+  const cleanCheckDirs = [
+    join(ROOT, 'mcp'),
+    join(ROOT, 'ui'),
+    join(ROOT, 'skills'),
+    join(ROOT, 'plugins'),
+    join(ROOT, 'adapters'),
+    join(ROOT, 'docs'),
+    join(ROOT, 'README.md'),
+  ];
+  const { readdirSync, lstatSync } = await import('node:fs');
+  function collectFiles(target) {
+    const stCheck = lstatSync(target);
+    if (stCheck.isSymbolicLink()) return [];
+    if (stCheck.isFile()) return [target];
+    if (!stCheck.isDirectory()) return [];
+    let out = [];
+    for (const ent of readdirSync(target)) {
+      out = out.concat(collectFiles(join(target, ent)));
+    }
+    return out;
+  }
+  for (const rootEntry of cleanCheckDirs) {
+    for (const file of collectFiles(rootEntry)) {
+      const text = readFileSync(file, 'utf8');
+      const m = text.match(legacyRe);
+      assert.equal(m, null, `Unexpected legacy term "${m?.[0]}" found in ${file}`);
+    }
+  }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
 } finally {

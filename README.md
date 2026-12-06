@@ -1,6 +1,6 @@
 # Personal Hub
 
-An always-on, runtime-agnostic personal agent hub structured as a clean multi-host monorepo: persistent cron/one-shot/event scheduling, native user & agent-to-agent notifications, standalone session spawning (`hub_spawn_session`), linked session handoffs (`hub_handoff_agent`), 3-tier org hierarchy, and pluggable runtime adapters — with **all Antigravity-specific files cleanly encapsulated under `plugins/antigravity/`** alongside room for future host plugins (`plugins/codex/`, `plugins/claude-code/`, etc.).
+An always-on, runtime-agnostic personal agent hub structured as a clean multi-host monorepo: persistent cron/one-shot/event scheduling, native user & agent-to-agent notifications, standalone session spawning (`hub_spawn_session`), linked session handoffs (`hub_handoff_agent`), collaborative team coordination (`chief-of-staff` · `lead` · `worker`), and pluggable runtime adapters — with **all Antigravity-specific files cleanly encapsulated under `plugins/antigravity/`** alongside room for future host plugins (`plugins/codex/`, `plugins/claude-code/`, etc.).
 
 ## Repository Layout
 
@@ -23,7 +23,7 @@ personal-hub/
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
-│   ├── long-running-agent/SKILL.md
+│   ├── team-lead/SKILL.md
 │   ├── agent-home/SKILL.md
 │   └── handoff/SKILL.md
 ├── plugins/
@@ -42,11 +42,11 @@ personal-hub/
 ## Key Features
 
 - **Persistent Scheduler**: Supports 5-field `cron` expressions (IANA timezones), one-shot ISO timestamps (`once`), and wildcard `event` triggers (`*`). Both `cron` and `once` default to `catchUp: true` (coalescing missed cron windows on wake/boot) with bounded wake-retry backoff.
-- **3-Tier Org Hierarchy & Durable `homeDir`**:
-  - Enforces `chief-of-staff` → `long-running` → `worker`: `chief-of-staff` keeps `reportsTo` empty; `long-running` reports only to `chief-of-staff` (or top-level); `worker` reports to `chief-of-staff` or `long-running`.
-  - `chief-of-staff` and `long-running` agents automatically receive a lean persistent directory at `<DATA_DIR>/agents/<name>/` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`; strict No-Data Rule).
+- **Collaborative Team Registry (`chief-of-staff` · `lead` · `worker`) & Durable `homeDir`**:
+  - Keeps delegation shallow (`chief-of-staff` → `lead` → `worker`, max 2 hops below `chief-of-staff` to avoid noisy relay chains): `chief-of-staff` works at top level (`reportsTo` empty); `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently); `worker` agents report to `chief-of-staff` or a `lead`.
+  - `chief-of-staff` and `lead` agents automatically receive a lean persistent directory at `<DATA_DIR>/agents/<name>/` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`; strict No-Data Rule).
 - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across 3-phase confirmed session rotations (`kind: "handoff"`), atomically migrates schedules, and supports historical stretch queries (`kind: "query"`).
-- **Peer Learning & External Communications Gate**: Peers at any tier share discoveries directly via `hub_send_to_agent` or `learning.*` events, while task completions report strictly upward and all outbound/external write actions route through `chief-of-staff` for approval.
+- **Peer Learning & External Communications Gate**: Peers in any role share discoveries directly via `hub_send_to_agent` or `learning.*` events, while task completions report cleanly upward and all outbound/external write actions route through `chief-of-staff` for approval.
 
 ## MCP Tools (`personal_hub_mcp`)
 

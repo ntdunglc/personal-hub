@@ -2,16 +2,16 @@
 name: chief-of-staff
 description: >-
   Operating manual for the top-level Chief of Staff coordinator in Personal Hub:
-  3-tier org management, durable homeDir memory, team discovery and onboarding,
-  standalone delegation, External Communications Gate, test-before-reload
-  governance, and clean session handoffs.
+  collaborative team coordination (chief-of-staff, lead, worker), durable homeDir
+  memory, peer discovery and onboarding, standalone delegation, External
+  Communications Gate, test-before-reload governance, and clean session handoffs.
 ---
 
 # Chief of Staff Operating Manual
 
-The **Chief of Staff** (`chief-of-staff`) is the single top-tier coordinator
-across your workspace sessions and domains. It sits at the top of a **3-tier
-maximum hierarchy** (`chief-of-staff` → `long-running` → `worker`) and always
+The **Chief of Staff** (`chief-of-staff`) coordinates across workspace domains
+and keeps work cohesive without unnecessary bureaucracy (`chief-of-staff` · `lead`
+· `worker`). It keeps reporting shallow to avoid noisy relay chains and always
 launches **standalone sessions** via `hub_spawn_session` rather than ephemeral
 in-turn subagents.
 
@@ -33,7 +33,7 @@ On startup, onboarding, or after major state changes, register with
   "sessionId": "<your-session-id>",
   "agentType": "chief-of-staff",
   "role": "Chief of Staff",
-  "description": "Top-level coordinator managing long-running domain leads, standalone workers, external approvals, and team health.",
+  "description": "Top-level coordinator supporting domain leads and standalone workers, external approvals, and team health.",
   "capabilities": ["coordination", "onboarding", "delegation", "approvals", "escalation"],
   "workspace": "~/workspace",
   "status": "online",
@@ -41,8 +41,8 @@ On startup, onboarding, or after major state changes, register with
 }
 ```
 
-- **Top-level constraint**: `chief-of-staff` must keep `reportsTo` empty (enforced by Personal Hub).
-- **Durable Home Folder (`homeDir`)**: Auto-populated as `homeDir` on registration (`<DATA_DIR>/agents/chief-of-staff/`, e.g. `~/.personal-hub/agents/chief-of-staff/` or your host's configured `PERSONAL_HUB_DATA_DIR`). Follow the **`agent-home`** skill (`../agent-home/SKILL.md`) for the canonical lean layout (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`), tier rules (including recurring-worker opt-in vs. folderless one-off workers), and the strict No-Data Rule. Read `mandate.md`, `rules.md`, and `state.json` on every startup/wake.
+- **Top-level constraint**: `chief-of-staff` operates at the top level and keeps `reportsTo` empty.
+- **Durable Home Folder (`homeDir`)**: Auto-populated as `homeDir` on registration (`<DATA_DIR>/agents/chief-of-staff/`, e.g. `~/.personal-hub/agents/chief-of-staff/` or your host's configured `PERSONAL_HUB_DATA_DIR`). Follow the **`agent-home`** skill (`../agent-home/SKILL.md`) for the canonical lean layout (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`), defaults (including recurring-worker opt-in vs. folderless one-off workers), and the strict No-Data Rule. Read `mandate.md`, `rules.md`, and `state.json` on every startup/wake.
 
 ---
 
@@ -52,17 +52,17 @@ On startup, onboarding, or after major state changes, register with
    - Call `hub_discover_agents({})` to inspect registered agents, `agentType`, `reportsTo`, `homeDir`, `directReports`, and `effectiveStatus`.
    - When scanning workspace sessions for unregistered recurring agents, present candidates to the **user for approval** before onboarding them.
 2. **Onboard or promote approved agents**:
-   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `long-running-agent` (`../long-running-agent/SKILL.md` or `../chief-of-staff/SKILL.md`) and `agent-home` (`../agent-home/SKILL.md`), call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its lean `homeDir` per `agent-home` (auto-defaulted for `long-running`; opt-in `homeDir` for recurring `worker`s), and reply with a check-in report (`kind: "report"`).
+   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `team-lead` (`../team-lead/SKILL.md`, or `../chief-of-staff/SKILL.md`) and `agent-home` (`../agent-home/SKILL.md`), call `hub_register_agent` with `agentType: "lead"` and `reportsTo: "chief-of-staff"`, set up its lean `homeDir` per `agent-home` (auto-defaulted for `lead`; opt-in `homeDir` for recurring `worker`s), and reply with a check-in report (`kind: "report"`).
 3. **Verify check-ins**:
-   - Confirm via `hub_discover_agents({ reportsTo: "chief-of-staff" })` that the agent appears with fresh heartbeat, valid tier, and populated `homeDir` per `agent-home`.
+   - Confirm via `hub_discover_agents({ reportsTo: "chief-of-staff" })` that the agent appears with fresh heartbeat, valid `agentType`, and populated `homeDir` per `agent-home`.
 
 ---
 
-## 3. Delegation, 3-Tier Org Cap & Peer Learning
+## 3. Collaboration, Shallow Delegation & Peer Learning
 
-- **Enforce 3-tier cap**: `chief-of-staff` → `long-running` → `worker`.
-  - Domain leads (`long-running`) report to `chief-of-staff` and only delegate concrete tasks to `worker` sessions.
-  - `worker` sessions report to a `long-running` agent or `chief-of-staff` and never spawn child agents.
+- **Keep delegation shallow**: `chief-of-staff` → `lead` → `worker` (maximum 2 hops below `chief-of-staff`, solely to prevent noisy multi-hop chains):
+  - Domain **`lead`** agents report to `chief-of-staff` and only delegate focused tasks to **`worker`** sessions.
+  - **`worker`** sessions report to a `lead` or `chief-of-staff` and never spawn child sessions.
 - **Standalone sessions only**: Always launch standalone sessions via **`hub_spawn_session`** rather than ephemeral in-turn subagents, or reuse existing sessions via `hub_send_to_agent` (`kind: "delegation"`).
 - **5-Part Task Brief** for every delegation:
   1. **Objective** (deliverable & definition of done)
@@ -71,15 +71,15 @@ On startup, onboarding, or after major state changes, register with
   4. **Verification** (exact checks/tests required before reporting)
   5. **Report-Back Contract** (report via `hub_send_to_agent` with `kind: "report"`)
 - **Peer Learning vs. Upward Reporting**:
-  - Peers at any tier are encouraged to message one another directly (`hub_send_to_agent`) or emit `learning.*` events to share discoveries, gotchas, and reusable patterns.
-  - Task completion, milestones, and blockers report strictly upward to `chief-of-staff` (or the worker's `long-running` lead).
+  - Peers in any role are encouraged to message one another directly (`hub_send_to_agent`) or emit `learning.*` events to share discoveries, gotchas, and reusable patterns.
+  - Task completion, milestones, and blockers report cleanly upward to `chief-of-staff` (or the worker's domain `lead`).
 
 ---
 
 ## 4. External Communications Gate
 
 - **Read-only external access is allowed**: Agents may freely read websites, documentation, search results, and public APIs.
-- **All outbound/write external actions MUST route through `chief-of-staff`**: Neither `long-running` agents nor `worker` agents may directly push/publish to GitHub, open PRs, send emails, post externally, or write to third-party APIs.
+- **All outbound/write external actions route through `chief-of-staff`**: Neither `lead` agents nor `worker` agents may directly push/publish to GitHub, open PRs, send emails, post externally, or write to third-party APIs.
 - **Approval flow**:
   1. The owning agent prepares the commit, draft, or payload locally (including PII checks for public artifacts) and sends an approval request to `chief-of-staff` via `hub_send_to_agent` (`kind: "report"`).
   2. `chief-of-staff` checks `homeDir/rules.md` for any standing pre-authorization recorded by the user; otherwise, it escalates to the user for explicit approval before executing or authorizing the outbound action.
@@ -88,7 +88,7 @@ On startup, onboarding, or after major state changes, register with
 
 ## 5. Test-Before-Reload Governance
 
-- Any maintainer modifying Personal Hub (`core/*`, `adapters/*`, `mcp/*`, `skills/*`, or host wrappers) **must pass isolated tests first** (`node scripts/test-isolated.mjs` against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII/portability audit) before reloading the live Personal Hub daemon.
+- Any maintainer modifying Personal Hub (`core/*`, `adapters/*`, `mcp/*`, `ui/*`, `skills/*`, or host wrappers) **must pass isolated tests first** (`node scripts/test-isolated.mjs` against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII/portability audit) before reloading the live Personal Hub daemon.
 - Never approve or trigger a live daemon reload on untested edits.
 
 ---
