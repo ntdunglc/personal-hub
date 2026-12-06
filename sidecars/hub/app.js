@@ -57,15 +57,14 @@ function fmtTime(msOrIso) {
   return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-function openConversation(conversationId, openSidePanel = false) {
+function openConversation(conversationId) {
   if (!conversationId) return;
-  const opts = { openSidePanel: Boolean(openSidePanel) };
   if (window.sidecar?.ui?.toggleConversation) {
-    window.sidecar.ui.toggleConversation(conversationId, opts);
+    window.sidecar.ui.toggleConversation(conversationId, { openSidePanel: false });
   } else if (window.parent && window.parent !== window) {
     window.parent.postMessage({
       type: 'toggle-conversation',
-      payload: { conversationId, ...opts },
+      payload: { conversationId, openSidePanel: false },
     }, '*');
   } else {
     navigator.clipboard?.writeText(conversationId);
@@ -200,8 +199,7 @@ function renderQuickSwitchTable(list) {
         <td class="mono muted">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</td>
         <td>
           <span class="qs-actions">
-            <button type="button" class="btn btn-xs" data-open-conv="${esc(a.conversationId)}" title="Switch main view to @${esc(a.name)}">↗ Switch</button>
-            <button type="button" class="btn btn-xs" data-open-side="${esc(a.conversationId)}" title="Open @${esc(a.name)} in side panel">◫ Side</button>
+            <button type="button" class="btn btn-xs" data-open-conv="${esc(a.conversationId)}" title="Open @${esc(a.name)} chat">↗ Open</button>
             <button type="button" class="btn btn-xs btn-primary" data-wake="${esc(a.name)}" aria-label="Message @${esc(a.name)}" title="Wake / Message @${esc(a.name)}">✉</button>
           </span>
         </td>
@@ -576,10 +574,7 @@ $('#panel-agents').addEventListener('click', async (e) => {
     return;
   }
   const open = e.target.closest('[data-open-conv]');
-  if (open) return openConversation(open.dataset.openConv, false);
-
-  const openSide = e.target.closest('[data-open-side]');
-  if (openSide) return openConversation(openSide.dataset.openSide, true);
+  if (open) return openConversation(open.dataset.openConv);
 
   const hb = e.target.closest('[data-heartbeat]');
   if (hb) {

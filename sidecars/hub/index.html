@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=5">
+  <link rel="stylesheet" href="/styles.css?v=6">
 </head>
 <body>
   <header class="topbar">
@@ -142,7 +142,7 @@
     <form method="dialog" id="form-register" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-register-title">Register Long-Running Agent</h2>
-        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -184,7 +184,7 @@
         <label>Metadata (optional JSON object)<textarea name="metadata" rows="2" class="mono" placeholder='{"project": "daily-digest"}'></textarea></label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
         <button type="button" class="btn btn-primary" id="submit-register">Save Agent</button>
       </div>
     </form>
@@ -195,7 +195,7 @@
     <form method="dialog" id="form-message" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-message-title">Wake / Message Agent</h2>
-        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <input type="hidden" name="target">
@@ -204,7 +204,7 @@
         <label>Message *<textarea name="message" rows="4" required placeholder="Write the message or instruction to wake this agent…" autofocus></textarea></label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
         <button type="button" class="btn btn-primary" id="submit-message">Send &amp; Wake</button>
       </div>
     </form>
@@ -215,13 +215,13 @@
     <form method="dialog" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-metadata-title">Live Conversation Metadata</h2>
-        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <pre class="log-box" id="metadata-json">Loading…</pre>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" class="btn btn-primary" autofocus>Close</button>
+        <button type="submit" value="cancel" formnovalidate class="btn btn-primary" autofocus>Close</button>
       </div>
     </form>
   </dialog>
@@ -231,7 +231,7 @@
     <form method="dialog" id="form-schedule" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-schedule-title">New Persistent Schedule</h2>
-        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -303,7 +303,7 @@
         <label>Prompt / Notification Message *<textarea name="prompt" rows="3" required placeholder="Instruction to send when this schedule fires…"></textarea></label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
         <button type="button" class="btn btn-primary" id="submit-schedule">Create Schedule</button>
       </div>
     </form>
@@ -314,7 +314,7 @@
     <form method="dialog" id="form-notify" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-notify-title">Send macOS Notification</h2>
-        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -335,7 +335,7 @@
         </label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
         <button type="button" class="btn btn-primary" id="submit-notify">Send Banner</button>
       </div>
     </form>
@@ -346,7 +346,7 @@
     <form method="dialog" id="form-event" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-event-title">Emit Event / Wake Subscribers</h2>
-        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -359,13 +359,13 @@
         <label class="check-row"><input type="checkbox" name="notifyUser" checked> Also send macOS notification banner</label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
         <button type="button" class="btn btn-primary" id="submit-event">Emit Event</button>
       </div>
     </form>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=5"></script>
+  <script src="/app.js?v=6"></script>
 </body>
 </html>
