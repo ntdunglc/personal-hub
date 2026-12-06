@@ -50,10 +50,27 @@ Guidelines:
   - `long-running` agents may only report to `chief-of-staff` (or be top-level).
   - `worker` agents may report to `chief-of-staff` or a `long-running` agent (never another `worker`).
 - **TTL & Status**: Use a generous `ttlMinutes` matching your cadence (e.g., `1440` for daily, `10080` for weekly, `43200` for monthly). Update `status` to `"busy"` during heavy runs if helpful, and back to `"online"` / `"idle"` when done.
+- **Durable Home Folder (`homeDir`)**: `chief-of-staff` and `long-running` registrations automatically receive a durable `homeDir` at `~/.gemini/antigravity/personal-hub/agents/<agent-name>/` unless a custom `homeDir` is passed.
 
 ---
 
-## 2. Discover Peers & Your Team
+## 2. Durable Agent Home Folder (`homeDir`)
+
+Every `chief-of-staff` and `long-running` agent maintains its persistent memory and operating files inside `~/.gemini/antigravity/personal-hub/agents/<agent-name>/` (returned as `homeDir` on registration/discovery). Unlike per-conversation brain/scratch folders, `homeDir` survives session rotations, restarts, and handoffs.
+
+Recommended layout inside `homeDir`:
+- **`rules.md`**: Standing instructions, user preferences, constraints, and learned lessons for this domain.
+- **`state.json`**: Structured domain state (tracked items, cursors, timestamps, active worker conversation IDs, schedule IDs).
+- **`notes.md`**: Running research notes, decisions, and peer discoveries.
+- **`handoff.md`**: Latest continuity snapshot so a replacement session can resume immediately.
+
+Operating discipline:
+1. **Read on startup or wake**: Read `rules.md`, `state.json`, and `handoff.md` (if present) before acting.
+2. **Update after every meaningful run or rule change**: Persist new preferences to `rules.md`, updated state to `state.json`, and session context to `notes.md` / `handoff.md` instead of leaving critical state only in chat history or brain scratch directories.
+
+---
+
+## 3. Discover Peers & Your Team
 
 Before duplicating work or handing off a cross-domain request, check who is
 already registered via `hub_discover_agents`:
@@ -70,7 +87,7 @@ and clear instructions.
 
 ---
 
-## 3. Delegate Concrete Tasks to Workers (Always Standalone Sessions)
+## 4. Delegate Concrete Tasks to Workers (Always Standalone Sessions)
 
 Workers do **not** need a skill, and **workers are ALWAYS launched as standalone
 sessions** — do **not** use `invoke_subagent` for them. Every delegated worker
@@ -106,7 +123,7 @@ Always include these five elements when delegating to a standalone worker sessio
 
 ---
 
-## 4. Persistent Scheduling (Same-Session Rule)
+## 5. Persistent Scheduling (Same-Session Rule)
 
 Follow workspace scheduling rules (`GEMINI.md`):
 - Always use `hub_schedule_create` with:
@@ -119,7 +136,7 @@ Follow workspace scheduling rules (`GEMINI.md`):
 
 ---
 
-## 5. Mandatory Upward Reporting (Chain of Command)
+## 6. Mandatory Upward Reporting (Chain of Command)
 
 Whenever you finish a delegated task, complete a scheduled run, hit a blocker, or
 need a user decision, **report to your manager** (`reportsTo`, default
@@ -144,7 +161,7 @@ Reporting rules:
 
 ---
 
-## 6. External Communications Gate
+## 7. External Communications Gate
 
 - **Read-only external access is allowed**: Agents may freely read websites, docs, search results, and public APIs for information.
 - **All outbound external communications MUST go through `chief-of-staff`**: Neither `long-running` agents nor `worker` agents may directly execute outbound/write external actions — such as GitHub uploads/pushes/PRs, sending emails, posting messages, or writing to external third-party services.
@@ -152,7 +169,7 @@ Reporting rules:
 
 ---
 
-## 7. Lifecycle & Workspace Hygiene
+## 8. Lifecycle & Workspace Hygiene
 
 - Clean up large temporary files (e.g., downloaded videos, scratch archives) once deliverables are verified.
 - If a task is permanently retired or handed off, update your registration to `status: "offline"` or call `hub_unregister_agent`, and disable any obsolete schedules via `hub_schedule_manage`.

@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import {
@@ -319,6 +319,7 @@ function enrichAgent(a) {
     ...a,
     agentType: a.agentType || 'long-running',
     reportsTo: a.reportsTo || '',
+    homeDir: a.homeDir || '',
     capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],
     projectId: a.projectId || '',
     discoverable: a.discoverable !== false,
@@ -459,12 +460,27 @@ const ops = {
       prev.discoverable !== undefined ? Boolean(prev.discoverable) : true
     );
 
+    const requestedHomeDir = params.homeDir !== undefined ? normalizeWorkspacePath(params.homeDir) : '';
+    let homeDir = requestedHomeDir || prev.homeDir || '';
+    if (!homeDir && (agentType === 'chief-of-staff' || agentType === 'long-running')) {
+      homeDir = join(DATA_DIR, 'agents', name);
+    }
+    if (homeDir) {
+      const rel = relative(DATA_DIR, homeDir);
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+        try {
+          mkdirSync(homeDir, { recursive: true });
+        } catch {}
+      }
+    }
+
     const agent = {
       name,
       displayName: rawName || prev.displayName || name,
       conversationId,
       agentType,
       reportsTo,
+      homeDir,
       capabilities,
       projectId,
       discoverable,
@@ -550,6 +566,7 @@ const ops = {
           a.role,
           a.description,
           a.workspace,
+          a.homeDir,
           a.projectId,
           ...(a.capabilities || []),
           ...(a.tags || []),

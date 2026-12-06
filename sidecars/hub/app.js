@@ -171,7 +171,7 @@ function renderAgents() {
     if (q) {
       const hay = [
         a.name, a.displayName, aType, a.reportsTo, a.role, a.description,
-        a.workspace, a.projectId, a.conversationId, a.status, a.effectiveStatus,
+        a.workspace, a.homeDir, a.projectId, a.conversationId, a.status, a.effectiveStatus,
         ...(a.capabilities || []), ...(a.directReports || []),
         ...(a.tags || []), ...(a.subscriptions || []),
         JSON.stringify(a.metadata || {}),
@@ -227,6 +227,7 @@ function renderAgents() {
               <dt>Project ID</dt><dd class="mono">${esc(a.projectId || '—')}</dd>
               <dt>Raw / Effective Status</dt><dd class="mono">${esc(a.status)} / ${esc(a.effectiveStatus)}</dd>
               <dt>Workspace</dt><dd class="mono">${esc(a.workspace || '—')}</dd>
+              <dt>Home Dir</dt><dd class="mono">${esc(a.homeDir || '—')}</dd>
               <dt>Registered At</dt><dd>${esc(fmtTime(a.registeredAt))}</dd>
               <dt>Last Heartbeat</dt><dd>${esc(fmtTime(a.lastHeartbeatAt))}</dd>
               <dt>TTL Minutes</dt><dd>${esc(a.ttlMinutes ?? 120)}</dd>
@@ -458,6 +459,7 @@ function openRegisterModal(agent = null) {
     form.elements.role.value = agent.role || '';
     form.elements.ttlMinutes.value = agent.ttlMinutes ?? 120;
     form.elements.workspace.value = agent.workspace || '';
+    form.elements.homeDir.value = agent.homeDir || '';
     form.elements.projectId.value = agent.projectId || '';
     form.elements.description.value = agent.description || '';
     form.elements.capabilities.value = (agent.capabilities || []).join(', ');
@@ -478,6 +480,7 @@ $('#submit-register').addEventListener('click', async () => {
   const body = Object.fromEntries(fd.entries());
   body.ttlMinutes = Number(body.ttlMinutes || 120);
   body.discoverable = form.elements.discoverable.checked;
+  if (!String(body.homeDir || '').trim()) delete body.homeDir;
   if (body.metadata && body.metadata.trim()) {
     try {
       body.metadata = JSON.parse(body.metadata);

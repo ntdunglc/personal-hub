@@ -23,13 +23,13 @@ session owns:
 
 1. **Identity & Reporting Chain**:
    - Current `conversationId` (from `<user_information>` or `$ANTIGRAVITY_CONVERSATION_ID`).
-   - Registered Personal Hub agent entry (check `hub_discover_agents`), including `name`, `agentType`, `reportsTo`, `role`, `description`, `capabilities`, `tags`, `subscriptions`, `workspace`, `ttlMinutes`, `metadata`.
+   - Registered Personal Hub agent entry (check `hub_discover_agents`), including `name`, `agentType`, `reportsTo`, `homeDir`, `role`, `description`, `capabilities`, `tags`, `subscriptions`, `workspace`, `ttlMinutes`, `metadata`.
 2. **Persistent Schedules**:
    - Call `hub_schedule_list` and identify every schedule where `conversationId` matches this session (or `targetAgent` matches this session's registered name).
-3. **Owned Files & Durable Artifacts**:
+3. **Durable Agent Home Folder (`homeDir`) & Owned Files**:
+   - If this session is a `chief-of-staff` or `long-running` agent, flush the latest `rules.md`, `state.json`, `notes.md`, and `handoff.md` into its durable `homeDir` (`~/.gemini/antigravity/personal-hub/agents/<agent-name>/`). Keeping canonical state in `homeDir` eliminates fragile brain-directory copying across handoffs.
    - Workspace files/directories this session owns or modified.
-   - Any scripts, data, or reports stored inside this session's brain/scratch directory (`~/.gemini/antigravity/brain/<old-conv-id>/scratch/` or artifacts).
-   - **Critical**: If important scripts or assets live only in `~/.gemini/antigravity/brain/<old-conv-id>/`, copy them into a durable workspace path (or explicitly pass their paths so the new session copies them into its own brain/scratch directory) before the old session is archived or killed.
+   - Only if an asset still lives exclusively in `~/.gemini/antigravity/brain/<old-conv-id>/scratch/`, copy it into `homeDir` (or a durable workspace path) before the old session is archived or killed.
 4. **Live Work State**:
    - Current goal, completed work, exact verification results, remaining tasks, open blockers, and any user preferences or rules established during this session.
 
@@ -63,12 +63,13 @@ If this is a long-running role, read `~/.gemini/config/plugins/personal-hub/skil
 ## 1. Identity & Chain of Command
 - Previous session ID: `<old-conversation-id>`
 - Registered Hub name: `<agent-name>` (type: `<long-running | worker>`)
+- Durable Home Folder (`homeDir`): `<homeDir path, e.g. ~/.gemini/antigravity/personal-hub/agents/<agent-name>>` (or `"None"` for stateless workers)
 - Reports to: `<manager-name>` (e.g. `chief-of-staff`, conversationId `<manager-id>`)
 - Workspace: `<workspace-path>`
 
 ## 2. Owned Resources & Files
-- Workspace files/dirs: <exact absolute paths>
-- Migrated brain/scratch files to copy or adopt: <exact paths or "None">
+- Primary continuity source (`homeDir`): `<homeDir>/rules.md`, `<homeDir>/state.json`, `<homeDir>/notes.md`, `<homeDir>/handoff.md`
+- Workspace files/dirs: <exact paths>
 - Active Personal Hub schedules to verify/own: <schedule names/IDs or "None">
 
 ## 3. Work Completed So Far
@@ -79,8 +80,8 @@ If this is a long-running role, read `~/.gemini/config/plugins/personal-hub/skil
 - <known constraints, caveats, or open blockers>
 
 ## 5. Required Takeover Actions (Do Immediately)
-1. Copy any referenced scratch/brain files from the old session into your own durable location (if listed above).
-2. Register yourself in Personal Hub via `hub_register_agent` with your NEW `conversationId` (from your `<user_information>`), taking over `<agent-name>` and setting `reportsTo: "<manager-name>"`.
+1. Read `<homeDir>/rules.md`, `<homeDir>/state.json`, `<homeDir>/notes.md`, and `<homeDir>/handoff.md` (if `homeDir` is set) as your primary continuity source.
+2. Register yourself in Personal Hub via `hub_register_agent` with your NEW `conversationId` (from your `<user_information>`), taking over `<agent-name>`, setting `reportsTo: "<manager-name>"`, and preserving `homeDir`.
 3. Verify any migrated schedules point to your new `conversationId`.
 4. Send a takeover confirmation (and task report if work is ready) to `<manager-name>` via `hub_send_to_agent` (include your new `conversationId`, status, and summary).
 ```

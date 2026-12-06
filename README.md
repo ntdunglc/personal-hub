@@ -7,7 +7,8 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
 - **Always-On Sidecar Daemon (`sidecars/hub/main.mjs`)**: Persists agents, schedules, notifications, and logs atomically to `~/.gemini/antigravity/personal-hub/state.json` and communicates with the MCP server over an owner-only Unix domain socket (`hub.sock`).
 - **Persistent Scheduler (`sidecars/hub/cron.mjs`)**: Supports 5-field `cron` expressions (with IANA timezones), one-shot ISO timestamps (`once` with optional `catchUp`), and wildcard `event` triggers (`*`). Actions can wake an existing conversation (`wake_agent`), spawn a new session (`new_conversation`), or send a macOS notification (`notify_user`).
 - **Agent Registry & 3-Tier Org Hierarchy**:
-  - Agents self-register and heartbeat with `agentType`, `reportsTo`, `capabilities`, `tags`, `subscriptions`, `workspace`, `projectId`, and `discoverable`.
+  - Agents self-register and heartbeat with `agentType`, `reportsTo`, `homeDir`, `capabilities`, `tags`, `subscriptions`, `workspace`, `projectId`, and `discoverable`.
+  - **Durable Agent Home Folders (`homeDir`)**: `chief-of-staff` and `long-running` agents automatically receive a persistent directory at `~/.gemini/antigravity/personal-hub/agents/<name>/` for `rules.md`, `state.json`, `notes.md`, and `handoff.md` across restarts and session handoffs (`worker` agents keep `homeDir` empty unless explicitly provided).
   - Enforces a **3-tier maximum hierarchy**: `chief-of-staff` → `long-running` → `worker`:
     - `chief-of-staff` must be top-level (`reportsTo` empty).
     - `long-running` agents may only report to `chief-of-staff` (or be top-level).
