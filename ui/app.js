@@ -168,11 +168,103 @@ function render() {
     .map((a) => `<option value="${esc(a.name)}">${esc(a.role || a.displayName || a.name)}</option>`)
     .join('');
 
+  renderQuota();
   renderInbox();
   renderAgents();
   renderSchedules();
   renderLogs();
   renderStore();
+}
+
+function fmtDurationSec(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  if (sec < 60) return '<1m';
+  const totalMin = Math.round(sec / 60);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+function quotaTone(pct, stale = false) {
+  if (stale) return 'warn';
+  if (typeof pct !== 'number' || !Number.isFinite(pct)) return '';
+  if (pct <= 20) return 'err';
+  if (pct <= 40) return 'warn';
+  return 'ok';
+}
+
+function renderQuota() {
+  const wrap = $('#quota-wrap');
+  if (!wrap) return;
+  const q = hubState.quota;
+  const buckets = Array.isArray(q?.buckets) ? q.buckets : [];
+  if (!q?.supported || !buckets.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+
+  const pctBuckets = buckets.filter((b) => typeof b.remainingPercent === 'number');
+  const lowestPct = pctBuckets.length
+    ? Math.min(...pctBuckets.map((b) => b.remainingPercent))
+    : null;
+  const primary = buckets[0];
+  const primaryPct = typeof primary.remainingPercent === 'number'
+    ? `${Math.round(primary.remainingPercent)}%`
+    : (typeof primary.remainingAmount === 'number' ? String(primary.remainingAmount) : 'Active');
+
+  const dotEl = $('#quota-dot');
+  const tone = quotaTone(lowestPct ?? primary.remainingPercent, Boolean(q.stale));
+  if (dotEl) dotEl.className = `dot-sm ${tone}`;
+
+  const pillTextEl = $('#quota-pill-text');
+  if (pillTextEl) {
+    pillTextEl.textContent = `Quota ${primaryPct}${q.stale ? ' · stale' : ''}`;
+  }
+
+  const tierEl = $('#quota-plan-tier');
+  if (tierEl) tierEl.textContent = q.planTier || 'Usage Quota';
+
+  const updEl = $('#quota-updated');
+  if (updEl) {
+    const parts = [`Updated ${ago(q.updatedAt)}`];
+    if (q.stale) parts.push('stale');
+    if (q.accountHint) parts.push(q.accountHint);
+    updEl.textContent = parts.join(' · ');
+  }
+
+  const refreshBtn = $('#btn-quota-refresh');
+  if (refreshBtn) refreshBtn.hidden = !q.canRefresh;
+
+  const bucketsEl = $('#quota-buckets');
+  if (bucketsEl) {
+    bucketsEl.innerHTML = buckets.map((b) => {
+      const hasPct = typeof b.remainingPercent === 'number';
+      const pct = hasPct ? Math.max(0, Math.min(100, b.remainingPercent)) : null;
+      const valText = hasPct
+        ? `${Math.round(pct)}%`
+        : (typeof b.remainingAmount === 'number' ? String(b.remainingAmount) : '—');
+      const barTone = quotaTone(pct, false);
+      const resetLabel = b.resetInSeconds !== null && b.resetInSeconds !== undefined
+        ? `Resets in ${fmtDurationSec(b.resetInSeconds)}`
+        : (b.resetAt ? `Resets ${fmtTime(b.resetAt)}` : '');
+      return `
+        <div class="quota-bucket">
+          <div class="quota-bucket-top">
+            <span class="quota-bucket-label">${esc(b.label || b.id)}</span>
+            <span class="mono quota-bucket-val ${barTone}">${esc(valText)}</span>
+          </div>
+          ${hasPct ? `
+            <div class="quota-bar" role="progressbar" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(b.label || b.id)} remaining">
+              <div class="quota-bar-fill ${barTone}" style="inline-size:${pct}%"></div>
+            </div>` : ''}
+          ${resetLabel ? `<div class="quota-bucket-sub muted" title="${esc(fmtTime(b.resetAt))}">${esc(resetLabel)}</div>` : ''}
+        </div>`;
+    }).join('');
+  }
 }
 
 function formatAgentType(t) {
@@ -1374,17 +1466,24 @@ async function loadState(force = false) {
       running: next.running,
       adapter: next.adapter,
       counts: next.counts,
+      quota: next.quota
+        ? {
+            ...next.quota,
+            buckets: (next.quota.buckets || []).map(({ resetInSeconds, ...b }) => b),
+          }
+        : null,
       agents: (next.agents || []).map(({ lastSeenAgoMs, ...rest }) => rest),
       schedules: next.schedules,
       notifications: next.notifications,
       logs: next.logs,
     });
     hubState = next;
-    // Always update uptime text without tearing down open cards/details
+    // Always update uptime text and quota countdowns without tearing down open cards/details
     $('#hub-dot').className = `status-dot ${hubState.running ? 'online' : 'offline'}`;
     $('#hub-subtitle').textContent = hubState.running
       ? `Always-on · ${hubState.timezone || 'local'} · uptime ${Math.floor((hubState.uptimeSec || 0) / 60)}m`
       : 'Hub offline';
+    renderQuota();
     if (force || sig !== lastRenderedSig) {
       lastRenderedSig = sig;
       render();
@@ -1399,6 +1498,27 @@ async function loadState(force = false) {
 // Interactive actions
 // ---------------------------------------------------------------------------
 $('#btn-refresh').addEventListener('click', () => loadState(true));
+$('#btn-quota-refresh')?.addEventListener('click', async () => {
+  const btn = $('#btn-quota-refresh');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '…';
+  try {
+    const res = await postJson('/api/quota/refresh', {});
+    if (!res.ok) {
+      showToast(`Quota refresh failed: ${res.error || 'unknown error'}`);
+    } else {
+      hubState.quota = res;
+      renderQuota();
+      showToast('Quota refreshed');
+    }
+  } catch (err) {
+    showToast(`Quota refresh failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '↻';
+  }
+});
 $('#agent-search').addEventListener('input', (e) => { agentQuery = e.target.value; renderAgents(); });
 $('#schedule-search').addEventListener('input', (e) => { scheduleQuery = e.target.value; renderSchedules(); });
 $('#inbox-search').addEventListener('input', (e) => { inboxQuery = e.target.value; renderInbox(); });

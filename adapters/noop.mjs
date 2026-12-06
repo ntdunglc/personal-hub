@@ -1,6 +1,7 @@
 // In-memory / no-op runtime adapter for headless MCP hosts or registry/notification-only deployments.
 
 import { randomUUID } from 'node:crypto';
+import { unsupportedQuota } from './quota.mjs';
 
 const MAX_RECORDED_CALLS = 500;
 
@@ -49,6 +50,10 @@ export function createNoopAdapter() {
           recordedCalls: calls.filter((c) => c.sessionId === sid).length,
         },
       };
+    },
+
+    getQuota() {
+      return unsupportedQuota({ source: 'noop', canRefresh: false });
     },
   };
 }

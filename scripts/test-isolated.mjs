@@ -21,6 +21,7 @@ const ADAPTER_EXEC_MJS = join(ROOT, 'adapters', 'exec.mjs');
 const ADAPTER_AGY_MJS = join(ROOT, 'adapters', 'antigravity.mjs');
 const ADAPTER_CMD_MJS = join(ROOT, 'adapters', 'command.mjs');
 const ADAPTER_NOOP_MJS = join(ROOT, 'adapters', 'noop.mjs');
+const ADAPTER_QUOTA_MJS = join(ROOT, 'adapters', 'quota.mjs');
 const ADAPTER_INDEX_MJS = join(ROOT, 'adapters', 'index.mjs');
 const MAIN_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'main.mjs');
 const APP_JS = join(ROOT, 'ui', 'app.js');
@@ -38,6 +39,7 @@ const ALL_JS_FILES = [
   ADAPTER_AGY_MJS,
   ADAPTER_CMD_MJS,
   ADAPTER_NOOP_MJS,
+  ADAPTER_QUOTA_MJS,
   ADAPTER_INDEX_MJS,
   MAIN_MJS,
   APP_JS,
@@ -1004,25 +1006,32 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=14') && uiHtml.includes('/app.js?v=14'));
+      assert.ok(uiHtml.includes('/styles.css?v=15') && uiHtml.includes('/app.js?v=15'));
+      assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=14`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=15`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
         uiJsText.includes('renderAgents') &&
           uiJsText.includes('renderMarkdown') &&
+          uiJsText.includes('renderQuota') &&
           uiJsText.includes('groupInboxThreads') &&
           uiJsText.includes('coalesceThreadMessages') &&
           uiJsText.includes('formatParticipantsLabel') &&
           uiJsText.includes('data-quick-reply-target')
       );
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=14`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=15`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
-      assert.ok(uiCssText.includes('--hub-bg') && uiCssText.includes('.broadcast-recipients') && uiCssText.includes('.quick-reply-select'));
+      assert.ok(
+        uiCssText.includes('--hub-bg') &&
+          uiCssText.includes('.broadcast-recipients') &&
+          uiCssText.includes('.quick-reply-select') &&
+          uiCssText.includes('.quota-bar')
+      );
 
       // Structured multi-item hub_notify_user (items-only fallback, <=3 suggestions clamp, replyTo & threadId default)
       const notifyItemsRes = await noopMcp.callTool('hub_notify_user', {
@@ -1147,11 +1156,25 @@ try {
       assert.equal(rethreadData.updated, 1);
       assert.deepEqual(rethreadData.missing, [missingId]);
 
+      const noopQuotaRes = await fetch(`${noopHttpUrl}/api/quota`);
+      assert.equal(noopQuotaRes.status, 200);
+      const noopQuota = await noopQuotaRes.json();
+      assert.equal(noopQuota.ok, true);
+      assert.equal(noopQuota.supported, false);
+      assert.equal(noopQuota.canRefresh, false);
+      assert.deepEqual(noopQuota.buckets, []);
+
+      const noopRefreshRes = await fetch(`${noopHttpUrl}/api/quota/refresh`, { method: 'POST' });
+      assert.equal(noopRefreshRes.status, 200);
+      const noopRefresh = await noopRefreshRes.json();
+      assert.equal(noopRefresh.ok, false);
+
       const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
       assert.equal(apiStateRes.status, 200);
       const apiState = await apiStateRes.json();
       assert.equal(apiState.ok, true);
       assert.equal(apiState.adapter, 'noop');
+      assert.equal(apiState.quota.supported, false);
       assert.ok(apiState.agents.some((a) => a.name === 'claude-lead'));
       const savedDecision = apiState.notifications.find((n) => n.id === decisionNotif.id);
       assert.equal(savedDecision.userResponse.note, 'Ship to staging first.');
@@ -1160,6 +1183,74 @@ try {
       assert.equal(rethreadedItem.read, false);
       assert.equal(rethreadedItem.threadId, unresNotif.data.notification.id);
       assert.equal(rethreadedItem.inReplyTo, unresNotif.data.notification.id);
+
+      // Quota snapshot unit tests: fresh read, bucket ordering, stale detection & refresh concurrency guard
+      {
+        const quotaSnapPath = join(tmpDir, 'unit-quota-snapshot.json');
+        const futureIso = new Date(Date.now() + 3600 * 1000).toISOString();
+        writeFileSync(
+          quotaSnapPath,
+          JSON.stringify({
+            source: 'antigravity-cli-statusline',
+            updatedAt: Date.now(),
+            quotaUpdatedAt: Date.now(),
+            planTier: 'Sample Plan',
+            quota: {
+              '3p-weekly': { remaining_fraction: 1, reset_time: futureIso },
+              'gemini-5h': { remaining_fraction: 0.876, reset_time: futureIso },
+            },
+          })
+        );
+        let refreshCalls = 0;
+        const freshAdapter = createAntigravityAdapter({
+          quotaSnapshotPath: quotaSnapPath,
+          quotaStaleAfterMs: 60_000,
+          canRefreshQuota: true,
+          refreshQuotaFn: async () => {
+            refreshCalls++;
+            await new Promise((r) => setTimeout(r, 40));
+            return { ok: true };
+          },
+        });
+        const qFresh = freshAdapter.getQuota({ dataDir: tmpDir });
+        assert.equal(qFresh.supported, true);
+        assert.equal(qFresh.stale, false);
+        assert.equal(qFresh.canRefresh, true);
+        assert.equal(qFresh.planTier, 'Sample Plan');
+        assert.equal(qFresh.buckets.length, 2);
+        assert.equal(qFresh.buckets[0].id, 'gemini-5h');
+        assert.equal(qFresh.buckets[0].remainingPercent, 87.6);
+        assert.ok(qFresh.buckets[0].resetInSeconds > 3500);
+
+        const [r1, r2] = await Promise.all([
+          freshAdapter.refreshQuota({ dataDir: tmpDir }),
+          freshAdapter.refreshQuota({ dataDir: tmpDir }),
+        ]);
+        assert.equal(refreshCalls, 1, 'Concurrent refreshQuota calls must coalesce');
+        assert.equal(r1.supported, true);
+        assert.equal(r2.supported, true);
+
+        writeFileSync(
+          quotaSnapPath,
+          JSON.stringify({
+            updatedAt: Date.now() - 120_000,
+            quotaUpdatedAt: Date.now() - 120_000,
+            planTier: 'Sample Plan',
+            quota: { 'gemini-5h': { remaining_fraction: 0.5 } },
+          })
+        );
+        const qStale = freshAdapter.getQuota({ dataDir: tmpDir });
+        assert.equal(qStale.supported, true);
+        assert.equal(qStale.stale, true);
+
+        const missingAdapter = createAntigravityAdapter({
+          quotaSnapshotPath: join(tmpDir, 'does-not-exist-quota.json'),
+          canRefreshQuota: false,
+        });
+        const qMissing = missingAdapter.getQuota({ dataDir: tmpDir });
+        assert.equal(qMissing.supported, false);
+        assert.deepEqual(qMissing.buckets, []);
+      }
     } finally {
       await noopMcp.close();
     }

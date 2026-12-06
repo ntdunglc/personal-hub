@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
-  <link rel="stylesheet" href="/styles.css?v=14">
+  <link rel="stylesheet" href="/styles.css?v=15">
 </head>
 <body>
   <header class="topbar">
@@ -17,6 +17,22 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <div id="quota-wrap" class="quota-wrap" hidden>
+        <button type="button" class="btn btn-sm quota-pill" id="btn-quota" popovertarget="quota-popover" aria-label="View usage quota details">
+          <span class="dot-sm" id="quota-dot" aria-hidden="true"></span>
+          <span id="quota-pill-text">Quota</span>
+        </button>
+        <div id="quota-popover" popover="auto" class="quota-popover">
+          <div class="quota-pop-head">
+            <div class="quota-pop-title">
+              <strong id="quota-plan-tier">Usage Quota</strong>
+              <span class="muted" id="quota-updated">Updated —</span>
+            </div>
+            <button type="button" class="btn btn-xs" id="btn-quota-refresh" hidden title="Refresh quota">↻</button>
+          </div>
+          <div id="quota-buckets" class="quota-buckets"></div>
+        </div>
+      </div>
       <button type="button" class="btn btn-sm" id="btn-refresh" title="Refresh state">↻ Refresh</button>
     </div>
   </header>
@@ -392,6 +408,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=14"></script>
+  <script src="/app.js?v=15"></script>
 </body>
 </html>

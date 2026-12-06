@@ -3,7 +3,9 @@
 // Arguments are tokenized safely in JS and invoked with execCommand (no /bin/sh), passing context
 // both in HUB_* environment variables and optional {{PLACEHOLDER}} argv tokens.
 
+import { writeFileSync } from 'node:fs';
 import { execCommand } from './exec.mjs';
+import { getQuotaSnapshotPath, readQuotaSnapshotFile } from './quota.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
@@ -93,8 +95,11 @@ export function createCommandAdapter({
   spawnCmd = process.env.PERSONAL_HUB_CMD_SPAWN,
   sendCmd = process.env.PERSONAL_HUB_CMD_SEND,
   metaCmd = process.env.PERSONAL_HUB_CMD_META,
+  quotaCmd = process.env.PERSONAL_HUB_CMD_QUOTA,
   execFn = execCommand,
 } = {}) {
+  const hasQuotaCmd = () => Boolean(parseCommandTemplate(quotaCmd ?? process.env.PERSONAL_HUB_CMD_QUOTA));
+
   return {
     name: 'command',
 
@@ -197,6 +202,43 @@ export function createCommandAdapter({
         return { ok: false, error: (res.stderr || res.stdout || res.error || 'Command metadata lookup failed').trim() };
       }
       return { ok: true, metadata: parseJsonOrRaw(res.stdout) };
+    },
+
+    getQuota({ dataDir } = {}) {
+      const snapPath = getQuotaSnapshotPath(dataDir);
+      return readQuotaSnapshotFile(snapPath, {
+        source: 'command',
+        canRefresh: hasQuotaCmd(),
+      });
+    },
+
+    async refreshQuota({ dataDir } = {}) {
+      const tpl = parseCommandTemplate(quotaCmd ?? process.env.PERSONAL_HUB_CMD_QUOTA);
+      if (!tpl) {
+        return {
+          ok: false,
+          error: 'Command adapter quota refresh is not configured (set PERSONAL_HUB_CMD_QUOTA)',
+        };
+      }
+      const vars = { DATA_DIR: String(dataDir ?? '') };
+      const [file, ...rawArgs] = substituteTokens(tpl, vars);
+      const env = {
+        ...process.env,
+        HUB_OP: 'quota',
+        HUB_DATA_DIR: vars.DATA_DIR,
+      };
+      const res = await execFn(file, rawArgs, { timeoutMs: 20000, env });
+      if (!res.ok) {
+        return { ok: false, error: (res.stderr || res.stdout || res.error || 'Command quota refresh failed').trim() };
+      }
+      const parsed = parseJsonOrRaw(res.stdout);
+      const snapPath = getQuotaSnapshotPath(dataDir);
+      if (snapPath && parsed && (parsed.quota || parsed.buckets)) {
+        try {
+          writeFileSync(snapPath, JSON.stringify({ updatedAt: Date.now(), ...parsed }, null, 2) + '\n');
+        } catch {}
+      }
+      return this.getQuota({ dataDir });
     },
   };
 }

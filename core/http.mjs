@@ -11,6 +11,8 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export function getApiRouteTable(ops) {
   return [
     { method: 'GET', path: '/api/state', handler: () => ops.getState() },
+    { method: 'GET', path: '/api/quota', handler: () => ops.getQuota() },
+    { method: 'POST', path: '/api/quota/refresh', handler: () => ops.refreshQuota() },
     { method: 'POST', path: '/api/agents/register', handler: (d) => ops.registerAgent(d) },
     { method: 'POST', path: '/api/agents/spawn', handler: (d) => ops.spawnSession(d) },
     { method: 'POST', path: '/api/agents/handoff', handler: (d) => ops.handoffAgent(d) },

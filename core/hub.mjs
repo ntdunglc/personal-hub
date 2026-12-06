@@ -663,9 +663,57 @@ export function createHub({
       };
     },
 
+    getQuota() {
+      if (typeof activeAdapter.getQuota === 'function') {
+        try {
+          return activeAdapter.getQuota({ dataDir: DATA_DIR });
+        } catch (err) {
+          return {
+            ok: true,
+            supported: false,
+            source: activeAdapter.name,
+            updatedAt: null,
+            stale: false,
+            canRefresh: false,
+            planTier: null,
+            accountHint: null,
+            buckets: [],
+            reason: String(err?.message || err),
+          };
+        }
+      }
+      return {
+        ok: true,
+        supported: false,
+        source: activeAdapter.name,
+        updatedAt: null,
+        stale: false,
+        canRefresh: false,
+        planTier: null,
+        accountHint: null,
+        buckets: [],
+      };
+    },
+
+    async refreshQuota() {
+      if (typeof activeAdapter.refreshQuota !== 'function') {
+        return { ok: false, error: `Adapter "${activeAdapter.name}" does not support quota refresh` };
+      }
+      try {
+        const res = await activeAdapter.refreshQuota({ dataDir: DATA_DIR });
+        if (res?.ok && res?.supported) {
+          addLog(`Quota refreshed (${res.planTier || activeAdapter.name}, ${res.buckets?.length || 0} bucket(s))`);
+        }
+        return res;
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    },
+
     getState() {
       return {
         ...ops.status(),
+        quota: ops.getQuota(),
         agents: Object.values(state.agents)
           .map(enrichAgent)
           .sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0)),

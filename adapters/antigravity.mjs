@@ -1,12 +1,115 @@
 // Antigravity runtime adapter: delegates session spawn, message delivery, and metadata lookup to agentapi CLI.
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execCommand } from './exec.mjs';
+import { getQuotaSnapshotPath, readQuotaSnapshotFile } from './quota.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const CONVERSATION_ID_FIELD_RE = /(?:^|[^\\])"conversationId"\s*:\s*"([0-9a-f-]{36})"/i;
+
+const PTY_REFRESH_PY = `
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+agy = os.environ["HUB_AGY_BIN"]
+snap = os.environ["HUB_QUOTA_SNAPSHOT"]
+timeout_s = float(os.environ.get("HUB_QUOTA_TIMEOUT_S", "10"))
+prev_ts = 0
+try:
+    with open(snap, "r", encoding="utf-8") as f:
+        d = json.load(f)
+        prev_ts = int(d.get("quotaUpdatedAt") or d.get("updatedAt") or 0)
+except Exception:
+    pass
+
+t0 = time.monotonic()
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+proc = subprocess.Popen(
+    [agy],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    cwd=os.path.expanduser("~"),
+    env=env,
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave)
+
+refreshed = False
+deadline = t0 + timeout_s
+while time.monotonic() < deadline and proc.poll() is None:
+    r, _, _ = select.select([master], [], [], 0.15)
+    if r:
+        try:
+            if not os.read(master, 4096):
+                break
+        except OSError:
+            break
+    try:
+        with open(snap, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        ts = int(d.get("quotaUpdatedAt") or d.get("updatedAt") or 0)
+        if ts > prev_ts and d.get("quota") and len(d["quota"]) > 0:
+            refreshed = True
+            break
+    except Exception:
+        pass
+
+try:
+    os.write(master, b"\\x04\\x04")
+except OSError:
+    pass
+for _ in range(10):
+    if proc.poll() is not None:
+        break
+    time.sleep(0.1)
+if proc.poll() is None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+os.close(master)
+sys.exit(0 if refreshed else 2)
+`.trim();
+
+/** Locate the installed Antigravity CLI binary if present on this machine. */
+export function resolveAgyCliBinary() {
+  const override = String(process.env.PERSONAL_HUB_AGY_BIN || '').trim();
+  if (override) return existsSync(override) ? override : null;
+  const candidates = [
+    join(homedir(), '.local', 'bin', 'agy'),
+    '/opt/homebrew/bin/agy',
+    '/usr/local/bin/agy',
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+/** Check whether Antigravity CLI has a statusLine hook configured for quota capture. */
+export function hasAgyQuotaHookConfigured() {
+  try {
+    const settingsPath = join(homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+    if (!existsSync(settingsPath)) return false;
+    const cfg = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    return Boolean(cfg?.statusLine?.command && cfg?.statusLine?.enabled !== false);
+  } catch {
+    return false;
+  }
+}
 
 /** Extract the created conversation/session UUID from agentapi new-conversation output. */
 function extractSpawnSessionId(stdout, stderr) {
@@ -51,7 +154,23 @@ export function hasAgentApiAvailable() {
 }
 
 /** Create the Antigravity runtime adapter. */
-export function createAntigravityAdapter({ execFn = execCommand } = {}) {
+export function createAntigravityAdapter({
+  execFn = execCommand,
+  quotaSnapshotPath,
+  quotaStaleAfterMs,
+  canRefreshQuota,
+  refreshQuotaFn,
+} = {}) {
+  let inFlightRefresh = null;
+
+  const isRefreshAvailable = () => {
+    if (typeof canRefreshQuota === 'boolean') return canRefreshQuota;
+    if (typeof refreshQuotaFn === 'function') return true;
+    return process.platform !== 'win32' && Boolean(resolveAgyCliBinary()) && hasAgyQuotaHookConfigured();
+  };
+
+  const resolveSnapPath = (dataDir) => quotaSnapshotPath || getQuotaSnapshotPath(dataDir);
+
   return {
     name: 'antigravity',
 
@@ -118,6 +237,62 @@ export function createAntigravityAdapter({ execFn = execCommand } = {}) {
       } catch {
         return { ok: true, metadata: { raw: res.stdout.trim() } };
       }
+    },
+
+    getQuota({ dataDir } = {}) {
+      const snapPath = resolveSnapPath(dataDir);
+      return readQuotaSnapshotFile(snapPath, {
+        source: 'antigravity-cli-statusline',
+        canRefresh: isRefreshAvailable(),
+        staleAfterMs: quotaStaleAfterMs,
+      });
+    },
+
+    async refreshQuota({ dataDir, timeoutMs = 10000 } = {}) {
+      if (!isRefreshAvailable()) {
+        return {
+          ok: false,
+          error: 'Zero-token quota refresh requires Antigravity CLI with an enabled statusLine hook',
+        };
+      }
+      if (inFlightRefresh) return inFlightRefresh;
+
+      const snapPath = resolveSnapPath(dataDir);
+      const run = async () => {
+        if (typeof refreshQuotaFn === 'function') {
+          const custom = await refreshQuotaFn({ dataDir, snapshotPath: snapPath, timeoutMs });
+          if (custom && custom.ok === false) return custom;
+          return this.getQuota({ dataDir });
+        }
+        const agyBin = resolveAgyCliBinary();
+        if (!agyBin) {
+          return { ok: false, error: 'Antigravity CLI binary not found' };
+        }
+        const timeoutSec = Math.max(3, Math.min(30, Math.round(timeoutMs / 1000)));
+        const env = {
+          ...process.env,
+          PERSONAL_HUB_DATA_DIR: dataDir || '',
+          HUB_AGY_BIN: agyBin,
+          HUB_QUOTA_SNAPSHOT: snapPath,
+          HUB_QUOTA_TIMEOUT_S: String(timeoutSec),
+        };
+        const res = await execFn('python3', ['-c', PTY_REFRESH_PY], {
+          timeoutMs: (timeoutSec + 6) * 1000,
+          env,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: (res.stderr || res.stdout || res.error || 'Quota refresh timed out before statusLine update').trim(),
+          };
+        }
+        return this.getQuota({ dataDir });
+      };
+
+      inFlightRefresh = run().finally(() => {
+        inFlightRefresh = null;
+      });
+      return inFlightRefresh;
     },
   };
 }
