@@ -5,7 +5,7 @@
 
 import { existsSync, statSync, writeFileSync } from 'node:fs';
 import { execCommand } from './exec.mjs';
-import { getQuotaSnapshotPath, readQuotaSnapshotFile } from './quota.mjs';
+import { getQuotaSnapshotPath, normalizeQuotaBuckets, readQuotaSnapshotFile } from './quota.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
@@ -267,7 +267,17 @@ export function createCommandAdapter({
             error: 'PERSONAL_HUB_CMD_QUOTA returned invalid JSON object',
           };
         }
-        if (parsed.quota || parsed.buckets) {
+        if (parsed.quota !== undefined || parsed.buckets !== undefined) {
+          const buckets = normalizeQuotaBuckets(parsed.quota ?? parsed.buckets);
+          if (buckets.length === 0) {
+            const cur = this.getQuota({ dataDir });
+            return {
+              ok: false,
+              supported: Boolean(cur.supported),
+              canRefresh: true,
+              error: 'PERSONAL_HUB_CMD_QUOTA returned no valid quota buckets',
+            };
+          }
           if (snapPath) {
             try {
               writeFileSync(snapPath, JSON.stringify({ updatedAt: Date.now(), ...parsed }, null, 2) + '\n', { mode: 0o600 });

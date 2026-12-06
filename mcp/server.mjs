@@ -23,6 +23,12 @@ function readPackageVersion() {
 
 function parseCliArgs(argv) {
   const opts = {};
+  const requireNonEmpty = (val, flag) => {
+    if (!String(val ?? '').trim()) {
+      throw new Error(`${flag} requires a non-empty value`);
+    }
+    return val;
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') {
@@ -30,14 +36,16 @@ function parseCliArgs(argv) {
     } else if (arg === '-v' || arg === '--version') {
       opts.version = true;
     } else if (arg.startsWith('--data-dir=')) {
-      opts.dataDir = arg.slice('--data-dir='.length);
+      opts.dataDir = requireNonEmpty(arg.slice('--data-dir='.length), '--data-dir');
     } else if (arg === '--data-dir') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
         throw new Error('Missing value for --data-dir');
       }
-      opts.dataDir = argv[++i];
+      opts.dataDir = requireNonEmpty(argv[++i], '--data-dir');
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option "${arg}". Run with --help for usage.`);
+    } else {
+      throw new Error(`Unexpected argument "${arg}". Run with --help for usage.`);
     }
   }
   return opts;

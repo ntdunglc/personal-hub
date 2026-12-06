@@ -1457,8 +1457,12 @@ async function openInboxThread(threadKey) {
   }
   renderInbox();
   if (unreadIds.length) {
-    await postJson('/api/notifications/read', { ids: unreadIds });
-    loadState();
+    try {
+      await postJson('/api/notifications/read', { ids: unreadIds });
+      loadState();
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    }
   }
 }
 
@@ -1730,9 +1734,13 @@ $('#panel-agents').addEventListener('click', async (e) => {
   if (hb) {
     const a = (hubState.agents || []).find((x) => x.name === hb.dataset.heartbeat);
     if (!a) return;
-    const res = await postJson('/api/agents/register', { name: a.name, conversationId: a.conversationId, status: 'online' });
-    showToast(res.ok ? `Heartbeat refreshed for @${a.name}` : `Error: ${res.error}`);
-    loadState();
+    try {
+      const res = await postJson('/api/agents/register', { name: a.name, conversationId: a.conversationId, status: 'online' });
+      showToast(res.ok ? `Heartbeat refreshed for @${a.name}` : `Error: ${res.error}`);
+      loadState();
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    }
     return;
   }
   const edit = e.target.closest('[data-edit-agent]');
@@ -1745,15 +1753,24 @@ $('#panel-agents').addEventListener('click', async (e) => {
   if (meta) {
     $('#metadata-json').textContent = `Fetching via Personal Hub (${hubState.adapter || 'adapter'})…`;
     $('#dlg-metadata').showModal();
-    const res = await postJson('/api/agents/metadata', { target: meta.dataset.metaAgent });
-    $('#metadata-json').textContent = JSON.stringify(res, null, 2);
+    try {
+      const res = await postJson('/api/agents/metadata', { target: meta.dataset.metaAgent });
+      $('#metadata-json').textContent = JSON.stringify(res, null, 2);
+    } catch (err) {
+      $('#metadata-json').textContent = `Error: ${err?.message || err}`;
+      showToast(`Failed: ${err?.message || err}`);
+    }
     return;
   }
   const unreg = e.target.closest('[data-unreg]');
   if (unreg) {
-    const res = await postJson('/api/agents/unregister', { name: unreg.dataset.unreg });
-    showToast(res.ok ? `Removed @${unreg.dataset.unreg}` : `Error: ${res.error}`);
-    loadState();
+    try {
+      const res = await postJson('/api/agents/unregister', { name: unreg.dataset.unreg });
+      showToast(res.ok ? `Removed @${unreg.dataset.unreg}` : `Error: ${res.error}`);
+      loadState();
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    }
   }
 });
 
@@ -1827,9 +1844,13 @@ $('#schedules-list').addEventListener('click', async (e) => {
   if (open) return openConversation(open.dataset.openConv);
   const btn = e.target.closest('[data-sched-op]');
   if (!btn) return;
-  const res = await postJson('/api/schedules/manage', { id: btn.dataset.schedId, op: btn.dataset.schedOp });
-  showToast(res.ok ? `Schedule ${btn.dataset.schedOp} done` : `Error: ${res.error}`);
-  loadState();
+  try {
+    const res = await postJson('/api/schedules/manage', { id: btn.dataset.schedId, op: btn.dataset.schedOp });
+    showToast(res.ok ? `Schedule ${btn.dataset.schedOp} done` : `Error: ${res.error}`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
 });
 
 $('#btn-open-notify').addEventListener('click', () => {
@@ -1961,8 +1982,12 @@ $('#inbox-reader').addEventListener('click', async (e) => {
   const readThreadBtn = e.target.closest('[data-read-thread]');
   if (readThreadBtn) {
     const ids = String(readThreadBtn.dataset.readThread || '').split(',').filter(Boolean);
-    await postJson('/api/notifications/read', ids.length ? { ids } : {});
-    loadState();
+    try {
+      await postJson('/api/notifications/read', ids.length ? { ids } : {});
+      loadState();
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    }
     return;
   }
   const suggestBtn = e.target.closest('[data-suggest-notif]');
@@ -2000,18 +2025,25 @@ $('#inbox-reader').addEventListener('click', async (e) => {
       };
     }).filter((a) => a.selectedSuggestion || a.customText);
     batchBtn.disabled = true;
-    const res = await postJson('/api/notifications/reply', {
-      id: notifId,
-      answers,
-      note: draft.note || '',
-    });
-    if (!res.ok) {
+    try {
+      const res = await postJson('/api/notifications/reply', {
+        id: notifId,
+        answers,
+        note: draft.note || '',
+      });
+      if (!res.ok) {
+        syncDecisionFooterDom(notifId);
+        return showToast(`Failed: ${res.error || 'reply error'}`);
+      }
+      inboxDrafts.delete(notifId);
+      showToast(`Sent batch reply (${answers.length} item${answers.length === 1 ? '' : 's'})`);
+      loadState(true);
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
       syncDecisionFooterDom(notifId);
-      return showToast(`Failed: ${res.error || 'reply error'}`);
+    } finally {
+      batchBtn.disabled = false;
     }
-    inboxDrafts.delete(notifId);
-    showToast(`Sent batch reply (${answers.length} item${answers.length === 1 ? '' : 's'})`);
-    loadState(true);
     return;
   }
   const qrBtn = e.target.closest('[data-send-quick-reply]');
@@ -2021,26 +2053,35 @@ $('#inbox-reader').addEventListener('click', async (e) => {
     const text = String(draft.quickReply || '').trim();
     if (!text) return showToast('Enter a reply first');
     qrBtn.disabled = true;
-    const res = await postJson('/api/agents/send', {
-      target: qrBtn.dataset.replyTarget,
-      from: 'user-ui',
-      kind: 'direct',
-      threadId: qrBtn.dataset.replyThread || '',
-      inReplyTo: qrBtn.dataset.replyParent || '',
-      title: qrBtn.dataset.replyTitle || 'Reply from user',
-      message: text,
-    });
-    qrBtn.disabled = false;
-    if (!res.ok) return showToast(`Failed: ${res.delivery?.error || res.error}`);
-    draft.quickReply = '';
-    showToast(`Reply sent to @${res.target}`);
-    loadState(true);
+    try {
+      const res = await postJson('/api/agents/send', {
+        target: qrBtn.dataset.replyTarget,
+        from: 'user-ui',
+        kind: 'direct',
+        threadId: qrBtn.dataset.replyThread || '',
+        inReplyTo: qrBtn.dataset.replyParent || '',
+        title: qrBtn.dataset.replyTitle || 'Reply from user',
+        message: text,
+      });
+      if (!res.ok) return showToast(`Failed: ${res.delivery?.error || res.error}`);
+      draft.quickReply = '';
+      showToast(`Reply sent to @${res.target}`);
+      loadState(true);
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    } finally {
+      qrBtn.disabled = false;
+    }
   }
 });
 
 $('#btn-mark-read').addEventListener('click', async () => {
-  await postJson('/api/notifications/read', {});
-  loadState();
+  try {
+    await postJson('/api/notifications/read', {});
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
 });
 
 loadState();

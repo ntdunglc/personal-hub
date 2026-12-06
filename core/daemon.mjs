@@ -56,11 +56,17 @@ Environment variables:
 
 function parseArgs(argv) {
   const opts = {};
+  const requireNonEmpty = (val, flag) => {
+    if (!String(val ?? '').trim()) {
+      throw new Error(`${flag} requires a non-empty value`);
+    }
+    return val;
+  };
   const takeValue = (i, flag) => {
     if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
       throw new Error(`Missing value for ${flag}`);
     }
-    return argv[i + 1];
+    return requireNonEmpty(argv[i + 1], flag);
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -70,27 +76,29 @@ function parseArgs(argv) {
     } else if (arg === '-v' || arg === '--version') {
       opts.version = true;
     } else if (arg.startsWith('--data-dir=')) {
-      opts.dataDir = arg.slice('--data-dir='.length);
+      opts.dataDir = requireNonEmpty(arg.slice('--data-dir='.length), '--data-dir');
     } else if (arg === '--data-dir') {
       opts.dataDir = takeValue(i++, '--data-dir');
     } else if (arg.startsWith('--adapter=')) {
-      opts.adapter = arg.slice('--adapter='.length);
+      opts.adapter = requireNonEmpty(arg.slice('--adapter='.length), '--adapter');
     } else if (arg === '--adapter') {
       opts.adapter = takeValue(i++, '--adapter');
     } else if (arg.startsWith('--timezone=')) {
-      opts.timezone = arg.slice('--timezone='.length);
+      opts.timezone = requireNonEmpty(arg.slice('--timezone='.length), '--timezone');
     } else if (arg === '--timezone') {
       opts.timezone = takeValue(i++, '--timezone');
     } else if (arg.startsWith('--http-port=')) {
-      opts.httpPortRaw = arg.slice('--http-port='.length);
+      opts.httpPortRaw = requireNonEmpty(arg.slice('--http-port='.length), '--http-port');
     } else if (arg === '--http-port') {
       opts.httpPortRaw = takeValue(i++, '--http-port');
     } else if (arg.startsWith('--http-host=')) {
-      opts.httpHost = arg.slice('--http-host='.length);
+      opts.httpHost = requireNonEmpty(arg.slice('--http-host='.length), '--http-host');
     } else if (arg === '--http-host') {
       opts.httpHost = takeValue(i++, '--http-host');
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option "${arg}". Run with --help for usage.`);
+    } else {
+      throw new Error(`Unexpected argument "${arg}". Run with --help for usage.`);
     }
   }
   return opts;

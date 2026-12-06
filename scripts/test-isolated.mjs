@@ -843,8 +843,8 @@ try {
 
   // Direct unit regression tests for extractSpawnSessionId precedence in adapters/antigravity.mjs
   {
-    const decoyId = '11111111-1111-4111-8111-111111111111';
-    const realNewId = '22222222-2222-4222-8222-222222222222';
+    const decoyId = randomUUID();
+    const realNewId = randomUUID();
     const agyJsonAdapter = createAntigravityAdapter({
       execFn: async () => ({
         ok: true,
@@ -864,7 +864,7 @@ try {
     assert.equal(resJson.sessionId, realNewId);
     assert.equal(resJson.conversationId, realNewId);
 
-    const realFallbackId = '33333333-3333-4333-8333-333333333333';
+    const realFallbackId = randomUUID();
     const agyRegexFallbackAdapter = createAntigravityAdapter({
       execFn: async () => ({
         ok: true,
@@ -875,7 +875,7 @@ try {
     const resTargeted = await agyRegexFallbackAdapter.spawnSession(`reporting to (${decoyId})`);
     assert.equal(resTargeted.sessionId, realFallbackId);
 
-    const bareUuidId = '44444444-4444-4444-8444-444444444444';
+    const bareUuidId = randomUUID();
     const agyBareAdapter = createAntigravityAdapter({
       execFn: async () => ({ ok: true, stdout: `${bareUuidId}\n`, stderr: '' }),
     });
@@ -999,7 +999,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=20') && uiHtml.includes('/app.js?v=20'));
+      assert.ok(uiHtml.includes('/styles.css?v=21') && uiHtml.includes('/app.js?v=21'));
       assert.ok(uiHtml.includes('id="toast" class="toast" popover="manual"'), '#toast must use popover="manual" for top-layer display');
       assert.ok(!uiHtml.includes('id="toast" class="toast" role="status" aria-live="polite" hidden'), '#toast must not carry static hidden attribute alongside popover="manual"');
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
@@ -1014,7 +1014,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=20`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=21`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1032,7 +1032,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=20`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=21`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1262,6 +1262,35 @@ try {
         assert.equal(badAdapterCode, 2, 'Unknown --adapter must exit with code 2');
         assert.match(badAdapterErr, /^Error: Unknown Personal Hub adapter "bogus"/m);
         assert.ok(!badAdapterErr.includes('    at '), 'Unknown --adapter must not print a stack trace');
+
+        // Unexpected positional arguments & explicit empty flag values must exit 2 cleanly (no stack trace)
+        const cliRejectionCases = [
+          [DAEMON_MJS, ['status'], /Unexpected argument "status"/],
+          [DAEMON_MJS, ['--adapter='], /--adapter requires a non-empty value/],
+          [DAEMON_MJS, ['--adapter', ''], /--adapter requires a non-empty value/],
+          [DAEMON_MJS, ['--data-dir='], /--data-dir requires a non-empty value/],
+          [DAEMON_MJS, ['--data-dir', '   '], /--data-dir requires a non-empty value/],
+          [DAEMON_MJS, ['--timezone='], /--timezone requires a non-empty value/],
+          [DAEMON_MJS, ['--http-port='], /--http-port requires a non-empty value/],
+          [DAEMON_MJS, ['--http-host='], /--http-host requires a non-empty value/],
+          [MCP_MJS, ['bogus'], /Unexpected argument "bogus"/],
+          [MCP_MJS, ['--data-dir='], /--data-dir requires a non-empty value/],
+          [MCP_MJS, ['--data-dir', ''], /--data-dir requires a non-empty value/],
+        ];
+        for (const [scriptPath, cliArgsCase, expectedRe] of cliRejectionCases) {
+          const p = spawn(process.execPath, [scriptPath, ...cliArgsCase], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let errOut = '';
+          p.stderr.on('data', (c) => { errOut += c.toString(); });
+          const exitCode = await new Promise((resolvePromise) => {
+            p.once('exit', (code) => resolvePromise(code));
+          });
+          assert.equal(exitCode, 2, `${scriptPath} ${cliArgsCase.join(' ')} must exit 2`);
+          assert.match(errOut, /^Error:/m);
+          assert.match(errOut, expectedRe);
+          assert.ok(!errOut.includes('    at '), `Must not print a stack trace for ${cliArgsCase.join(' ')}`);
+        }
 
         const mcpHelpOut = execFileSync(process.execPath, [MCP_MJS, '--help', '--data-dir', untouchedDir], {
           encoding: 'utf8',
@@ -1802,6 +1831,24 @@ try {
         const emptyStdoutRes = await emptyStdoutQuotaAdapter.refreshQuota({ dataDir: cmdQuotaDir });
         assert.equal(emptyStdoutRes.ok, false, 'Empty stdout without snapshot update must return ok: false');
         assert.match(String(emptyStdoutRes.error || ''), /no JSON output/i);
+
+        // Empty quota map or empty buckets array must fail cleanly WITHOUT overwriting existing valid snapshot
+        for (const emptyPayload of [
+          JSON.stringify({ planTier: 'Pro', quota: {} }),
+          JSON.stringify({ planTier: 'Pro', buckets: [] }),
+        ]) {
+          const emptyBucketsAdapter = createCommandAdapter({
+            quotaCmd: '["mock-quota"]',
+            execFn: async () => ({ ok: true, stdout: emptyPayload, stderr: '' }),
+          });
+          const emptyBucketsRes = await emptyBucketsAdapter.refreshQuota({ dataDir: cmdQuotaDir });
+          assert.equal(emptyBucketsRes.ok, false, `Empty quota buckets (${emptyPayload}) must return ok: false`);
+          assert.match(String(emptyBucketsRes.error || ''), /no valid quota buckets/i);
+          const preserved = emptyBucketsAdapter.getQuota({ dataDir: cmdQuotaDir });
+          assert.equal(preserved.supported, true, 'Prior valid quota snapshot must remain intact');
+          assert.equal(preserved.planTier, 'Old Plan', 'Prior valid planTier must not be overwritten');
+          assert.equal(preserved.buckets[0].remainingPercent, 70, 'Prior valid bucket must not be overwritten');
+        }
       }
     } finally {
       await noopMcp.close();
