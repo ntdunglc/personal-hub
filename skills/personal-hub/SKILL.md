@@ -38,8 +38,8 @@ When Personal Hub is enabled and viewing its dashboard helps the user, include t
   - Set `kind` to `"direct"` (default), `"report"` (upward status/results to your manager), `"delegation"` (task handoff), or `"onboarding"`. The envelope and inbox record are labeled with `kind`, and `topic` defaults to `agent.<kind>` unless overridden.
 
 ### 2. Persistent Scheduling (Survives Restarts & Mac Reboots)
-- Use `hub_schedule_create` whenever the user wants a schedule that survives app restarts or reboots:
-  - **Recurring cron:** `triggerType: "cron"`, `cron: "0 9 * * 1-5"`, `timezone: "America/New_York"`
+- Use `hub_schedule_create` whenever the user wants a schedule that survives app restarts or reboots (`catchUp: true` by default for both `cron` and `once`, coalescing missed cron windows into a single catch-up run on wake/boot; set `catchUp: false` to skip missed windows):
+  - **Recurring cron:** `triggerType: "cron"`, `cron: "0 9 * * 1-5"`, `timezone: "America/New_York"`, `catchUp: true`
   - **One-shot date/time:** `triggerType: "once"`, `runAt: "2026-12-24T10:00:00-05:00"`, `catchUp: true`
   - **Event-triggered wake:** `triggerType: "event"`, `eventTopic: "deploy.*"`
 - Choose `action`:

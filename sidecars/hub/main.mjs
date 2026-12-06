@@ -821,6 +821,7 @@ const ops = {
 
     if (op === 'enable') {
       sched.enabled = true;
+      sched.enabledAt = Date.now();
       saveState();
       addLog(`Schedule enabled: "${sched.name}"`);
       return { ok: true, schedule: sched };
@@ -870,6 +871,11 @@ const ops = {
       process.exit(0);
     }, 100);
     return { ok: true, reloading: true, bootId: BOOT_ID, pid: process.pid };
+  },
+
+  async tick() {
+    await schedulerTick();
+    return { ok: true, counts: ops.status().counts };
   },
 };
 
@@ -1008,6 +1014,23 @@ async function schedulerTick() {
           s.lastBucket = z.bucket;
           saveState();
           executeSchedule(s, { reason: `cron:${s.cron}` }).catch(() => {});
+        } else if (s.catchUp !== false) {
+          const baselineMs = Math.max(
+            Number(s.lastRunAt) || 0,
+            Number(s.enabledAt) || 0,
+            Number(s.createdAt) || 0
+          );
+          if (baselineMs > 0 && baselineMs < nowMs) {
+            const nextAfterBaseline = computeNextCronRun(s.cron, tz, baselineMs);
+            if (nextAfterBaseline !== null && nextAfterBaseline <= nowMs) {
+              const missedBucket = getZonedParts(new Date(nextAfterBaseline), tz).bucket;
+              if (s.lastBucket !== missedBucket) {
+                s.lastBucket = z.bucket;
+                saveState();
+                executeSchedule(s, { reason: `cron-catchup:${s.cron}` }).catch(() => {});
+              }
+            }
+          }
         }
       } catch (e) {
         s.lastStatus = 'error';

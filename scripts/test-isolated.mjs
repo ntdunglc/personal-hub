@@ -345,7 +345,186 @@ try {
   const delSched = await mcp.callTool('hub_schedule_manage', { id: schedId, op: 'delete' });
   assert.equal(delSched.data.ok, true);
 
-  // 13. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
+  // 13. Missed-cron catchUp (coalescing, opt-out, pause/re-enable hygiene, and on-time matching)
+  const baseNowMs = Date.now();
+  const minAgo = (mins) => new Date(baseNowMs - mins * 60000).getUTCMinutes();
+  const missedCron = `${minAgo(4)},${minAgo(3)},${minAgo(2)} * * * *`;
+
+  // Reload sidecar1 cleanly first so we can seed backdated cron schedules on disk
+  const exit1 = new Promise((resolvePromise) => {
+    sidecar.once('exit', (code) => resolvePromise(code));
+  });
+  const rel1 = await rpc('reload');
+  assert.equal(rel1.ok, true);
+  assert.equal(await exit1, 0);
+
+  const seededState = JSON.parse(readFileSync(stateFile, 'utf8'));
+  seededState.schedules = [
+    {
+      id: 'catchup-missed',
+      name: 'Missed Cron CatchUp',
+      enabled: true,
+      triggerType: 'cron',
+      cron: missedCron,
+      timezone: 'UTC',
+      runAt: '',
+      eventTopic: '',
+      action: 'wake_agent',
+      targetAgent: 'chief-of-staff',
+      conversationId: envConvId,
+      fallbackNewConversation: false,
+      model: 'flash',
+      title: 'Missed Cron CatchUp',
+      prompt: 'Catch up missed windows.',
+      sound: 'Glass',
+      maxRuns: null,
+      runCount: 0,
+      catchUp: true,
+      lastRunAt: null,
+      lastBucket: null,
+      lastStatus: 'pending',
+      lastError: null,
+      createdAt: baseNowMs - 10 * 60000,
+    },
+    {
+      id: 'optout-missed',
+      name: 'Missed Cron OptOut',
+      enabled: true,
+      triggerType: 'cron',
+      cron: missedCron,
+      timezone: 'UTC',
+      runAt: '',
+      eventTopic: '',
+      action: 'wake_agent',
+      targetAgent: 'chief-of-staff',
+      conversationId: envConvId,
+      fallbackNewConversation: false,
+      model: 'flash',
+      title: 'Missed Cron OptOut',
+      prompt: 'Should skip missed windows.',
+      sound: 'Glass',
+      maxRuns: null,
+      runCount: 0,
+      catchUp: false,
+      lastRunAt: null,
+      lastBucket: null,
+      lastStatus: 'pending',
+      lastError: null,
+      createdAt: baseNowMs - 10 * 60000,
+    },
+    {
+      id: 'paused-old',
+      name: 'Paused Old Cron',
+      enabled: false,
+      triggerType: 'cron',
+      cron: missedCron,
+      timezone: 'UTC',
+      runAt: '',
+      eventTopic: '',
+      action: 'wake_agent',
+      targetAgent: 'chief-of-staff',
+      conversationId: envConvId,
+      fallbackNewConversation: false,
+      model: 'flash',
+      title: 'Paused Old Cron',
+      prompt: 'Should reset baseline on enable.',
+      sound: 'Glass',
+      maxRuns: null,
+      runCount: 0,
+      catchUp: true,
+      lastRunAt: baseNowMs - 15 * 60000,
+      lastBucket: null,
+      lastStatus: 'ok',
+      lastError: null,
+      createdAt: baseNowMs - 20 * 60000,
+    },
+    {
+      id: 'ontime-every-min',
+      name: 'OnTime Every Min',
+      enabled: true,
+      triggerType: 'cron',
+      cron: '* * * * *',
+      timezone: 'UTC',
+      runAt: '',
+      eventTopic: '',
+      action: 'wake_agent',
+      targetAgent: 'chief-of-staff',
+      conversationId: envConvId,
+      fallbackNewConversation: false,
+      model: 'flash',
+      title: 'OnTime Every Min',
+      prompt: 'Normal on-time match.',
+      sound: 'Glass',
+      maxRuns: null,
+      runCount: 0,
+      catchUp: true,
+      lastRunAt: null,
+      lastBucket: null,
+      lastStatus: 'pending',
+      lastError: null,
+      createdAt: baseNowMs - 1000,
+    },
+  ];
+  writeFileSync(stateFile, JSON.stringify(seededState, null, 2));
+
+  // Boot sidecar2 against seeded state and trigger deterministic tick
+  sidecar = spawn(
+    process.execPath,
+    ['--import', pathToFileURL(mockSdkLoader).href, MAIN_MJS],
+    {
+      env: {
+        ...process.env,
+        PERSONAL_HUB_DATA_DIR: tmpDir,
+        ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  for (let i = 0; i < 60 && !existsSync(sockPath); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(existsSync(sockPath), 'Sidecar2 hub.sock did not appear');
+
+  await rpc('tick');
+  let schedMap = {};
+  for (let i = 0; i < 40; i++) {
+    const ls = await mcp.callTool('hub_schedule_list');
+    schedMap = Object.fromEntries(ls.data.schedules.map((s) => [s.id, s]));
+    if (schedMap['catchup-missed']?.lastStatus === 'ok' && schedMap['ontime-every-min']?.lastStatus === 'ok') {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  // Second tick in same minute must NOT double-fire either catchup or on-time
+  await rpc('tick');
+  await new Promise((r) => setTimeout(r, 80));
+  const ls2 = await mcp.callTool('hub_schedule_list');
+  schedMap = Object.fromEntries(ls2.data.schedules.map((s) => [s.id, s]));
+
+  assert.equal(schedMap['catchup-missed'].runCount, 1, '3 missed cron occurrences must coalesce into 1 catch-up run');
+  assert.equal(schedMap['catchup-missed'].lastStatus, 'ok');
+  assert.ok(schedMap['catchup-missed'].lastBucket, 'lastBucket must be set after catch-up');
+  assert.equal(schedMap['optout-missed'].runCount, 0, 'catchUp: false must skip missed cron windows');
+  assert.equal(schedMap['ontime-every-min'].runCount, 1, 'on-time cron must run once without double-firing');
+
+  const inboxRes = await mcp.callTool('hub_inbox', { limit: 20 });
+  const catchupNotif = inboxRes.data.items.find((n) => n.topic === 'schedule.catchup-missed');
+  const ontimeNotif = inboxRes.data.items.find((n) => n.topic === 'schedule.ontime-every-min');
+  assert.ok(catchupNotif?.subtitle.includes(`cron-catchup:${missedCron}`), 'catch-up reason must be cron-catchup:<expr>');
+  assert.ok(ontimeNotif?.subtitle.includes('cron:* * * * *'), 'on-time reason must remain cron:<expr>');
+
+  // Re-enabling a paused schedule resets baseline and must NOT fire historical catch-up
+  const enPaused = await mcp.callTool('hub_schedule_manage', { id: 'paused-old', op: 'enable' });
+  assert.equal(enPaused.data.ok, true);
+  assert.ok(enPaused.data.schedule.enabledAt >= baseNowMs, 'enable must record enabledAt');
+  await rpc('tick');
+  await new Promise((r) => setTimeout(r, 80));
+  const ls3 = await mcp.callTool('hub_schedule_list');
+  const pausedAfter = ls3.data.schedules.find((s) => s.id === 'paused-old');
+  assert.equal(pausedAfter.runCount, 0, 're-enabled paused schedule must not fire stale catch-up');
+
+  // 14. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
   const exitPromise = new Promise((resolvePromise) => {
     sidecar.once('exit', (code) => resolvePromise(code));
   });

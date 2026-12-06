@@ -149,7 +149,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Title for the notification, message, or spawned conversation.' },
         prompt: { type: 'string', description: 'Prompt or notification body delivered when triggered.' },
         maxRuns: { type: 'number', description: 'Auto-disable after N runs (defaults to 1 for triggerType="once").' },
-        catchUp: { type: 'boolean', description: 'For one-shot schedules, still fire on next boot if missed while Mac was asleep (default: true).' },
+        catchUp: { type: 'boolean', description: 'For cron and one-shot schedules, fire once on next boot/wake if missed while asleep (coalesces multiple missed cron runs; default: true).' },
       },
     },
   },
