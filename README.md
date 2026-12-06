@@ -13,6 +13,7 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
     - `long-running` agents may only report to `chief-of-staff` (or be top-level).
     - `worker` agents may report to `chief-of-staff` or a `long-running` agent (never another `worker`).
   - **Peer Learning & Upward Reporting**: Agents at any tier are encouraged to message peers (`hub_send_to_agent`) or emit `learning.*` events to share discoveries and reusable patterns, while task completions and blockers report strictly upward along the 3-tier chain.
+  - **External Communications Gate**: Read-only external access is allowed, while all outbound/write external actions (GitHub pushes/PRs, emails, external posts, third-party writes) must be prepared locally and routed through `chief-of-staff` for user approval or execution.
   - Discovery (`hub_discover_agents`) enriches every agent with `effectiveStatus` and `directReports`, and supports filtering by `agentType`, `reportsTo`, `capability`, `workspace`, `projectId`, `tag`, `status`, `subscription`, `includeHidden`, and free-text `query`.
 - **Notifications, Pub/Sub & Agent Messaging**:
   - `hub_send_to_agent`: Wakes and messages agents by name or `conversationId` with structured `kind` labels (`direct`, `report`, `delegation`, `onboarding`).

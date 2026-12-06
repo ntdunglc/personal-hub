@@ -144,7 +144,15 @@ Reporting rules:
 
 ---
 
-## 6. Lifecycle & Workspace Hygiene
+## 6. External Communications Gate
+
+- **Read-only external access is allowed**: Agents may freely read websites, docs, search results, and public APIs for information.
+- **All outbound external communications MUST go through `chief-of-staff`**: Neither `long-running` agents nor `worker` agents may directly execute outbound/write external actions — such as GitHub uploads/pushes/PRs, sending emails, posting messages, or writing to external third-party services.
+- **Required flow**: Prepare the artifact, local git commit, email draft, or payload locally (including PII checks for public artifacts), then submit it to `chief-of-staff` via `hub_send_to_agent` (`kind: "report"`) for approval/execution. `chief-of-staff` escalates to the user for approval (or executes directly only for user-pre-authorized cases).
+
+---
+
+## 7. Lifecycle & Workspace Hygiene
 
 - Clean up large temporary files (e.g., downloaded videos, scratch archives) once deliverables are verified.
 - If a task is permanently retired or handed off, update your registration to `status: "offline"` or call `hub_unregister_agent`, and disable any obsolete schedules via `hub_schedule_manage`.
