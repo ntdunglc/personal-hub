@@ -94,12 +94,22 @@ function writeStateNow(s = state) {
 function saveState() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
+    saveTimer = null;
     try {
       writeStateNow(state);
     } catch (e) {
       console.error('[personal-hub] failed to save state:', e);
     }
   }, 120);
+}
+function flushStateNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try {
+    writeStateNow(state);
+  } catch (e) {
+    console.error('[personal-hub] failed to flush state:', e);
+  }
 }
 
 function addLog(msg) {
@@ -850,6 +860,17 @@ const ops = {
     saveState();
     return { ok: true };
   },
+
+  reload() {
+    addLog('Graceful reload requested; flushing state and exiting for supervisor restart');
+    flushStateNow();
+    setTimeout(() => {
+      try { ipcServerRef?.close(); } catch {}
+      try { if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}
+      process.exit(0);
+    }, 100);
+    return { ok: true, reloading: true, bootId: BOOT_ID, pid: process.pid };
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -1003,6 +1024,7 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 // Unix Domain Socket IPC Server (for personal_hub_mcp & local CLI tools)
 // ---------------------------------------------------------------------------
+let ipcServerRef = null;
 function startIpcServer() {
   try {
     if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH);
@@ -1044,12 +1066,18 @@ function startIpcServer() {
     addLog(`IPC Unix socket listening at ${SOCK_PATH}`);
   });
 
+  ipcServerRef = ipc;
   const cleanup = () => {
     try { if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}
   };
+  const shutdown = () => {
+    flushStateNow();
+    cleanup();
+    process.exit(0);
+  };
   process.on('exit', cleanup);
-  process.on('SIGINT', () => { cleanup(); process.exit(0); });
-  process.on('SIGTERM', () => { cleanup(); process.exit(0); });
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
   return ipc;
 }
 
