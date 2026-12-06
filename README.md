@@ -42,8 +42,42 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
 ## Bundled Skills
 
 - **`personal-hub`** (`skills/personal-hub/SKILL.md`): Core workflows for agent registration, peer discovery, persistent scheduling, and pub/sub events.
-- **`long-running-agent`** (`skills/long-running-agent/SKILL.md`): Operating manual for long-running domain owners — self-registration, worker delegation, same-session scheduling, and mandatory upward reporting.
-- **`handoff`** (`skills/handoff/SKILL.md`): Runbook for transferring owned resources, Hub registrations, schedules, and context to a fresh standalone session.
+- **`chief-of-staff`** (`skills/chief-of-staff/SKILL.md`): Top-tier coordinator manual — 3-tier org management, durable `homeDir`, team onboarding, External Communications Gate, and test-before-reload governance.
+- **`long-running-agent`** (`skills/long-running-agent/SKILL.md`): Operating manual for long-running domain owners — self-registration, durable `homeDir`, worker delegation, same-session scheduling, and mandatory upward reporting.
+- **`handoff`** (`skills/handoff/SKILL.md`): Runbook for transferring owned resources, `homeDir`, Hub registrations, schedules, and context to a fresh standalone session.
+
+## Testing & Safe Reload
+
+**Always pass isolated tests before reloading the live sidecar daemon.**
+
+### 1. Zero-Dependency Isolated Test Suite
+
+Run the built-in test harness (uses a temporary `PERSONAL_HUB_DATA_DIR`, mocked `sidecar_sdk`, and mocked `ANTIGRAVITY_AGENTAPI_EXE`, leaving `~/.gemini/antigravity/personal-hub/` untouched):
+
+```bash
+npm test
+# or directly:
+node scripts/test-isolated.mjs
+```
+
+This verifies syntax across all JS/MJS files, MCP `tools/list` schemas, `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_PROJECT_ID` auto-population, `homeDir` defaults and containment, 3-tier hierarchy validation, discovery filters, `sendToAgent` kinds, schedule CRUD, graceful `reload`, and MCP `offlineFallback`.
+
+### 2. Isolated Antigravity Instance / Sidecar Testing
+
+- **Sidecar + MCP isolation**: Set `PERSONAL_HUB_DATA_DIR=/tmp/personal-hub-dev` when launching `sidecars/hub/main.mjs` or `mcp/server.mjs` so `state.json`, `hub.sock`, and `agents/` never collide with your live hub.
+- **Dedicated `language_server` environment (macOS)**: Antigravity's `language_server` binary supports isolated root directories and random ports so plugins/sidecars can be tested without touching `~/.gemini`:
+  ```bash
+  /Applications/Antigravity.app/Contents/Resources/bin/language_server \
+    -gemini_dir=/tmp/agy-test-gemini \
+    -app_data_dir=antigravity \
+    -config_dir=config \
+    -standalone=true \
+    -http_server_port=0 \
+    -https_server_port=0 \
+    -lsp_port=0
+  ```
+- **Session profiles & plugin validation**: `agentapi new-conversation --profile=<profile>` isolates conversation profiles, and `agy plugin validate --strict .` validates `plugin.json` and component discovery when the `agy` CLI is installed.
+- **Reloading the live sidecar**: Only after isolated tests pass, send `{ "op": "reload" }` over `~/.gemini/antigravity/personal-hub/hub.sock` (`/rpc`) so the sidecar flushes `state.json` and exits `0` for Antigravity's supervisor (`"restart_policy": "always"`) to restart cleanly.
 
 ## Installation
 

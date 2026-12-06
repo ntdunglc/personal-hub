@@ -1,0 +1,10 @@
+{
+  "name": "personal-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Always-on Antigravity plugin: persistent scheduling, notifications, and 3-tier agent registry.",
+  "scripts": {
+    "test": "node scripts/test-isolated.mjs"
+  }
+}

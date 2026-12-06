@@ -59,7 +59,7 @@ Guidelines:
 Every `chief-of-staff` and `long-running` agent maintains its persistent memory and operating files inside `~/.gemini/antigravity/personal-hub/agents/<agent-name>/` (returned as `homeDir` on registration/discovery). Unlike per-conversation brain/scratch folders, `homeDir` survives session rotations, restarts, and handoffs.
 
 Recommended layout inside `homeDir`:
-- **`rules.md`**: Standing instructions, user preferences, constraints, and learned lessons for this domain.
+- **`rules.md`**: Standing instructions, **user-specific preferences, custom policies, approval thresholds, pre-authorized actions**, and learned lessons for this domain. (Keep skills universal; store user-specific preferences in `homeDir/rules.md` and update them continuously as the user gives feedback.)
 - **`state.json`**: Structured domain state (tracked items, cursors, timestamps, active worker conversation IDs, schedule IDs).
 - **`notes.md`**: Running research notes, decisions, and peer discoveries.
 - **`handoff.md`**: Latest continuity snapshot so a replacement session can resume immediately.
