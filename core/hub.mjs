@@ -260,6 +260,134 @@ export function createHub({
     };
   }
 
+  const MAX_INBOX_NOTIFICATIONS = 400;
+  const MAX_OPS_NOTIFICATIONS = 200;
+  const MAX_DELIVERY_PREVIEW_CHARS = 1000;
+  const BOUNDED_CONCURRENCY = 4;
+
+  function isInboxKind(kind) {
+    return kind === 'user_notification' || kind === 'agent_message';
+  }
+
+  function isProtectedInboxItem(n) {
+    if (!n || !isInboxKind(n.kind)) return false;
+    return !n.read || (Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
+  }
+
+  function truncateStr(val, maxLen = MAX_DELIVERY_PREVIEW_CHARS) {
+    const s = String(val ?? '');
+    if (s.length <= maxLen) return s;
+    return `${s.slice(0, Math.max(0, maxLen - 13))}…[truncated]`;
+  }
+
+  function sanitizeDeliveryEntry(entry) {
+    if (entry === null || entry === undefined) return null;
+    if (typeof entry !== 'object') return truncateStr(entry);
+    const out = {};
+    for (const key of [
+      'ok',
+      'adapter',
+      'target',
+      'sessionId',
+      'conversationId',
+      'archived',
+      'noop',
+      'unsupported',
+      'skipped',
+      'retrying',
+      'statusCode',
+    ]) {
+      if (entry[key] !== undefined) out[key] = entry[key];
+    }
+    if (entry.error !== undefined && entry.error !== null && entry.error !== '') {
+      out.error = truncateStr(entry.error);
+    }
+    if (entry.summary !== undefined && entry.summary !== null && entry.summary !== '') {
+      const s = String(entry.summary);
+      const isEchoJson = entry.ok === true && /^\s*\{\s*"(?:response|sendMessage)"/.test(s);
+      if (!isEchoJson) {
+        out.summary = truncateStr(s, entry.ok === true ? 240 : MAX_DELIVERY_PREVIEW_CHARS);
+      }
+    }
+    if (entry.macos && typeof entry.macos === 'object') {
+      out.macos = {
+        ok: Boolean(entry.macos.ok),
+        ...(entry.macos.skipped ? { skipped: true } : {}),
+        ...(entry.macos.error ? { error: truncateStr(entry.macos.error, 300) } : {}),
+      };
+    }
+    if (typeof entry.output === 'string' && entry.output.trim()) {
+      const maxOut = entry.ok === true ? 240 : MAX_DELIVERY_PREVIEW_CHARS;
+      out.output = truncateStr(entry.output.trim(), maxOut);
+    }
+    if (entry.result !== undefined && entry.result !== null) {
+      if (typeof entry.result === 'string') {
+        const maxRes = entry.ok === true ? 240 : MAX_DELIVERY_PREVIEW_CHARS;
+        out.result = truncateStr(entry.result, maxRes);
+      } else if (typeof entry.result === 'object') {
+        const rawJson = JSON.stringify(entry.result);
+        const maxObj = entry.ok === true ? 240 : MAX_DELIVERY_PREVIEW_CHARS;
+        if (rawJson.length <= maxObj) {
+          out.result = entry.result;
+        } else if (entry.ok !== true) {
+          out.summary = out.summary || truncateStr(rawJson);
+        }
+      }
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  function sanitizeDelivery(delivery) {
+    if (delivery === null || delivery === undefined) return null;
+    if (Array.isArray(delivery)) {
+      return delivery.slice(0, 50).map(sanitizeDeliveryEntry);
+    }
+    return sanitizeDeliveryEntry(delivery);
+  }
+
+  function pruneNotifications(list) {
+    const all = Array.isArray(list) ? list : [];
+    const inbox = [];
+    const opsLog = [];
+    for (const n of all) {
+      if (!n || typeof n !== 'object') continue;
+      if (isInboxKind(n.kind)) inbox.push(n);
+      else opsLog.push(n);
+    }
+    inbox.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    opsLog.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+    const keptInbox = [];
+    const readInbox = [];
+    for (const n of inbox) {
+      if (isProtectedInboxItem(n)) keptInbox.push(n);
+      else readInbox.push(n);
+    }
+    const readBudget = Math.max(0, MAX_INBOX_NOTIFICATIONS - keptInbox.length);
+    const finalInbox = keptInbox.concat(readInbox.slice(0, readBudget));
+    const finalOps = opsLog.slice(0, MAX_OPS_NOTIFICATIONS);
+
+    const merged = finalInbox.concat(finalOps);
+    merged.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return merged;
+  }
+
+  async function runWithConcurrency(items, concurrency, fn) {
+    const arr = Array.isArray(items) ? items : [];
+    if (!arr.length) return [];
+    const results = new Array(arr.length);
+    let nextIdx = 0;
+    const workerCount = Math.min(Math.max(1, Number(concurrency) || BOUNDED_CONCURRENCY), arr.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (nextIdx < arr.length) {
+        const idx = nextIdx++;
+        results[idx] = await fn(arr[idx], idx);
+      }
+    });
+    await Promise.allSettled(workers);
+    return results;
+  }
+
   function writeStateNow(s) {
     const tmp = STATE_FILE + '.tmp';
     writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
@@ -268,7 +396,8 @@ export function createHub({
 
   function loadState() {
     try {
-      const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+      const rawText = readFileSync(STATE_FILE, 'utf8');
+      const parsed = JSON.parse(rawText);
       const agents = parsed.agents || {};
       let migrated = false;
       for (const a of Object.values(agents)) {
@@ -277,11 +406,38 @@ export function createHub({
           migrated = true;
         }
       }
+      const rawNotifs = Array.isArray(parsed.notifications) ? parsed.notifications : [];
+      const sanitizedNotifs = rawNotifs.map((n) => {
+        if (!n || typeof n !== 'object') return n;
+        const next = { ...n };
+        if (next.delivery !== undefined && next.delivery !== null) {
+          const prevStr = JSON.stringify(next.delivery);
+          const clean = sanitizeDelivery(next.delivery);
+          const cleanStr = JSON.stringify(clean);
+          if (cleanStr !== prevStr) {
+            next.delivery = clean;
+            migrated = true;
+          }
+        }
+        if (next.userResponse && typeof next.userResponse === 'object' && next.userResponse.delivery) {
+          const prevStr = JSON.stringify(next.userResponse.delivery);
+          const clean = sanitizeDelivery(next.userResponse.delivery);
+          const cleanStr = JSON.stringify(clean);
+          if (cleanStr !== prevStr) {
+            next.userResponse = { ...next.userResponse, delivery: clean };
+            migrated = true;
+          }
+        }
+        return next;
+      });
+      const prunedNotifs = pruneNotifications(sanitizedNotifs);
+      if (prunedNotifs.length !== rawNotifs.length) migrated = true;
+
       const loaded = {
         version: 1,
         agents,
         schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
-        notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
+        notifications: prunedNotifs,
         logs: Array.isArray(parsed.logs) ? parsed.logs : [],
       };
       if (migrated) writeStateNow(loaded);
@@ -343,11 +499,11 @@ export function createHub({
       ...(Array.isArray(entry.items) && entry.items.length ? { items: entry.items } : {}),
       ...(entry.userResponse !== undefined ? { userResponse: entry.userResponse } : {}),
       payload: entry.payload ?? null,
-      delivery: entry.delivery ?? null,
+      delivery: sanitizeDelivery(entry.delivery ?? null),
       read: Boolean(entry.read),
       createdAt: Date.now(),
     };
-    state.notifications = [item, ...(state.notifications || [])].slice(0, 200);
+    state.notifications = pruneNotifications([item, ...(state.notifications || [])]);
     saveState();
     return item;
   }
@@ -538,6 +694,27 @@ export function createHub({
           const spawnedId = result.sessionId || result.conversationId;
           if (result.ok && spawnedId) {
             sched.conversationId = spawnedId;
+            if (target && !target.unregistered && state.agents[target.name]) {
+              const prevAgent = state.agents[target.name];
+              if (prevAgent.conversationId && prevAgent.conversationId !== spawnedId) {
+                const chain = appendHandoffStretch(prevAgent, spawnedId, {
+                  reason: 'wake-fallback',
+                  summary: `Schedule "${sched.name}" wake failed; spawned replacement session.`,
+                  now,
+                });
+                state.agents[target.name] = {
+                  ...prevAgent,
+                  conversationId: spawnedId,
+                  generation: chain.generation,
+                  previousConversationId: chain.previousConversationId,
+                  handoffHistory: chain.handoffHistory,
+                  stretchStartedAt: chain.stretchStartedAt,
+                  status: 'online',
+                  lastHeartbeatAt: now,
+                };
+                addLog(`Synced @${target.name} to fallback session ${spawnedId.slice(0, 8)}… (Gen ${chain.generation})`);
+              }
+            }
           }
         }
         pushNotification({
@@ -624,7 +801,7 @@ export function createHub({
     tickInFlight = (async () => {
       const now = new Date();
       const nowMs = now.getTime();
-      const launched = [];
+      const dueTasks = [];
       for (const s of state.schedules) {
         if (!s.enabled) continue;
         if (runningSchedules.has(s.id)) continue;
@@ -642,7 +819,7 @@ export function createHub({
           if (Number.isNaN(targetMs)) continue;
           const due = nowMs >= targetMs && (isRetrying || s.catchUp !== false || (nowMs - targetMs) <= 120000);
           if (due && !s.lastRunAt) {
-            launched.push(executeSchedule(s, { reason: isRetrying ? 'once-retry' : 'once' }).catch(() => {}));
+            dueTasks.push(() => executeSchedule(s, { reason: isRetrying ? 'once-retry' : 'once' }).catch(() => {}));
           }
         } else if (s.triggerType === 'cron') {
           try {
@@ -651,7 +828,7 @@ export function createHub({
             if (s.lastBucket === z.bucket) continue;
             const parsed = parseCron(s.cron);
             if (matchesCron(parsed, now, tz)) {
-              launched.push(executeSchedule(s, { reason: `cron:${s.cron}`, scheduledBucket: z.bucket }).catch(() => {}));
+              dueTasks.push(() => executeSchedule(s, { reason: `cron:${s.cron}`, scheduledBucket: z.bucket }).catch(() => {}));
             } else if (s.catchUp !== false || isRetrying) {
               const baselineMs = Math.max(
                 Number(s.lastRunAt) || 0,
@@ -663,7 +840,7 @@ export function createHub({
                 if (nextAfterBaseline !== null && nextAfterBaseline <= nowMs) {
                   const missedBucket = getZonedParts(new Date(nextAfterBaseline), tz).bucket;
                   if (s.lastBucket !== missedBucket) {
-                    launched.push(executeSchedule(s, { reason: `cron-catchup:${s.cron}`, scheduledBucket: z.bucket }).catch(() => {}));
+                    dueTasks.push(() => executeSchedule(s, { reason: `cron-catchup:${s.cron}`, scheduledBucket: z.bucket }).catch(() => {}));
                   }
                 }
               }
@@ -674,7 +851,9 @@ export function createHub({
           }
         }
       }
-      if (launched.length) await Promise.allSettled(launched);
+      if (dueTasks.length) {
+        await runWithConcurrency(dueTasks, BOUNDED_CONCURRENCY, (task) => task());
+      }
     })().finally(() => {
       tickInFlight = null;
     });
@@ -783,6 +962,12 @@ export function createHub({
     },
 
     getState() {
+      const inboxAll = state.notifications.filter((n) => isInboxKind(n.kind));
+      const protectedInbox = inboxAll.filter(isProtectedInboxItem);
+      const readInbox = inboxAll.filter((n) => !isProtectedInboxItem(n));
+      const visibleInbox = protectedInbox.concat(readInbox.slice(0, Math.max(0, 200 - protectedInbox.length)));
+      const visibleOps = state.notifications.filter((n) => !isInboxKind(n.kind)).slice(0, 100);
+      const visibleNotifs = visibleInbox.concat(visibleOps).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       return {
         ...ops.status(),
         quota: ops.getQuota(),
@@ -793,7 +978,7 @@ export function createHub({
           ...s,
           nextRunAt: computeNextScheduleRun(s),
         })),
-        notifications: state.notifications.slice(0, 100),
+        notifications: visibleNotifs,
         logs: state.logs.slice(0, 60),
       };
     },
@@ -1298,7 +1483,19 @@ export function createHub({
         );
       }
       list.sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0));
-      return { ok: true, count: list.length, agents: list };
+      const total = list.length;
+      const offset = Math.max(0, Number.isFinite(Number(params.offset)) ? Math.floor(Number(params.offset)) : 0);
+      const rawLimit = params.limit !== undefined && params.limit !== null && params.limit !== ''
+        ? Math.floor(Number(params.limit))
+        : null;
+      let paged = offset > 0 ? list.slice(offset) : list;
+      if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit >= 0) {
+        paged = paged.slice(0, rawLimit);
+      }
+      if (parseBool(params.compact, false)) {
+        paged = paged.map(({ handoffHistory: _hh, metadata: _md, ...rest }) => rest);
+      }
+      return { ok: true, count: paged.length, total, ...(offset ? { offset } : {}), agents: paged };
     },
 
     async inspectAgentMetadata(params = {}) {
@@ -1499,7 +1696,7 @@ export function createHub({
         target: resolvedTarget,
         answers,
         note,
-        delivery: sendRes.delivery,
+        delivery: sanitizeDelivery(sendRes.delivery),
       };
       flushStateNow();
       return { ok: true, notification: notif, delivery: sendRes };
@@ -1526,10 +1723,15 @@ export function createHub({
         deliveries.push({ target: process.platform === 'darwin' ? 'user (macOS)' : 'user (desktop)', ...mac });
       }
 
-      const subscribers = Object.values(state.agents).filter(
-        (a) => a.status !== 'offline' && (a.subscriptions || []).some((pat) => matchTopic(pat, topic))
-      );
-      for (const agent of subscribers) {
+      const subscribers = Object.values(state.agents)
+        .map(enrichAgent)
+        .filter(
+          (a) =>
+            a.effectiveStatus !== 'offline' &&
+            a.effectiveStatus !== 'stale' &&
+            (a.subscriptions || []).some((pat) => matchTopic(pat, topic))
+        );
+      const subDeliveries = await runWithConcurrency(subscribers, BOUNDED_CONCURRENCY, async (agent) => {
         const body = [
           `[Personal Hub Event]`,
           `Topic: ${topic}`,
@@ -1539,18 +1741,24 @@ export function createHub({
           payload ? `\nPayload:\n${JSON.stringify(payload, null, 2)}` : '',
         ].filter(Boolean).join('\n');
         const res = await activeAdapter.sendMessage(agent.conversationId, body, { title: `[${topic}] ${title}` });
-        deliveries.push({ target: `agent:${agent.name}`, conversationId: agent.conversationId, sessionId: agent.conversationId, ...res });
+        return { target: `agent:${agent.name}`, conversationId: agent.conversationId, sessionId: agent.conversationId, ...res };
+      });
+      for (const d of subDeliveries) {
+        if (d) deliveries.push(d);
       }
 
       const eventSchedules = state.schedules.filter(
         (s) => s.enabled && s.triggerType === 'event' && matchTopic(s.eventTopic, topic)
       );
-      for (const sched of eventSchedules) {
+      const schedDeliveries = await runWithConcurrency(eventSchedules, BOUNDED_CONCURRENCY, async (sched) => {
         const res = await executeSchedule(sched, {
           reason: `event:${topic}`,
           eventContext: { topic, from, title, message, payload },
         });
-        deliveries.push({ target: `schedule:${sched.name}`, ...res });
+        return { target: `schedule:${sched.name}`, ...res };
+      });
+      for (const d of schedDeliveries) {
+        if (d) deliveries.push(d);
       }
 
       const record = pushNotification({
@@ -1706,9 +1914,27 @@ export function createHub({
     inbox(params = {}) {
       const limit = Math.min(200, Math.max(1, Number(params.limit || 40)));
       const unreadOnly = Boolean(params.unreadOnly);
+      const kindFilter = String(params.kind || '').trim().toLowerCase();
+      const threadFilter = String(params.threadId || '').trim();
+      const participantFilter = String(params.participant || '').trim().replace(/^@+/, '').toLowerCase();
       let items = state.notifications;
       if (unreadOnly) items = items.filter((n) => !n.read);
-      return { ok: true, unreadCount: state.notifications.filter((n) => !n.read).length, items: items.slice(0, limit) };
+      if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
+      if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
+      if (participantFilter) {
+        items = items.filter((n) => {
+          const fields = [n.from, n.to, n.replyTo]
+            .map((v) => String(v || '').trim().replace(/^@+/, '').toLowerCase())
+            .filter(Boolean);
+          return fields.some((f) => f === participantFilter || f.split(/[\s,]+/).includes(participantFilter));
+        });
+      }
+      return {
+        ok: true,
+        unreadCount: state.notifications.filter((n) => !n.read).length,
+        total: items.length,
+        items: items.slice(0, limit),
+      };
     },
 
     markNotificationsRead(params = {}) {
@@ -1899,7 +2125,12 @@ export function createHub({
       clearTimeout(initialTickTimerRef);
       initialTickTimerRef = null;
     }
-    if (flush) flushStateNow();
+    if (flush) {
+      flushStateNow();
+    } else if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     try { ipcServerRef?.close(); } catch {}
     ipcServerRef = null;
     try { if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}

@@ -1088,7 +1088,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=23') && uiHtml.includes('/app.js?v=23'));
+      assert.ok(uiHtml.includes('/styles.css?v=24') && uiHtml.includes('/app.js?v=24'));
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
@@ -1115,7 +1115,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=23`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=24`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1128,13 +1128,15 @@ try {
           uiJsText.includes('formatParticipantsLabel') &&
           uiJsText.includes('data-quick-reply-target') &&
           uiJsText.includes('data-archive-agent') &&
+          uiJsText.includes('flushRawStoreJson') &&
+          uiJsText.includes('isStoreTabActive') &&
           uiJsText.includes('showPopover()') &&
           uiJsText.includes('hidePopover()')
       );
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=23`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=24`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -2486,6 +2488,182 @@ if (op === 'spawn') {
       const text = readFileSync(file, 'utf8');
       const m = text.match(legacyRe);
       assert.equal(m, null, `Unexpected legacy term "${m?.[0]}" found in ${file}`);
+    }
+  }
+
+  // 24. Phase A scaling & hygiene regression tests: separate retention, delivery compaction, pagination/filters, stale subscriber guard, fallback identity sync, and README 14-tool parity
+  {
+    const scaleDir = join(tmpDir, 'scale-hygiene-test');
+    mkdirSync(scaleDir, { recursive: true });
+    const bloatedStatePath = join(scaleDir, 'state.json');
+    const hugeBlob = 'A'.repeat(30000);
+    const staleSid = randomUUID();
+    const freshSid = randomUUID();
+    const fallbackOldSid = randomUUID();
+    const fallbackNewSid = randomUUID();
+    writeFileSync(
+      bloatedStatePath,
+      JSON.stringify({
+        version: 1,
+        agents: {
+          'stale-sub': {
+            name: 'stale-sub',
+            conversationId: staleSid,
+            agentType: 'worker',
+            subscriptions: ['scale.*'],
+            status: 'online',
+            ttlMinutes: 1,
+            registeredAt: Date.now() - 3600_000,
+            lastHeartbeatAt: Date.now() - 3600_000,
+          },
+        },
+        schedules: [],
+        notifications: [
+          {
+            id: randomUUID(),
+            kind: 'agent_message',
+            topic: 'agent.report',
+            from: 'worker-a',
+            to: 'lead-a',
+            title: 'Bloated legacy delivery',
+            message: 'Report body',
+            delivery: { ok: true, output: hugeBlob, result: { sendMessage: { ok: true, args: [hugeBlob] } } },
+            read: true,
+            createdAt: Date.now() - 5000,
+          },
+        ],
+        logs: [],
+      }),
+    );
+    const bloatedSizeBefore = statSync(bloatedStatePath).size;
+    assert.ok(bloatedSizeBefore > 50000, 'Seeded bloated state.json should exceed 50 KB before load compaction');
+
+    let wakeCalls = 0;
+    const scaleAdapter = {
+      name: 'scale-mock',
+      async spawnSession() {
+        return { ok: true, sessionId: fallbackNewSid, conversationId: fallbackNewSid, output: 'B'.repeat(25000) };
+      },
+      async sendMessage(sid) {
+        wakeCalls++;
+        if (sid === fallbackOldSid) return { ok: false, error: 'Session retired' };
+        return { ok: true, result: { sendMessage: { ok: true, args: ['C'.repeat(25000)] } } };
+      },
+    };
+    const scaleHub = createHub({ dataDir: scaleDir, adapter: scaleAdapter });
+    try {
+      const compactedSizeAfter = statSync(bloatedStatePath).size;
+      assert.ok(compactedSizeAfter < 5000, `Expected legacy state.json compaction < 5 KB, got ${compactedSizeAfter} bytes`);
+
+      // Register fresh subscriber + fallback target + 2 extra agents for pagination/compact testing
+      scaleHub.ops.registerAgent({
+        name: 'fresh-sub',
+        conversationId: freshSid,
+        agentType: 'lead',
+        subscriptions: ['scale.*'],
+        metadata: { bigNote: 'keep-out-of-compact' },
+      });
+      scaleHub.ops.registerAgent({
+        name: 'fallback-agent',
+        conversationId: fallbackOldSid,
+        agentType: 'lead',
+      });
+      scaleHub.ops.registerAgent({ name: 'extra-worker', agentType: 'worker', reportsTo: 'fresh-sub' });
+
+      // Create an unread user decision card, then flood 220 operational events — unread decision card must NEVER be evicted!
+      const decisionRes = await scaleHub.ops.notifyUser({
+        title: 'Critical Approval',
+        from: 'fresh-sub',
+        message: 'Approve deploy?',
+        threadId: 'thread-approval-1',
+        macos: false,
+        items: [{ title: 'Ship', suggestions: ['Yes', 'No'] }],
+      });
+      const decisionId = decisionRes.notification.id;
+
+      // Also test stale subscriber guard: emitEvent('scale.ping') wakes fresh-sub ONLY, NOT stale-sub
+      const evFirst = await scaleHub.ops.emitEvent({
+        topic: 'scale.ping',
+        from: 'tester',
+        title: 'Scale ping',
+        message: 'Ping subscribers',
+      });
+      assert.deepEqual(evFirst.matchedAgents, ['fresh-sub'], 'emitEvent must skip stale subscribers');
+
+      // Flood 220 operational events to prove ops logs cap at 200 and never evict Inbox decision cards
+      for (let i = 0; i < 220; i++) {
+        await scaleHub.ops.emitEvent({ topic: `noise.${i}`, from: 'cron-noise', title: `Noise ${i}` });
+      }
+      const inboxAll = scaleHub.ops.inbox({ kind: 'user_notification', threadId: 'thread-approval-1', participant: 'fresh-sub' });
+      assert.equal(inboxAll.items.length, 1, 'Unread decision card must survive 220+ operational events');
+      assert.equal(inboxAll.items[0].id, decisionId);
+      const opsItems = scaleHub.ops.inbox({ kind: 'event', limit: 200 });
+      assert.ok(opsItems.total <= 200, `Operational event retention must stay capped at <= 200, got ${opsItems.total}`);
+
+      // Verify delivery payload bounding on new writes (no 25 KB blobs saved)
+      const sentLarge = await scaleHub.ops.sendToAgent({
+        target: 'fresh-sub',
+        from: 'extra-worker',
+        title: 'Large delivery check',
+        message: 'Checking delivery truncation',
+      });
+      assert.equal(sentLarge.ok, true);
+      const savedDeliveryJson = JSON.stringify(sentLarge.notification.delivery || {});
+      assert.ok(savedDeliveryJson.length < 1600, `Saved delivery blob must be bounded, got ${savedDeliveryJson.length} chars`);
+
+      // hub_discover_agents compact + limit + offset
+      const compactDisc = scaleHub.ops.discoverAgents({ compact: true, limit: 2, offset: 1 });
+      assert.equal(compactDisc.count, 2);
+      assert.equal(compactDisc.total, 4);
+      assert.equal(compactDisc.offset, 1);
+      for (const a of compactDisc.agents) {
+        assert.equal(a.handoffHistory, undefined, 'compact=true must omit handoffHistory');
+        assert.equal(a.metadata, undefined, 'compact=true must omit metadata');
+        assert.ok(Array.isArray(a.directReports), 'compact=true must preserve directReports');
+        assert.ok(a.effectiveStatus, 'compact=true must preserve effectiveStatus');
+      }
+
+      // wake_agent fallbackNewConversation updates registered agent sessionId + appends handoffHistory
+      const fbSched = scaleHub.ops.createSchedule({
+        name: 'Fallback Identity Sync',
+        triggerType: 'once',
+        runAt: new Date(Date.now() + 60000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'fallback-agent',
+        fallbackNewConversation: true,
+        prompt: 'Run fallback check',
+      });
+      assert.equal(fbSched.ok, true);
+      const fbRun = await scaleHub.ops.manageSchedule({ id: fbSched.schedule.id, op: 'run_now' });
+      assert.equal(fbRun.ok, true);
+      const synced = scaleHub.ops.discoverAgents({ query: 'fallback-agent' }).agents[0];
+      assert.equal(synced.conversationId, fallbackNewSid, 'wake_agent fallback must sync agent conversationId');
+      assert.equal(synced.previousConversationId, fallbackOldSid);
+      assert.equal(synced.generation, 2);
+      assert.equal(synced.handoffHistory[0].reason, 'wake-fallback');
+    } finally {
+      scaleHub.stop({ flush: false });
+    }
+
+    // README.md MCP tools table must document all 14 MCP tools
+    const readmeText = readFileSync(join(ROOT, 'README.md'), 'utf8');
+    for (const toolName of [
+      'hub_status',
+      'hub_register_agent',
+      'hub_spawn_session',
+      'hub_handoff_agent',
+      'hub_unregister_agent',
+      'hub_archive_session',
+      'hub_discover_agents',
+      'hub_send_to_agent',
+      'hub_notify_user',
+      'hub_emit_event',
+      'hub_schedule_create',
+      'hub_schedule_list',
+      'hub_schedule_manage',
+      'hub_inbox',
+    ]) {
+      assert.ok(readmeText.includes(`\`${toolName}\``), `README.md must list MCP tool ${toolName}`);
     }
   }
 

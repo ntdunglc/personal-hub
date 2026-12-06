@@ -41,7 +41,6 @@ Before cutting over, audit **every owned resource** so nothing is left dangling:
 {
   "prompt": "<Structured Handoff Brief — see template below>",
   "title": "<Clear Session Title>",
-  "model": "flash",
   "from": "<agent-name>"
 }
 ```
@@ -58,7 +57,7 @@ Read the `agent-home` skill (and `team-lead` or `chief-of-staff` if applicable).
 - Retiring session ID (`oldSessionId`): `<old-session-id>`
 - Registered Hub name: `<agent-name>` (type: `<chief-of-staff | lead | worker>`)
 - Durable Home Folder (`homeDir`): `<homeDir path>` (or `"None"` for stateless workers)
-- Reports to: `<manager-name>` (`<manager-session-id>`)
+- Reports to: `<manager-name>` (route by registered slug or discover via `hub_discover_agents`)
 - Workspace: `<workspace-path>`
 
 ## 2. Owned Resources & Processes
@@ -116,9 +115,10 @@ Once `[handoff-ack] READY` is received from the incoming session:
 3. **Notify New Session & Report Upward**:
    - Send `[handoff-complete]` (`kind: "handoff"`) to `newSessionId` via `hub_send_to_agent` confirming cutover is live, schedules migrated, and ephemeral ports/processes cleared so it may call `hub_register_agent` (`status: "online"`) and resume work/services.
    - Report the completed handoff upward to your manager (`reportsTo`, e.g. `chief-of-staff`) via `hub_send_to_agent` (`kind: "report"`), including `oldSessionId → newSessionId`, new `generation`, migrated schedules, and cleanup confirmation.
-4. **Enter Read-Only Archival Standby**:
+4. **Archive Retired Session & Enter Read-Only Archival Standby**:
    - Take **no new tasks** in the old session.
-   - Remain available on standby to answer read-only historical `kind: "query"` messages from successor sessions.
+   - If the active runtime supports session archiving (`capabilities.archiveSession === true`), archive the retired session by explicit `oldSessionId` via `hub_archive_session({ sessionId: "<old-session-id>", archived: true })` (never call `hub_unregister_agent` by slug after handoff, as that would remove the active successor!).
+   - Remain available in transcript history to answer read-only historical `kind: "query"` messages from successor sessions.
 
 ---
 

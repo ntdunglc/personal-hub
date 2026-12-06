@@ -35,7 +35,7 @@ On startup, onboarding, or after major state changes, register with
   "role": "Chief of Staff",
   "description": "Top-level coordinator supporting domain leads and standalone workers, external approvals, and team health.",
   "capabilities": ["coordination", "onboarding", "delegation", "approvals", "escalation"],
-  "workspace": "~/workspace",
+  "workspace": "<workspace-path>",
   "status": "online",
   "ttlMinutes": 1440
 }
@@ -97,7 +97,7 @@ On startup, onboarding, or after major state changes, register with
 
 ## 6. Test-Before-Reload Governance
 
-- Any maintainer modifying Personal Hub (`core/*`, `adapters/*`, `mcp/*`, `ui/*`, `skills/*`, or host wrappers) **must pass isolated tests first** (`node scripts/test-isolated.mjs` against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII/portability audit) before reloading the live Personal Hub daemon.
+- Any maintainer modifying Personal Hub (`core/*`, `adapters/*`, `mcp/*`, `ui/*`, `skills/*`, or host wrappers) **must pass its isolated verification suite** (against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII/portability checks) before reloading the live Personal Hub daemon.
 - Never approve or trigger a live daemon reload on untested edits.
 
 ---

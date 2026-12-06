@@ -58,8 +58,9 @@ personal-hub/
 | `hub_register_agent` | Register or refresh agent heartbeat, `homeDir`, capabilities, and reporting link |
 | `hub_spawn_session` | Spawn a new standalone session via the active adapter (with optional `registerAs`) |
 | `hub_handoff_agent` | Atomically cut over agent to a new session, update `handoffHistory`, and migrate schedules |
-| `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` |
-| `hub_discover_agents` | Search and filter registered agents with `directReports` & `effectiveStatus` |
+| `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` (optional `archive: true`) |
+| `hub_archive_session` | Archive or unarchive a session via the active adapter (optional `unregister: true`) |
+| `hub_discover_agents` | Search, filter, and paginate registered agents (`compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
 | `hub_send_to_agent` | Wake and message an agent (`direct`, `report`, `delegation`, `onboarding`, `handoff`, `query`) |
 | `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |

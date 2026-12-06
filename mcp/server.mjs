@@ -242,6 +242,9 @@ const TOOLS = [
         status: { type: 'string', description: 'Filter by effective status (online, idle, busy, stale, offline).' },
         subscription: { type: 'string', description: 'Filter to agents whose subscriptions match this topic.' },
         query: { type: 'string', description: 'Free-text search across name, agentType, reportsTo, role, description, capabilities, tags, subscriptions, workspace, projectId, and previousConversationId.' },
+        compact: { type: 'boolean', description: 'Omit bulky handoffHistory and metadata arrays/objects for concise context-efficient discovery (default: false).' },
+        limit: { type: 'number', description: 'Optional maximum number of agent records to return.' },
+        offset: { type: 'number', description: 'Optional zero-based offset for pagination (default: 0).' },
       },
     },
   },
@@ -393,7 +396,10 @@ const TOOLS = [
       type: 'object',
       properties: {
         unreadOnly: { type: 'boolean', description: 'Only return unread items.' },
-        limit: { type: 'number', description: 'Max items to return (default: 40).' },
+        kind: { type: 'string', description: 'Filter by item kind (e.g. "user_notification", "agent_message", "schedule_run", "event", "agent_spawn", "agent_archive", "handoff").' },
+        threadId: { type: 'string', description: 'Filter to items belonging to this conversation threadId.' },
+        participant: { type: 'string', description: 'Filter to items where from, to, or replyTo matches this agent/user slug.' },
+        limit: { type: 'number', description: 'Max items to return (default: 40, max: 200).' },
       },
     },
   },
@@ -416,6 +422,20 @@ const TOOL_TO_OP = {
   hub_inbox: 'inbox',
 };
 
+function resolveIpcTimeoutMs() {
+  const explicit = Number(process.env.PERSONAL_HUB_IPC_TIMEOUT_MS);
+  if (Number.isFinite(explicit) && explicit >= 1000) return Math.round(explicit);
+  const cmdCandidates = [
+    process.env.PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS,
+    process.env.PERSONAL_HUB_CMD_SEND_TIMEOUT_MS,
+    process.env.PERSONAL_HUB_CMD_TIMEOUT_MS,
+  ]
+    .map((v) => Number(v))
+    .filter((n) => Number.isFinite(n) && n >= 1000);
+  const maxCmdMs = cmdCandidates.length ? Math.max(...cmdCandidates) : 120000;
+  return Math.max(135000, maxCmdMs + 15000);
+}
+
 function callHubDaemon(op, params = {}) {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify({ op, params });
@@ -428,7 +448,7 @@ function callHubDaemon(op, params = {}) {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
         },
-        timeout: 65000,
+        timeout: resolveIpcTimeoutMs(),
       },
       (res) => {
         let data = '';
@@ -617,13 +637,41 @@ function offlineFallback(toolName, args = {}) {
       );
     }
     list.sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0));
-    return { ok: true, running: false, hint, count: list.length, agents: list };
+    const total = list.length;
+    const offset = Math.max(0, Number.isFinite(Number(args.offset)) ? Math.floor(Number(args.offset)) : 0);
+    const rawLimit = args.limit !== undefined && args.limit !== null && args.limit !== ''
+      ? Math.floor(Number(args.limit))
+      : null;
+    let paged = offset > 0 ? list.slice(offset) : list;
+    if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit >= 0) {
+      paged = paged.slice(0, rawLimit);
+    }
+    if (Boolean(args.compact)) {
+      paged = paged.map(({ handoffHistory: _hh, metadata: _md, ...rest }) => rest);
+    }
+    return { ok: true, running: false, hint, count: paged.length, total, ...(offset ? { offset } : {}), agents: paged };
   }
   if (toolName === 'hub_schedule_list' && snapshot) {
     return { ok: true, running: false, hint, schedules: snapshot.schedules || [] };
   }
   if (toolName === 'hub_inbox' && snapshot) {
-    return { ok: true, running: false, hint, items: (snapshot.notifications || []).slice(0, 40) };
+    const limit = Math.min(200, Math.max(1, Number(args.limit || 40)));
+    const kindFilter = String(args.kind || '').trim().toLowerCase();
+    const threadFilter = String(args.threadId || '').trim();
+    const participantFilter = String(args.participant || '').trim().replace(/^@+/, '').toLowerCase();
+    let items = snapshot.notifications || [];
+    if (args.unreadOnly) items = items.filter((n) => !n.read);
+    if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
+    if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
+    if (participantFilter) {
+      items = items.filter((n) => {
+        const fields = [n.from, n.to, n.replyTo]
+          .map((v) => String(v || '').trim().replace(/^@+/, '').toLowerCase())
+          .filter(Boolean);
+        return fields.some((f) => f === participantFilter || f.split(/[\s,]+/).includes(participantFilter));
+      });
+    }
+    return { ok: true, running: false, hint, total: items.length, items: items.slice(0, limit) };
   }
   return { ok: false, running: false, error: hint };
 }

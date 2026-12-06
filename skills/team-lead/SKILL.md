@@ -97,7 +97,6 @@ sessions never spawn child sessions.
    {
      "prompt": "<Task Brief — see template below>",
      "title": "<Short Task Title>",
-     "model": "flash",
      "from": "<your-name>",
      "registerAs": {
        "name": "<optional-worker-slug>",
@@ -119,7 +118,7 @@ Include these five elements when delegating to a standalone worker:
 2. **Scope & Files**: Exact paths/directories the worker owns and what NOT to touch.
 3. **Constraints**: Compatibility rules, safety limits, style conventions.
 4. **Verification**: Exact checks/tests the worker must run before finishing.
-5. **Report-Back Contract**: Instruct the worker to register if recurring and report back to `<your-name>` (include your `sessionId` / `conversationId`) via `hub_send_to_agent` (`kind: "report"`) once done or blocked — with status, summary, verified files/results, and blockers.
+5. **Report-Back Contract**: Instruct the worker to register if recurring and report back to `<your-name>` (by registered slug, or discovered via `hub_discover_agents`) via `hub_send_to_agent` (`kind: "report"`) once done or blocked — with status, summary, verified files/results, and blockers.
 
 ---
 

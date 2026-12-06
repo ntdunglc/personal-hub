@@ -146,6 +146,19 @@ function openConversation(conversationId) {
 const tabs = $$('.tablist [role="tab"]');
 const panels = $$('.panels > [role="tabpanel"]');
 
+let storeJsonDirty = true;
+
+function isStoreTabActive() {
+  return $('#tab-store')?.ariaSelected === 'true';
+}
+
+function flushRawStoreJson() {
+  const el = $('#raw-store-json');
+  if (!el) return;
+  el.textContent = JSON.stringify(hubState, null, 2);
+  storeJsonDirty = false;
+}
+
 function selectTab(targetTab) {
   tabs.forEach((tab, idx) => {
     const active = tab === targetTab;
@@ -155,6 +168,9 @@ function selectTab(targetTab) {
     const panel = panels[idx];
     if (panel) panel.hidden = active ? false : 'until-found';
   });
+  if (targetTab?.id === 'tab-store' && storeJsonDirty) {
+    flushRawStoreJson();
+  }
   targetTab.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
 }
 
@@ -1546,7 +1562,10 @@ function renderStore() {
     <dt>Data Dir</dt><dd class="mono">${esc(hubState.dataDir || '—')}</dd>
     <dt>IPC Socket</dt><dd class="mono">${esc(hubState.socketPath || '—')}</dd>
   `;
-  $('#raw-store-json').textContent = JSON.stringify(hubState, null, 2);
+  storeJsonDirty = true;
+  if (isStoreTabActive()) {
+    flushRawStoreJson();
+  }
 }
 
 async function loadState(force = false) {
