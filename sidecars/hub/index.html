@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=4">
+  <link rel="stylesheet" href="/styles.css?v=5">
 </head>
 <body>
   <header class="topbar">
@@ -52,6 +52,7 @@
             <button type="button" class="pill" data-afilter="worker" aria-pressed="false">Workers</button>
             <button type="button" class="pill" data-afilter="online" aria-pressed="false">Online</button>
           </div>
+          <div id="agents-quick-switch" class="quick-switch-wrap" hidden></div>
           <div id="agents-list" class="stack"></div>
         </div>
       </section>
@@ -365,6 +366,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=4"></script>
+  <script src="/app.js?v=5"></script>
 </body>
 </html>

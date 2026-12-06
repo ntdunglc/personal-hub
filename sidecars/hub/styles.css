@@ -477,3 +477,93 @@ dialog::backdrop {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   z-index: 50;
 }
+
+/* ===== QUICK SWITCH TABLE ===== */
+.quick-switch-wrap {
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.quick-switch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.42rem 0.65rem;
+  background: var(--hub-elev);
+  border-block-end: 1px solid var(--hub-border);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--hub-muted-fg);
+}
+.table-scroll {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.quick-table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+}
+.quick-table th,
+.quick-table td {
+  padding: 0.38rem 0.55rem;
+  text-align: start;
+  border-block-end: 1px solid var(--hub-border);
+  vertical-align: middle;
+}
+.quick-table tbody tr:last-child td { border-block-end: 0; }
+.quick-table th {
+  font-size: 0.69rem;
+  font-weight: 700;
+  color: var(--hub-muted-fg);
+  white-space: nowrap;
+}
+.quick-table tbody tr:hover {
+  background: color-mix(in srgb, var(--hub-elev) 55%, transparent);
+}
+.agent-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--hub-text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.agent-link-btn:hover {
+  color: var(--hub-accent);
+  text-decoration: underline;
+}
+.dot-sm {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--hub-warn);
+  flex-shrink: 0;
+}
+.dot-sm.ok { background: var(--hub-ok); }
+.dot-sm.warn { background: var(--hub-warn); }
+.dot-sm.err { background: var(--hub-err); }
+.qs-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  white-space: nowrap;
+}
+.btn-xs {
+  padding: 0.16rem 0.42rem;
+  font-size: 0.7rem;
+  border-radius: 6px;
+}
+.badge-xs {
+  padding: 0.08rem 0.38rem;
+  font-size: 0.68rem;
+  white-space: nowrap;
+}

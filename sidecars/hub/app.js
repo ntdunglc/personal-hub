@@ -57,14 +57,15 @@ function fmtTime(msOrIso) {
   return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-function openConversation(conversationId) {
+function openConversation(conversationId, openSidePanel = false) {
   if (!conversationId) return;
+  const opts = { openSidePanel: Boolean(openSidePanel) };
   if (window.sidecar?.ui?.toggleConversation) {
-    window.sidecar.ui.toggleConversation(conversationId, { openSidePanel: false });
+    window.sidecar.ui.toggleConversation(conversationId, opts);
   } else if (window.parent && window.parent !== window) {
     window.parent.postMessage({
       type: 'toggle-conversation',
-      payload: { conversationId, openSidePanel: false },
+      payload: { conversationId, ...opts },
     }, '*');
   } else {
     navigator.clipboard?.writeText(conversationId);
@@ -157,9 +158,75 @@ function render() {
 }
 
 function formatAgentType(t) {
-  if (t === 'chief-of-staff') return { label: '★ Chief of Staff', cls: 'type-cos' };
-  if (t === 'worker') return { label: '⚙ Worker', cls: '' };
-  return { label: '● Long-Running', cls: 'accent' };
+  if (t === 'chief-of-staff') return { label: '★ Chief of Staff', shortLabel: 'chief', cls: 'type-cos', rank: 0 };
+  if (t === 'worker') return { label: '⚙ Worker', shortLabel: 'worker', cls: '', rank: 2 };
+  return { label: '● Long-Running', shortLabel: 'long-running', cls: 'accent', rank: 1 };
+}
+
+function agentStatusClass(effectiveStatus) {
+  if (['online', 'idle', 'busy'].includes(effectiveStatus)) return 'ok';
+  return effectiveStatus === 'stale' ? 'warn' : 'err';
+}
+
+function sortAgentsByHierarchy(list) {
+  return [...list].sort((a, b) => {
+    const rankDiff = formatAgentType(a.agentType).rank - formatAgentType(b.agentType).rank;
+    if (rankDiff !== 0) return rankDiff;
+    return (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0);
+  });
+}
+
+function renderQuickSwitchTable(list) {
+  const wrap = $('#agents-quick-switch');
+  if (!list.length) {
+    wrap.hidden = true;
+    wrap.innerHTML = '';
+    return;
+  }
+  const sorted = sortAgentsByHierarchy(list);
+  const rows = sorted.map((a) => {
+    const aType = a.agentType || 'long-running';
+    const typeMeta = formatAgentType(aType);
+    const stClass = agentStatusClass(a.effectiveStatus);
+    return `
+      <tr>
+        <td>
+          <button type="button" class="agent-link-btn mono" data-open-conv="${esc(a.conversationId)}" title="Switch to @${esc(a.name)} (${esc(a.effectiveStatus)})">
+            <span class="dot-sm ${stClass}" aria-hidden="true"></span>
+            <span>@${esc(a.name)}</span>
+          </button>
+        </td>
+        <td><span class="badge badge-xs ${typeMeta.cls}">${typeMeta.shortLabel}</span></td>
+        <td class="mono muted">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</td>
+        <td>
+          <span class="qs-actions">
+            <button type="button" class="btn btn-xs" data-open-conv="${esc(a.conversationId)}" title="Switch main view to @${esc(a.name)}">↗ Switch</button>
+            <button type="button" class="btn btn-xs" data-open-side="${esc(a.conversationId)}" title="Open @${esc(a.name)} in side panel">◫ Side</button>
+            <button type="button" class="btn btn-xs btn-primary" data-wake="${esc(a.name)}" aria-label="Message @${esc(a.name)}" title="Wake / Message @${esc(a.name)}">✉</button>
+          </span>
+        </td>
+      </tr>`;
+  }).join('');
+
+  wrap.hidden = false;
+  wrap.innerHTML = `
+    <div class="quick-switch-head">
+      <span>Quick Switch</span>
+      <span>${sorted.length} ${sorted.length === 1 ? 'agent' : 'agents'}</span>
+    </div>
+    <div class="table-scroll">
+      <table class="quick-table" aria-label="Quick switch agents">
+        <thead>
+          <tr>
+            <th>Agent</th>
+            <th>Tier</th>
+            <th>Reports To</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
 }
 
 function renderAgents() {
@@ -180,6 +247,7 @@ function renderAgents() {
     }
     return true;
   });
+  renderQuickSwitchTable(list);
   if (!list.length) {
     $('#agents-list').innerHTML = `<div class="empty">No matching agents.<br>Click <strong>+ Register</strong> or ask any agent to call <code>hub_register_agent</code>.</div>`;
     return;
@@ -187,7 +255,7 @@ function renderAgents() {
   $('#agents-list').innerHTML = list.map((a) => {
     const aType = a.agentType || 'long-running';
     const typeMeta = formatAgentType(aType);
-    const stClass = ['online', 'idle', 'busy'].includes(a.effectiveStatus) ? 'ok' : (a.effectiveStatus === 'stale' ? 'warn' : 'err');
+    const stClass = agentStatusClass(a.effectiveStatus);
     const directReports = Array.isArray(a.directReports) ? a.directReports : [];
     const caps = (a.capabilities || []).map((c) => `<span class="badge cap">◆ ${esc(c)}</span>`).join('');
     const tags = (a.tags || []).map((t) => `<span class="badge accent">#${esc(t)}</span>`).join('');
@@ -497,7 +565,7 @@ $('#submit-register').addEventListener('click', async () => {
   loadState();
 });
 
-$('#agents-list').addEventListener('click', async (e) => {
+$('#panel-agents').addEventListener('click', async (e) => {
   const wake = e.target.closest('[data-wake]');
   if (wake) {
     const name = wake.dataset.wake;
@@ -508,7 +576,10 @@ $('#agents-list').addEventListener('click', async (e) => {
     return;
   }
   const open = e.target.closest('[data-open-conv]');
-  if (open) return openConversation(open.dataset.openConv);
+  if (open) return openConversation(open.dataset.openConv, false);
+
+  const openSide = e.target.closest('[data-open-side]');
+  if (openSide) return openConversation(openSide.dataset.openSide, true);
 
   const hb = e.target.closest('[data-heartbeat]');
   if (hb) {
