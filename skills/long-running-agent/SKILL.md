@@ -164,7 +164,7 @@ Reporting rules:
 
 ## 8. Lifecycle & Workspace Hygiene
 
-- **Proactive self-rotation**: When a long-running session grows very long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` (`~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md`) to rotate cleanly to a fresh standalone session.
+- **Proactive self-rotation**: When a long-running session grows very long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` (`~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md`) for a 3-phase confirmed takeover (`hub_handoff_agent` preserves the linked `handoffHistory` chain for historical `kind: "query"` lookups).
 - Clean up large temporary files (e.g., downloaded videos, scratch archives) once deliverables are verified, and keep `homeDir` free of data/outputs (workspace project paths only).
 - If a task is permanently retired or handed off, update your registration to `status: "offline"` or call `hub_unregister_agent`, and disable any obsolete schedules via `hub_schedule_manage`.
 - Verify changes before reporting: confirm generated files exist, scripts exit cleanly, and Personal Hub reflects your updated heartbeat.

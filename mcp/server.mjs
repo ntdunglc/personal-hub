@@ -80,6 +80,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'hub_handoff_agent',
+    description:
+      'Atomically cut over a registered agent to a new standalone conversationId, append the retiring stretch to handoffHistory (linked list), and migrate matching schedules.',
+    inputSchema: {
+      type: 'object',
+      required: ['name', 'newConversationId'],
+      properties: {
+        name: { type: 'string', description: 'Registered agent slug being handed off.' },
+        newConversationId: { type: 'string', description: 'Replacement standalone session conversation UUID.' },
+        oldConversationId: { type: 'string', description: 'Optional expected current conversation UUID to guard against stale/raced cutovers.' },
+        reason: { type: 'string', description: 'Short handoff reason (e.g. "context-rotation", "subagent-migration", "manual").' },
+        summary: { type: 'string', description: 'Concise summary of what happened during the retiring stretch.' },
+        migrateSchedules: { type: 'boolean', description: 'Automatically update matching schedules to point to newConversationId (default: true).' },
+      },
+    },
+  },
+  {
     name: 'hub_send_to_agent',
     description: 'Send a message to wake up another registered agent by its friendly name or conversationId (delivers via agentapi send-message and logs in Hub).',
     inputSchema: {
@@ -90,7 +107,7 @@ const TOOLS = [
         message: { type: 'string', description: 'Message content / task handoff / report / notification.' },
         from: { type: 'string', description: 'Sender agent name.' },
         title: { type: 'string', description: 'Short message subject line.' },
-        kind: { type: 'string', enum: ['direct', 'report', 'delegation', 'onboarding'], description: 'Message kind labeled in envelope and inbox record (default: "direct"). Topic defaults to "agent.<kind>".' },
+        kind: { type: 'string', enum: ['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query'], description: 'Message kind labeled in envelope and inbox record (default: "direct"). Topic defaults to "agent.<kind>".' },
         topic: { type: 'string', description: 'Optional topic label (defaults to "agent.<kind>").' },
       },
     },
@@ -187,6 +204,7 @@ const TOOLS = [
 const TOOL_TO_OP = {
   hub_status: 'status',
   hub_register_agent: 'registerAgent',
+  hub_handoff_agent: 'handoffAgent',
   hub_unregister_agent: 'unregisterAgent',
   hub_discover_agents: 'discoverAgents',
   hub_send_to_agent: 'sendToAgent',
@@ -294,6 +312,10 @@ function enrichOfflineAgents(agentsObj) {
       capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],
       projectId: a.projectId || '',
       discoverable: a.discoverable !== false,
+      generation: Number(a.generation) || 1,
+      previousConversationId: a.previousConversationId || '',
+      handoffHistory: Array.isArray(a.handoffHistory) ? a.handoffHistory : [],
+      stretchStartedAt: a.stretchStartedAt || a.registeredAt || now,
       directReports,
       effectiveStatus,
       lastSeenAgoMs: ageMs,
@@ -381,6 +403,7 @@ function offlineFallback(toolName, args = {}) {
           a.workspace,
           a.homeDir,
           a.projectId,
+          a.previousConversationId,
           ...(a.capabilities || []),
           ...(a.tags || []),
           ...(a.subscriptions || []),

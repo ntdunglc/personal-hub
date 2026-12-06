@@ -3,42 +3,38 @@ name: handoff
 description: >-
   Transfer a session's owned resources, context, artifacts, Personal Hub agent
   registration, persistent schedules, and reporting chain cleanly to a new
-  standalone session (or a specified target session). Use when migrating work
-  from a subagent to a standalone session, rotating a long-context session to a
-  fresh session, or transferring domain ownership to a replacement session.
+  standalone session via a 3-phase confirmed takeover protocol, atomic
+  hub_handoff_agent cutover, linked handoffHistory chain, and zero dangling
+  resource cleanup.
 ---
 
 # Session Handoff (`/handoff`)
 
-Use this runbook to transfer everything owned by the current session to a **new
-standalone session** (or a specified target session) with zero lost state,
-files, schedules, or reporting links.
+Use this runbook to transfer ownership from the current session (`oldConversationId`)
+to a **new standalone session** (`newConversationId`) with **zero lost state**,
+**zero dangling processes/locks**, and **confirmed readiness before cutover**.
 
 ---
 
-## Step 1: Inventory Owned Resources
+## Phase 1 — Full Resource Audit & Prepare (Old Session)
 
-Before spawning the replacement session, inventory everything the current
-session owns:
+Before cutting over, audit **every owned resource** so nothing is left dangling:
 
-1. **Identity & Reporting Chain**:
-   - Current `conversationId` (from `<user_information>` or `$ANTIGRAVITY_CONVERSATION_ID`).
-   - Registered Personal Hub agent entry (check `hub_discover_agents`), including `name`, `agentType`, `reportsTo`, `homeDir`, `role`, `description`, `capabilities`, `tags`, `subscriptions`, `workspace`, `ttlMinutes`, `metadata`.
-2. **Persistent Schedules**:
-   - Call `hub_schedule_list` and identify every schedule where `conversationId` matches this session (or `targetAgent` matches this session's registered name).
-3. **Durable Agent Home Folder (`homeDir`) & Owned Files**:
-   - If this session has a `homeDir`, follow the **`agent-home`** skill (`~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`) to flush the latest canonical files and `handoff.md` into `homeDir`, keeping all data/outputs in workspace project directories. Keeping canonical state in `homeDir` eliminates fragile brain-directory copying across handoffs.
-   - Workspace files/directories this session owns or modified.
-   - Only if an asset still lives exclusively in `~/.gemini/antigravity/brain/<old-conv-id>/scratch/`, copy it into `homeDir` (or a durable workspace path) before the old session is archived or killed.
-4. **Live Work State**:
-   - Current goal, completed work, exact verification results, remaining tasks, open blockers, and any user preferences or rules established during this session.
-
----
-
-## Step 2: Spawn the New Standalone Session
-
-Launch the replacement session via `agentapi new-conversation` (never
-`invoke_subagent`) and capture its returned UUID:
+1. **Identity, Reporting Chain & `homeDir`**:
+   - Capture current `conversationId` (from `<user_information>` or `$ANTIGRAVITY_CONVERSATION_ID`).
+   - Check registered Hub entry (`hub_discover_agents`), including `name`, `agentType`, `reportsTo`, `homeDir`, `generation`, and `previousConversationId`.
+   - If this session has a `homeDir`, follow **`agent-home`** (`~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`) to flush `mandate.md`, `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` (keeping all data/outputs in workspace project directories).
+2. **Running Processes, Servers, Watchers, Ports & Locks**:
+   - Inventory every background process, daemon, dev server, file watcher, listening port, and temp lock/file owned by this session.
+   - Record PIDs, ports, commands, and cleanup commands in `handoff.md`, and decide per item:
+     - **Stop cleanly before cutover** (default for ephemeral watchers, dev servers, and background workers so the new session starts fresh with no port/lock conflicts), **or**
+     - **Explicitly transfer ownership** (for persistent host-managed services).
+3. **Personal Hub Schedules**:
+   - Call `hub_schedule_list` and list all schedules matching `conversationId` or `targetAgent` (note: `hub_handoff_agent` migrates these atomically in Phase 3).
+4. **Active Workers / Open Delegations**:
+   - Note any in-flight worker tasks in `handoff.md`; once the slug rebinds in Phase 3, future `hub_send_to_agent` reports to `<agent-name>` route automatically to `newConversationId`.
+5. **Spawn Replacement Standalone Session**:
+   - Launch via `agentapi new-conversation` (never `invoke_subagent`) and capture the returned `newConversationId`:
 
 ```bash
 agentapi new-conversation \
@@ -47,66 +43,92 @@ agentapi new-conversation \
   "<Structured Handoff Brief — see template below>"
 ```
 
-- Match `--model` to the task complexity (`pro` for complex engineering/leadership, `flash` for routine maintenance/operations, or specify a concrete model ID).
-- Extract the new `conversationId` UUID from `agentapi` output.
-
 ### Handoff Brief Template
 
-Include every relevant section in the prompt sent to the new session:
-
 ```markdown
-[Session Handoff from <old-name-or-id> (<old-conversation-id>)]
+[Session Handoff from <agent-name-or-id> (<old-conversation-id>)]
 
 You are taking over as the standalone session for: **<Role / Domain Name>**.
-If this is a long-running role, read `~/.gemini/config/plugins/personal-hub/skills/long-running-agent/SKILL.md`.
+Read `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md` (and `long-running-agent/SKILL.md` or `chief-of-staff/SKILL.md` if applicable).
 
 ## 1. Identity & Chain of Command
-- Previous session ID: `<old-conversation-id>`
-- Registered Hub name: `<agent-name>` (type: `<long-running | worker>`)
-- Durable Home Folder (`homeDir`): `<homeDir path, e.g. ~/.gemini/antigravity/personal-hub/agents/<agent-name>>` (or `"None"` for stateless workers)
-- Reports to: `<manager-name>` (e.g. `chief-of-staff`, conversationId `<manager-id>`)
+- Retiring session ID (`oldConversationId`): `<old-conversation-id>`
+- Registered Hub name: `<agent-name>` (type: `<chief-of-staff | long-running | worker>`)
+- Durable Home Folder (`homeDir`): `<homeDir path>` (or `"None"` for stateless workers)
+- Reports to: `<manager-name>` (`<manager-conversation-id>`)
 - Workspace: `<workspace-path>`
 
-## 2. Owned Resources & Files
+## 2. Owned Resources & Processes
 - Primary continuity source (`homeDir`): see `agent-home` (`<homeDir>/` files including `handoff.md`)
 - Workspace files/dirs: <exact paths>
-- Active Personal Hub schedules to verify/own: <schedule names/IDs or "None">
+- Background processes / servers / ports / locks: <PIDs, ports, and stop-or-transfer disposition>
+- Active Personal Hub schedules (auto-migrated on Phase 3 cutover): <schedule names/IDs or "None">
+- Open worker delegations / pending items: <list or "None">
 
-## 3. Work Completed So Far
-- <concise bullet list of changes made, commits/files edited, verification run>
-
-## 4. Immediate Next Steps & Ongoing Responsibilities
-- <what to finish right now, or ongoing ownership scope>
-- <known constraints, caveats, or open blockers>
-
-## 5. Required Takeover Actions (Do Immediately)
-1. Read your `homeDir` files per `agent-home` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, `handoff.md`, if `homeDir` is set) as your primary continuity source.
-2. Register yourself in Personal Hub via `hub_register_agent` with your NEW `conversationId` (from your `<user_information>`), taking over `<agent-name>`, setting `reportsTo: "<manager-name>"`, and preserving `homeDir`.
-3. Verify any migrated schedules point to your new `conversationId`.
-4. Send a takeover confirmation (and task report if work is ready) to `<manager-name>` via `hub_send_to_agent` (include your new `conversationId`, status, and summary).
+## 3. Readiness Verification & ACK (Do Immediately — Phase 2)
+1. Read your `homeDir` files per `agent-home` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, `handoff.md`, if `homeDir` is set).
+2. Verify access to workspace paths, required CLI tools/scripts, and any port/process assumptions.
+3. **Do NOT call `hub_register_agent` or start conflicting servers yet** — wait for `[handoff-complete]` from the old session.
+4. Reply directly to the retiring session via `hub_send_to_agent`:
+   - `target`: `"<old-conversation-id>"`
+   - `from`: `"<agent-name>-incoming"`
+   - `kind`: `"handoff"`
+   - `title`: `"[handoff-ack] READY"` (or `"[handoff-ack] BLOCKED"` with exact blockers)
+   - `message`: confirm files read, checks passed, and readiness to take over.
 ```
 
 ---
 
-## Step 3: Migrate Personal Hub Registration & Schedules
+## Phase 2 — Readiness Verification & Takeover ACK (New → Old)
 
-Once you have the **new `conversationId`**:
-
-1. **Agent Registry**:
-   - Either let the new session call `hub_register_agent` with the same `name` and its new `conversationId` (which atomically rebinds the slug to the new session), **or** call `hub_register_agent` immediately on its behalf with `conversationId: "<new-id>"` so incoming messages route to the new session right away.
-   - If the old session had a *different* temporary name, unregister the old name via `hub_unregister_agent`.
-2. **Schedules**:
-   - For each schedule in `hub_schedule_list` bound to the old `conversationId`:
-     - Recreate it via `hub_schedule_create` with `conversationId: "<new-id>"`, `targetAgent: "<agent-name>"`, and `fallbackNewConversation: false` (updating any hardcoded old `conversationId` inside its prompt text too).
-     - Delete the stale schedule pointing to the old `conversationId` via `hub_schedule_manage` (`op: "delete"`).
+- Wait for the new session (`newConversationId`) to reply via `hub_send_to_agent` (`kind: "handoff"`, `title: "[handoff-ack] READY"`).
+- **Abort rule**: If the new session reports `[handoff-ack] BLOCKED` or fails to confirm readiness:
+  - The old session **retains ownership**.
+  - Do **NOT** call `hub_handoff_agent`.
+  - Do **NOT** stop or orphan active services.
+  - Escalate to your `reportsTo` manager (`chief-of-staff`) or the user with the blocker details.
 
 ---
 
-## Step 4: Confirm & Retire the Old Session
+## Phase 3 — Atomic Cutover, Resource Cleanup & Archival Standby (Old Session)
 
-1. Verify the new session was created (UUID captured) and any schedules/registrations point to the new `conversationId`.
-2. Report the handoff upward to your manager (or directly to the user/parent):
-   - **Old session ID** → **New standalone session ID**
-   - **Resources transferred** (files, Hub registration, schedules, remaining work)
-   - **Current status** of the task
-3. Stop taking new work in the old session. Include `[Personal Hub](sidecar://personal-hub/hub/)` if Hub registrations or schedules were updated.
+Once `[handoff-ack] READY` is received from `newConversationId`:
+
+1. **Zero-Dangling-Resource Cleanup**:
+   - Stop every ephemeral background process, dev server, file watcher, and temp lock owned by the old session, and verify no dangling processes or bound ports remain.
+2. **Atomic Hub Cutover (`hub_handoff_agent`)**:
+   - Call `hub_handoff_agent` to atomically rebind the slug, append this stretch to the `handoffHistory` linked list, and migrate all matching schedules:
+
+```json
+{
+  "name": "<agent-name>",
+  "oldConversationId": "<old-conversation-id>",
+  "newConversationId": "<new-conversation-id>",
+  "reason": "context-rotation",
+  "summary": "<1-2 sentence summary of work completed in this stretch>",
+  "migrateSchedules": true
+}
+```
+
+3. **Notify New Session & Report Upward**:
+   - Send `[handoff-complete]` (`kind: "handoff"`) to `newConversationId` via `hub_send_to_agent` confirming cutover is live, schedules migrated, and ephemeral ports/processes cleared so it may call `hub_register_agent` (`status: "online"`) and resume work/services.
+   - Report the completed handoff upward to your manager (`reportsTo`, e.g. `chief-of-staff`) via `hub_send_to_agent` (`kind: "report"`), including `oldConversationId → newConversationId`, new `generation`, migrated schedules, and cleanup confirmation.
+   - Include `[Personal Hub](sidecar://personal-hub/hub/)` when reporting to the user.
+4. **Enter Read-Only Archival Standby**:
+   - Take **no new tasks** in the old session.
+   - Remain available on standby to answer read-only historical `kind: "query"` messages from successor sessions.
+
+---
+
+## Querying a Previous Stretch (`kind: "query"`)
+
+Every handoff is recorded in Personal Hub as an ordered linked list (`previousConversationId` + `handoffHistory` array of `{ generation, conversationId, startedAt, handedOffAt, handedOffTo, reason, summary }`):
+
+1. Inspect your agent's history via `hub_discover_agents({ query: "<your-agent-name>" })` (or check `previousConversationId` / `handoffHistory` in the Personal Hub UI).
+2. To ask an earlier stretch for nuance, rationale, or debugging context not captured in `notes.md`:
+   - Call `hub_send_to_agent` with:
+     - `target`: `"<historical-conversation-id>"`
+     - `from`: `"<your-agent-name>"`
+     - `kind`: `"query"`
+     - `title`: `"Query Gen <N>: <short topic>"`
+     - `message`: clear, specific question about what happened in that stretch.

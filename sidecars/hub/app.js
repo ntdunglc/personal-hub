@@ -189,6 +189,7 @@ function renderQuickSwitchTable(list) {
     const aType = a.agentType || 'long-running';
     const typeMeta = formatAgentType(aType);
     const stClass = agentStatusClass(a.effectiveStatus);
+    const gen = Number(a.generation) || 1;
     return `
       <tr>
         <td>
@@ -200,7 +201,10 @@ function renderQuickSwitchTable(list) {
             ${a.reportsTo ? `<span class="qs-sub-mgr mono">↑ @${esc(a.reportsTo)}</span>` : ''}
           </div>
         </td>
-        <td><span class="badge badge-xs ${typeMeta.cls}">${typeMeta.shortLabel}</span></td>
+        <td>
+          <span class="badge badge-xs ${typeMeta.cls}">${typeMeta.shortLabel}</span>
+          ${gen > 1 ? `<span class="badge badge-xs">Gen ${gen}</span>` : ''}
+        </td>
         <td class="mono muted col-reports-to">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</td>
         <td>
           <span class="qs-actions">
@@ -241,7 +245,7 @@ function renderAgents() {
     if (q) {
       const hay = [
         a.name, a.displayName, aType, a.reportsTo, a.role, a.description,
-        a.workspace, a.homeDir, a.projectId, a.conversationId, a.status, a.effectiveStatus,
+        a.workspace, a.homeDir, a.projectId, a.conversationId, a.previousConversationId, a.status, a.effectiveStatus,
         ...(a.capabilities || []), ...(a.directReports || []),
         ...(a.tags || []), ...(a.subscriptions || []),
         JSON.stringify(a.metadata || {}),
@@ -267,6 +271,27 @@ function renderAgents() {
       (s) => s.targetAgent === a.name || s.conversationId === a.conversationId
     );
     const hasMeta = a.metadata && Object.keys(a.metadata).length > 0;
+    const gen = Number(a.generation) || 1;
+    const history = Array.isArray(a.handoffHistory) ? [...a.handoffHistory].reverse() : [];
+    const chainHtml = history.length ? `
+      <div class="handoff-chain">
+        <div class="handoff-chain-title">Handoff Chain (${history.length})</div>
+        ${history.map((h) => {
+          const shortId = String(h.conversationId || '').slice(0, 8);
+          const note = [h.reason, h.summary].filter(Boolean).join(' — ');
+          return `
+            <div class="handoff-item">
+              <div class="handoff-meta">
+                <span class="mono"><strong>Gen ${esc(h.generation)}</strong> · ${esc(shortId)}… · ${esc(fmtTime(h.handedOffAt))}</span>
+                ${note ? `<span class="handoff-summary">${esc(note)}</span>` : ''}
+              </div>
+              <span class="handoff-actions">
+                <button type="button" class="btn btn-xs" data-open-conv="${esc(h.conversationId)}" title="Open Gen ${esc(h.generation)} conversation">↗ Open</button>
+                <button type="button" class="btn btn-xs btn-primary" data-wake="${esc(h.conversationId)}" data-wake-title="Query Gen ${esc(h.generation)} (@${esc(a.name)})" data-wake-kind="query" title="Query Gen ${esc(h.generation)} stretch">✉ Query</button>
+              </span>
+            </div>`;
+        }).join('')}
+      </div>` : '';
     return `
       <article class="card">
         <div class="card-row">
@@ -279,6 +304,7 @@ function renderAgents() {
         ${a.description ? `<p style="margin:0;">${esc(a.description)}</p>` : ''}
         <div class="badge-row">
           <span class="badge ${typeMeta.cls}">${typeMeta.label}</span>
+          ${gen > 1 ? `<span class="badge">Gen ${gen}</span>` : ''}
           ${a.reportsTo ? `<span class="badge">↑ @${esc(a.reportsTo)}</span>` : ''}
           ${directReports.length ? `<span class="badge ok">↓ ${directReports.length} report${directReports.length === 1 ? '' : 's'}</span>` : ''}
           ${a.discoverable === false ? `<span class="badge hidden-flag">hidden</span>` : ''}
@@ -286,10 +312,12 @@ function renderAgents() {
           ${linkedSchedules.length ? `<span class="badge ok">⏰ ${linkedSchedules.length} schedule(s)</span>` : ''}
         </div>
         <details class="details-inline" data-details-key="agent:${esc(a.name)}" ${openDetailsKeys.has(`agent:${a.name}`) ? 'open' : ''}>
-          <summary>Stored Details (${a.workspace ? 'workspace, ' : ''}hierarchy, ID, timestamps${hasMeta ? ', metadata' : ''})</summary>
+          <summary>Stored Details (${a.workspace ? 'workspace, ' : ''}hierarchy, ID, timestamps${history.length ? ', handoffs' : ''}${hasMeta ? ', metadata' : ''})</summary>
           <div class="details-body">
             <dl class="kv-grid">
               <dt>Agent Type</dt><dd class="mono">${esc(aType)}</dd>
+              <dt>Generation</dt><dd class="mono">Gen ${gen}</dd>
+              ${a.previousConversationId ? `<dt>Previous Session</dt><dd class="mono">${esc(a.previousConversationId)}</dd>` : ''}
               <dt>Reports To</dt><dd class="mono">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</dd>
               <dt>Direct Reports</dt><dd class="mono">${directReports.length ? directReports.map((n) => '@' + esc(n)).join(', ') + ` (${directReports.length})` : 'None'}</dd>
               <dt>Capabilities</dt><dd>${(a.capabilities || []).length ? a.capabilities.map(esc).join(', ') : 'None'}</dd>
@@ -304,6 +332,7 @@ function renderAgents() {
               <dt>TTL Minutes</dt><dd>${esc(a.ttlMinutes ?? 120)}</dd>
               <dt>Linked Schedules</dt><dd>${linkedSchedules.length ? linkedSchedules.map((s) => esc(s.name)).join(', ') : 'None'}</dd>
             </dl>
+            ${chainHtml}
             ${hasMeta ? `<pre class="prompt-pre">${esc(JSON.stringify(a.metadata, null, 2))}</pre>` : ''}
           </div>
         </details>
@@ -446,12 +475,14 @@ function resolveReplyTarget(n) {
   return null;
 }
 
-function openWakeMessageModal(target, title = '') {
+function openWakeMessageModal(target, title = '', kind = 'direct') {
   const form = $('#form-message');
   form.reset();
   form.elements.target.value = target;
+  if (form.elements.kind) form.elements.kind.value = kind || 'direct';
   if (title) form.elements.title.value = title;
-  $('#msg-target-label').textContent = `Delivering via agentapi send-message to @${target}`;
+  const labelTarget = /^[0-9a-f]{8}-/i.test(target) ? `${target.slice(0, 8)}…` : `@${target}`;
+  $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via agentapi send-message to ${labelTarget}`;
   $('#dlg-message').showModal();
   if (title) form.elements.message.focus();
 }
@@ -739,7 +770,11 @@ $('#submit-register').addEventListener('click', async () => {
 $('#panel-agents').addEventListener('click', async (e) => {
   const wake = e.target.closest('[data-wake]');
   if (wake) {
-    openWakeMessageModal(wake.dataset.wake);
+    openWakeMessageModal(
+      wake.dataset.wake,
+      wake.dataset.wakeTitle || '',
+      wake.dataset.wakeKind || 'direct'
+    );
     return;
   }
   const open = e.target.closest('[data-open-conv]');

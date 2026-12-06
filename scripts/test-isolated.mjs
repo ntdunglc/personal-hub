@@ -203,10 +203,12 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 11, 'Expected 11 MCP tools');
+  assert.equal(tools.length, 12, 'Expected 12 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
+  const handoffSchema = tools.find((t) => t.name === 'hub_handoff_agent')?.inputSchema;
+  assert.ok(handoffSchema?.properties?.newConversationId, 'hub_handoff_agent schema must exist');
 
   // 4. Verify clean defaultState via hub_status
   const st = await mcp.callTool('hub_status');
@@ -633,7 +635,112 @@ try {
   assert.ok(exhaustNotif, 'retry exhaustion must leave an unread inbox notification');
   rmSync(failFlagPath, { force: true });
 
-  // 16. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
+  // 16. Two-phase handoff history, schedule prompt/convId migration, register-rebind fallback, and handoff/query kinds
+  const badHandoff = await mcp.callTool('hub_handoff_agent', {
+    name: 'ops-lead',
+    oldConversationId: randomUUID(),
+    newConversationId: randomUUID(),
+    reason: 'rotation',
+  });
+  assert.equal(badHandoff.data.ok, false);
+  assert.match(badHandoff.data.error, /mismatch/i);
+
+  const schedForHandoff = await mcp.callTool('hub_schedule_create', {
+    name: 'Handoff Target Schedule',
+    triggerType: 'cron',
+    cron: '15 10 * * *',
+    action: 'wake_agent',
+    conversationId: lrConvId,
+    prompt: `Check session ${lrConvId} backlog`,
+    enabled: false,
+  });
+  assert.equal(schedForHandoff.data.ok, true);
+  const handoffSchedId = schedForHandoff.data.schedule.id;
+
+  const gen2Id = randomUUID();
+  const handoff1 = await mcp.callTool('hub_handoff_agent', {
+    name: 'ops-lead',
+    oldConversationId: lrConvId,
+    newConversationId: gen2Id,
+    reason: 'context-rotation',
+    summary: 'Gen 1 completed initial setup.',
+    migrateSchedules: true,
+  });
+  assert.equal(handoff1.data.ok, true);
+  assert.equal(handoff1.data.agent.generation, 2);
+  assert.equal(handoff1.data.agent.previousConversationId, lrConvId);
+  assert.equal(handoff1.data.agent.conversationId, gen2Id);
+  assert.equal(handoff1.data.agent.handoffHistory.length, 1);
+  assert.equal(handoff1.data.agent.handoffHistory[0].generation, 1);
+  assert.equal(handoff1.data.agent.handoffHistory[0].conversationId, lrConvId);
+  assert.equal(handoff1.data.agent.handoffHistory[0].reason, 'context-rotation');
+
+  const schedAfterH1 = await mcp.callTool('hub_schedule_list', {});
+  const migratedSched1 = schedAfterH1.data.schedules.find((s) => s.id === handoffSchedId);
+  assert.equal(migratedSched1.conversationId, gen2Id);
+  assert.ok(migratedSched1.prompt.includes(gen2Id));
+  assert.ok(!migratedSched1.prompt.includes(lrConvId));
+
+  const gen3Id = randomUUID();
+  const handoff2 = await mcp.callTool('hub_handoff_agent', {
+    name: 'ops-lead',
+    oldConversationId: gen2Id,
+    newConversationId: gen3Id,
+    reason: 'planned-rotation',
+    summary: 'Gen 2 handed over runtime ownership.',
+  });
+  assert.equal(handoff2.data.ok, true);
+  assert.equal(handoff2.data.agent.generation, 3);
+  assert.equal(handoff2.data.agent.previousConversationId, gen2Id);
+  assert.equal(handoff2.data.agent.handoffHistory.length, 2);
+  assert.deepEqual(
+    handoff2.data.agent.handoffHistory.map((h) => [h.generation, h.conversationId]),
+    [
+      [1, lrConvId],
+      [2, gen2Id],
+    ],
+  );
+
+  const discByPrev = await mcp.callTool('hub_discover_agents', { query: gen2Id });
+  assert.equal(discByPrev.data.count, 1);
+  assert.equal(discByPrev.data.agents[0].name, 'ops-lead');
+
+  const workerPrevId = regWorker.data.agent.conversationId;
+  const workerRebindId = randomUUID();
+  const workerRebind = await mcp.callTool('hub_register_agent', {
+    name: 'build-worker',
+    conversationId: workerRebindId,
+    status: 'online',
+  });
+  assert.equal(workerRebind.data.ok, true);
+  assert.equal(workerRebind.data.agent.generation, 2);
+  assert.equal(workerRebind.data.agent.previousConversationId, workerPrevId);
+  assert.equal(workerRebind.data.agent.handoffHistory.length, 1);
+  assert.equal(workerRebind.data.agent.handoffHistory[0].reason, 'register-rebind');
+
+  const msgHandoff = await mcp.callTool('hub_send_to_agent', {
+    target: 'ops-lead',
+    from: 'ops-lead',
+    kind: 'handoff',
+    title: '[handoff-ack] READY',
+    message: 'Takeover confirmed.',
+  });
+  assert.equal(msgHandoff.data.ok, true);
+  assert.equal(msgHandoff.data.kind, 'handoff');
+  assert.equal(msgHandoff.data.topic, 'agent.handoff');
+
+  const msgQueryPrev = await mcp.callTool('hub_send_to_agent', {
+    target: lrConvId,
+    from: 'ops-lead',
+    kind: 'query',
+    title: 'Prior stretch question',
+    message: 'Why was this config chosen?',
+  });
+  assert.equal(msgQueryPrev.data.ok, true);
+  assert.equal(msgQueryPrev.data.kind, 'query');
+  assert.equal(msgQueryPrev.data.topic, 'agent.query');
+
+  // 17. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
   const exitPromise = new Promise((resolvePromise) => {
     sidecar.once('exit', (code) => resolvePromise(code));
   });
@@ -656,6 +763,9 @@ try {
   assert.equal(offDiscover.data.running, false);
   assert.equal(offDiscover.data.count, 1);
   assert.equal(offDiscover.data.agents[0].homeDir, customHome);
+  assert.equal(offDiscover.data.agents[0].generation, 3);
+  assert.equal(offDiscover.data.agents[0].handoffHistory.length, 2);
+  assert.ok(offDiscover.data.agents[0].previousConversationId);
 
   await mcp.close();
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

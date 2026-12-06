@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=8">
+  <link rel="stylesheet" href="/styles.css?v=9">
 </head>
 <body>
   <header class="topbar">
@@ -133,10 +133,10 @@
           <div class="info-card">
             <strong>MCP Tools (`personal_hub_mcp`)</strong>
             <p class="muted">
-              <code>hub_status</code> · <code>hub_register_agent</code> · <code>hub_unregister_agent</code> ·
-              <code>hub_discover_agents</code> · <code>hub_send_to_agent</code> · <code>hub_notify_user</code> ·
-              <code>hub_emit_event</code> · <code>hub_schedule_create</code> · <code>hub_schedule_list</code> ·
-              <code>hub_schedule_manage</code> · <code>hub_inbox</code>
+              <code>hub_status</code> · <code>hub_register_agent</code> · <code>hub_handoff_agent</code> ·
+              <code>hub_unregister_agent</code> · <code>hub_discover_agents</code> · <code>hub_send_to_agent</code> ·
+              <code>hub_notify_user</code> · <code>hub_emit_event</code> · <code>hub_schedule_create</code> ·
+              <code>hub_schedule_list</code> · <code>hub_schedule_manage</code> · <code>hub_inbox</code>
             </p>
           </div>
           <details open class="details-card">
@@ -210,6 +210,7 @@
       </div>
       <div class="dlg-fields">
         <input type="hidden" name="target">
+        <input type="hidden" name="kind" value="direct">
         <div class="muted" id="msg-target-label"></div>
         <label>Subject / Title<input name="title" placeholder="Task update or wake-up prompt"></label>
         <label>Message *<textarea name="message" rows="4" required placeholder="Write the message or instruction to wake this agent…" autofocus></textarea></label>
@@ -377,6 +378,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=8"></script>
+  <script src="/app.js?v=9"></script>
 </body>
 </html>

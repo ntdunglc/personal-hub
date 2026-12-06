@@ -249,7 +249,8 @@ async function sendMacOsNotification({ title = 'Personal Hub', subtitle = '', me
 // Core Hub Operations (shared by Web UI, Unix socket IPC, and Scheduler)
 // ---------------------------------------------------------------------------
 const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'long-running', 'worker']);
-const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding']);
+const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
+const MAX_HANDOFF_HISTORY = 50;
 
 const slugify = (s) =>
   String(s || '')
@@ -319,6 +320,27 @@ function computeDirectReports(agent, allAgents) {
   return reports;
 }
 
+function appendHandoffStretch(prevAgent, newConversationId, { reason = 'manual', summary = '', now = Date.now() } = {}) {
+  const prevGen = Number(prevAgent.generation) || 1;
+  const prevHistory = Array.isArray(prevAgent.handoffHistory) ? prevAgent.handoffHistory : [];
+  const entry = {
+    generation: prevGen,
+    conversationId: prevAgent.conversationId,
+    startedAt: prevAgent.stretchStartedAt || prevAgent.registeredAt || now,
+    handedOffAt: now,
+    handedOffTo: newConversationId,
+    reason: String(reason || 'manual').trim(),
+    summary: String(summary || '').trim(),
+  };
+  return {
+    generation: prevGen + 1,
+    previousConversationId: prevAgent.conversationId,
+    handoffHistory: [...prevHistory, entry].slice(-MAX_HANDOFF_HISTORY),
+    stretchStartedAt: now,
+    entry,
+  };
+}
+
 function enrichAgent(a) {
   const allAgents = Object.values(state.agents);
   const now = Date.now();
@@ -333,6 +355,10 @@ function enrichAgent(a) {
     capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],
     projectId: a.projectId || '',
     discoverable: a.discoverable !== false,
+    generation: Number(a.generation) || 1,
+    previousConversationId: a.previousConversationId || '',
+    handoffHistory: Array.isArray(a.handoffHistory) ? a.handoffHistory : [],
+    stretchStartedAt: a.stretchStartedAt || a.registeredAt || now,
     directReports: computeDirectReports(a, allAgents),
     effectiveStatus,
     lastSeenAgoMs: ageMs,
@@ -484,6 +510,22 @@ const ops = {
       }
     }
 
+    let generation = Number(prev.generation) || 1;
+    let previousConversationId = prev.previousConversationId || '';
+    let handoffHistory = Array.isArray(prev.handoffHistory) ? prev.handoffHistory : [];
+    let stretchStartedAt = prev.stretchStartedAt || prev.registeredAt || now;
+    if (prev.conversationId && prev.conversationId !== conversationId) {
+      const chain = appendHandoffStretch(prev, conversationId, {
+        reason: params.reason || 'register-rebind',
+        summary: params.summary || '',
+        now,
+      });
+      generation = chain.generation;
+      previousConversationId = chain.previousConversationId;
+      handoffHistory = chain.handoffHistory;
+      stretchStartedAt = chain.stretchStartedAt;
+    }
+
     const agent = {
       name,
       displayName: rawName || prev.displayName || name,
@@ -494,6 +536,10 @@ const ops = {
       capabilities,
       projectId,
       discoverable,
+      generation,
+      previousConversationId,
+      handoffHistory,
+      stretchStartedAt,
       role: String(params.role ?? prev.role ?? 'Long-running Agent').trim(),
       description: String(params.description ?? prev.description ?? '').trim(),
       tags: params.tags !== undefined ? normalizeList(params.tags) : (prev.tags || []),
@@ -509,6 +555,88 @@ const ops = {
     saveState();
     addLog(`Agent registered/heartbeat: "${name}" (${conversationId.slice(0, 8)}…) [${agent.agentType}/${agent.status}]`);
     return { ok: true, agent: enrichAgent(agent) };
+  },
+
+  handoffAgent(params = {}) {
+    const rawName = String(params.name || '').trim().replace(/^@+/, '');
+    const slug = slugify(rawName);
+    if (!slug) return { ok: false, error: 'name is required' };
+    const prev = state.agents[slug];
+    if (!prev) return { ok: false, error: `Agent "${rawName}" not found in registry` };
+
+    const newConversationId = String(params.newConversationId || '').trim();
+    if (!newConversationId) return { ok: false, error: 'newConversationId is required' };
+    if (newConversationId.toLowerCase() === String(prev.conversationId || '').trim().toLowerCase()) {
+      return { ok: false, error: 'newConversationId must differ from current conversationId' };
+    }
+
+    const oldConversationIdParam = String(params.oldConversationId || '').trim();
+    if (
+      oldConversationIdParam &&
+      oldConversationIdParam.toLowerCase() !== String(prev.conversationId || '').trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        error: `oldConversationId mismatch: expected "${prev.conversationId}", got "${oldConversationIdParam}"`,
+      };
+    }
+
+    const now = Date.now();
+    const oldId = prev.conversationId;
+    const reason = String(params.reason || 'handoff').trim();
+    const summary = String(params.summary || '').trim();
+    const migrateSchedules = parseBool(params.migrateSchedules, true);
+    const chain = appendHandoffStretch(prev, newConversationId, { reason, summary, now });
+
+    const updated = {
+      ...prev,
+      conversationId: newConversationId,
+      generation: chain.generation,
+      previousConversationId: chain.previousConversationId,
+      handoffHistory: chain.handoffHistory,
+      stretchStartedAt: chain.stretchStartedAt,
+      lastHeartbeatAt: now,
+      status: 'online',
+    };
+    state.agents[slug] = updated;
+
+    const migratedSchedules = [];
+    if (migrateSchedules) {
+      for (const s of state.schedules) {
+        const matchesConv = Boolean(oldId && s.conversationId === oldId);
+        const matchesTarget = Boolean(s.targetAgent && slugify(s.targetAgent) === slug);
+        if (!matchesConv && !matchesTarget) continue;
+        s.conversationId = newConversationId;
+        let promptUpdated = false;
+        if (typeof s.prompt === 'string' && oldId && s.prompt.includes(oldId)) {
+          s.prompt = s.prompt.split(oldId).join(newConversationId);
+          promptUpdated = true;
+        }
+        migratedSchedules.push({ id: s.id, name: s.name, promptUpdated });
+      }
+    }
+
+    pushNotification({
+      kind: 'event',
+      topic: 'agent.handoff',
+      from: slug,
+      to: newConversationId,
+      title: `Handoff: @${slug} (Gen ${chain.entry.generation} → ${chain.generation})`,
+      subtitle: `${oldId.slice(0, 8)}… → ${newConversationId.slice(0, 8)}… (${reason})`,
+      message: summary || `Atomic handoff completed for @${slug}. Migrated ${migratedSchedules.length} schedule(s).`,
+      payload: {
+        name: slug,
+        generation: chain.generation,
+        oldConversationId: oldId,
+        newConversationId,
+        reason,
+        migratedSchedules: migratedSchedules.map((m) => m.id),
+      },
+      read: false,
+    });
+    addLog(`Agent handoff: "${slug}" Gen ${chain.entry.generation}→${chain.generation} (${oldId.slice(0, 8)}… → ${newConversationId.slice(0, 8)}…, ${migratedSchedules.length} schedule(s) migrated)`);
+    flushStateNow();
+    return { ok: true, agent: enrichAgent(updated), handoff: chain.entry, migratedSchedules };
   },
 
   unregisterAgent(params = {}) {
@@ -578,6 +706,7 @@ const ops = {
           a.workspace,
           a.homeDir,
           a.projectId,
+          a.previousConversationId,
           ...(a.capabilities || []),
           ...(a.tags || []),
           ...(a.subscriptions || []),
@@ -606,7 +735,7 @@ const ops = {
 
     const kind = String(params.kind || 'direct').trim().toLowerCase();
     if (!VALID_MESSAGE_KINDS.has(kind)) {
-      return { ok: false, error: 'kind must be "direct", "report", "delegation", or "onboarding"' };
+      return { ok: false, error: 'kind must be "direct", "report", "delegation", "onboarding", "handoff", or "query"' };
     }
     const topic = String(params.topic || `agent.${kind}`).trim();
     const from = String(params.from || 'personal-hub').trim();
@@ -1234,6 +1363,7 @@ app.api('/styles.css', () => new Response(readLocal('styles.css'), { contentType
 
 app.api('/api/state', () => ops.getState(), 'GET');
 app.api('/api/agents/register', (d) => ops.registerAgent(d), 'POST');
+app.api('/api/agents/handoff', (d) => ops.handoffAgent(d), 'POST');
 app.api('/api/agents/unregister', (d) => ops.unregisterAgent(d), 'POST');
 app.api('/api/agents/send', (d) => ops.sendToAgent(d), 'POST');
 app.api('/api/agents/metadata', (d) => ops.inspectAgentMetadata(d), 'POST');

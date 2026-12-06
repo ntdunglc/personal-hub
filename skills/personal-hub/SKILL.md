@@ -34,8 +34,9 @@ When Personal Hub is enabled and viewing its dashboard helps the user, include t
   - `projectId` (exact project UUID match)
   - `tag`, `status`, `subscription`, `query` (searches name, `agentType`, `reportsTo`, role, description, `capabilities`, tags, subscriptions, workspace, projectId)
   - `includeHidden` (default `false`; excludes agents with `discoverable: false` unless `true`)
-- Call `hub_send_to_agent` with `target` (agent name or conversationId) and `message` to wake and message any peer or manager directly:
-  - Set `kind` to `"direct"` (default), `"report"` (upward status/results to your manager), `"delegation"` (task handoff), or `"onboarding"`. The envelope and inbox record are labeled with `kind`, and `topic` defaults to `agent.<kind>` unless overridden.
+- Call `hub_handoff_agent` during a `/handoff` cutover to atomically rebind a registered slug to `newConversationId`, append the retiring stretch to `previousConversationId` / `handoffHistory` (`generation` incremented), and migrate matching schedules.
+- Call `hub_send_to_agent` with `target` (agent name or conversationId) and `message` to wake and message any peer, manager, or historical stretch directly:
+  - Set `kind` to `"direct"` (default), `"report"` (upward status/results to your manager), `"delegation"` (task handoff), `"onboarding"`, `"handoff"` (takeover ACK/cutover), or `"query"` (ask a previous stretch in `handoffHistory` for historical context). The envelope and inbox record are labeled with `kind`, and `topic` defaults to `agent.<kind>` unless overridden.
 
 ### 2. Persistent Scheduling (Survives Restarts & Mac Reboots)
 - Use `hub_schedule_create` whenever the user wants a schedule that survives app restarts or reboots (`catchUp: true` by default for both `cron` and `once`, coalescing missed cron windows into a single catch-up run on wake/boot; set `catchUp: false` to skip missed windows):
@@ -58,4 +59,4 @@ When Personal Hub is enabled and viewing its dashboard helps the user, include t
 - `chief-of-staff`: Top-tier coordinator manual (`chief-of-staff` → `long-running` → `worker`).
 - `long-running-agent`: Operating manual for long-running domain owners.
 - `agent-home`: Canonical specification for durable per-agent `homeDir` folders.
-- `handoff`: Clean session rotation and resource migration runbook.
+- `handoff`: 3-phase confirmed session rotation, `hub_handoff_agent` linked history, and zero-dangling-resource cleanup.

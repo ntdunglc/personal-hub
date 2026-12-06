@@ -97,4 +97,4 @@ On startup, onboarding, or after major state changes, register with
 - **Proactive self-rotation**: When a `chief-of-staff` session grows very long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` to rotate cleanly to a fresh standalone session.
 - **Rotation steps**:
   1. Flush canonical `homeDir` files per `agent-home` (`~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`) including `handoff.md`.
-  2. Follow `~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md` to spawn the replacement standalone session, pass `homeDir` as its primary continuity source, migrate any schedules, and verify takeover registration before retiring the old session.
+  2. Follow `~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md` to run the 3-phase confirmed takeover (`[handoff-ack] READY` → stop ephemeral resources → atomic `hub_handoff_agent` cutover appending to `handoffHistory` → `[handoff-complete]` → archival standby for `kind: "query"` lookups).

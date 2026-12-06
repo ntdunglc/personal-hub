@@ -15,9 +15,10 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
     - `worker` agents may report to `chief-of-staff` or a `long-running` agent (never another `worker`).
   - **Peer Learning & Upward Reporting**: Agents at any tier are encouraged to message peers (`hub_send_to_agent`) or emit `learning.*` events to share discoveries and reusable patterns, while task completions and blockers report strictly upward along the 3-tier chain.
   - **External Communications Gate**: Read-only external access is allowed, while all outbound/write external actions (GitHub pushes/PRs, emails, external posts, third-party writes) must be prepared locally and routed through `chief-of-staff` for user approval or execution.
+  - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across session rotations, migrating matching schedules atomically after a confirmed takeover ACK (`kind: "handoff"`) and supporting read-only historical queries (`kind: "query"`).
   - Discovery (`hub_discover_agents`) enriches every agent with `effectiveStatus` and `directReports`, and supports filtering by `agentType`, `reportsTo`, `capability`, `workspace`, `projectId`, `tag`, `status`, `subscription`, `includeHidden`, and free-text `query`.
 - **Notifications, Pub/Sub & Agent Messaging**:
-  - `hub_send_to_agent`: Wakes and messages agents by name or `conversationId` with structured `kind` labels (`direct`, `report`, `delegation`, `onboarding`).
+  - `hub_send_to_agent`: Wakes and messages agents by name or `conversationId` with structured `kind` labels (`direct`, `report`, `delegation`, `onboarding`, `handoff`, `query`).
   - `hub_emit_event`: Publishes dot-separated topics to wake subscribed agents and fire matching event schedules.
   - `hub_notify_user` & `hub_inbox`: Sends macOS Notification Center banners and tracks inbox history.
 - **Aux-Pane Web UI**: Dashboard for managing registered agents (with hierarchy badges and quick-filter pills), schedules, notifications, and event emission (`sidecar://personal-hub/hub/`).
@@ -29,9 +30,10 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
 | :--- | :--- |
 | `hub_status` | Sidecar health, uptime, timezone, and entity counts |
 | `hub_register_agent` | Register or refresh agent heartbeat, capabilities, and reporting link |
+| `hub_handoff_agent` | Atomically cut over agent to a new session, update `handoffHistory`, and migrate schedules |
 | `hub_unregister_agent` | Remove an agent by name or `conversationId` |
 | `hub_discover_agents` | Search and filter registered agents with `directReports` enrichment |
-| `hub_send_to_agent` | Wake and message an agent (`direct`, `report`, `delegation`, `onboarding`) |
+| `hub_send_to_agent` | Wake and message an agent (`direct`, `report`, `delegation`, `onboarding`, `handoff`, `query`) |
 | `hub_notify_user` | Send a macOS Notification Center banner and log to inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
 | `hub_schedule_create` | Create a persistent `cron`, `once`, or `event` schedule |
@@ -45,7 +47,7 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
 - **`chief-of-staff`** (`skills/chief-of-staff/SKILL.md`): Top-tier coordinator manual — 3-tier org management, durable `homeDir`, team onboarding, External Communications Gate, and test-before-reload governance.
 - **`long-running-agent`** (`skills/long-running-agent/SKILL.md`): Operating manual for long-running domain owners — self-registration, worker delegation, same-session scheduling, mandatory upward reporting, and proactive self-rotation.
 - **`agent-home`** (`skills/agent-home/SKILL.md`): Canonical specification and operating guide for durable per-agent `homeDir` folders (layout, tier rules, and strict No-Data Rule).
-- **`handoff`** (`skills/handoff/SKILL.md`): Runbook for transferring owned resources, `homeDir`, Hub registrations, schedules, and context to a fresh standalone session.
+- **`handoff`** (`skills/handoff/SKILL.md`): 3-phase confirmed takeover protocol, `hub_handoff_agent` linked history, zero-dangling-resource cleanup, and previous-stretch queries.
 
 ## Testing & Safe Reload
 

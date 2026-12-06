@@ -922,3 +922,50 @@ dialog::backdrop {
   border-block-start: 1px solid var(--hub-border);
   background: var(--hub-elev);
 }
+
+/* ===== HANDOFF CHAIN ===== */
+.handoff-chain {
+  margin-block-start: 0.35rem;
+  padding-block-start: 0.45rem;
+  border-block-start: 1px solid var(--hub-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.handoff-chain-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--hub-muted-fg);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.handoff-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.5rem;
+  padding: 0.38rem 0.5rem;
+  border-radius: 7px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+}
+.handoff-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-inline-size: 0;
+  flex: 1 1 180px;
+  font-size: 0.72rem;
+}
+.handoff-summary {
+  color: var(--hub-muted-fg);
+  font-size: 0.71rem;
+  overflow-wrap: anywhere;
+}
+.handoff-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
