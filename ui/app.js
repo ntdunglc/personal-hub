@@ -1688,8 +1688,14 @@ function openRegisterModal(agent = null) {
   $('#dlg-register').showModal();
 }
 
+document.addEventListener('click', (e) => {
+  const closeBtn = e.target.closest('[data-close-dialog]');
+  if (closeBtn) closeBtn.closest('dialog')?.close('cancel');
+});
+
 $('#btn-open-register').addEventListener('click', () => openRegisterModal(null));
-$('#submit-register').addEventListener('click', async () => {
+$('#form-register').addEventListener('submit', async (e) => {
+  e.preventDefault();
   const form = $('#form-register');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
@@ -1774,7 +1780,8 @@ $('#panel-agents').addEventListener('click', async (e) => {
   }
 });
 
-$('#submit-message').addEventListener('click', async () => {
+$('#form-message').addEventListener('submit', async (e) => {
+  e.preventDefault();
   const form = $('#form-message');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
@@ -1820,7 +1827,8 @@ $('#btn-open-schedule').addEventListener('click', () => {
   syncScheduleFields();
   $('#dlg-schedule').showModal();
 });
-$('#submit-schedule').addEventListener('click', async () => {
+$('#form-schedule').addEventListener('submit', async (e) => {
+  e.preventDefault();
   const form = $('#form-schedule');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
@@ -1857,7 +1865,8 @@ $('#btn-open-notify').addEventListener('click', () => {
   $('#form-notify').reset();
   $('#dlg-notify').showModal();
 });
-$('#submit-notify').addEventListener('click', async () => {
+$('#form-notify').addEventListener('submit', async (e) => {
+  e.preventDefault();
   const form = $('#form-notify');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
@@ -1868,7 +1877,7 @@ $('#submit-notify').addEventListener('click', async () => {
     showToast(res.macos?.ok ? 'OS notification sent' : `Logged (${res.macos?.error || 'ok'})`);
     loadState();
   } catch (err) {
-    showToast(`Failed: ${err.message}`);
+    showToast(`Failed: ${err?.message || err}`);
   }
 });
 
@@ -1876,7 +1885,8 @@ $('#btn-open-event').addEventListener('click', () => {
   $('#form-event').reset();
   $('#dlg-event').showModal();
 });
-$('#submit-event').addEventListener('click', async () => {
+$('#form-event').addEventListener('submit', async (e) => {
+  e.preventDefault();
   const form = $('#form-event');
   if (!form.reportValidity()) return;
   const fd = new FormData(form);

@@ -230,7 +230,8 @@ export function createHub({
   const BOOT_ID = randomUUID();
   const activeAdapter = adapter || createAdapter();
 
-  mkdirSync(DATA_DIR, { recursive: true });
+  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try { chmodSync(DATA_DIR, 0o700); } catch {}
 
   // -------------------------------------------------------------------------
   // State persistence (atomic rename writes)
@@ -874,7 +875,8 @@ export function createHub({
         const rel = relative(DATA_DIR, homeDir);
         if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
           try {
-            mkdirSync(homeDir, { recursive: true });
+            mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+            chmodSync(homeDir, 0o700);
           } catch {}
         }
       }

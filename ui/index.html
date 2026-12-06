@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ffffff'/%3E%3Ccircle cx='8' cy='9' r='2.5' fill='%2393c5fd'/%3E%3Ccircle cx='24' cy='9' r='2.5' fill='%2393c5fd'/%3E%3Ccircle cx='16' cy='25' r='2.5' fill='%2393c5fd'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=21">
+  <link rel="stylesheet" href="/styles.css?v=22">
 </head>
 <body>
   <header class="topbar">
@@ -181,10 +181,10 @@
 
   <!-- MODAL: Register / Edit Agent -->
   <dialog id="dlg-register" closedby="any" aria-labelledby="dlg-register-title">
-    <form method="dialog" id="form-register" class="dlg-form">
+    <form id="form-register" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-register-title">Register Agent</h2>
-        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -226,18 +226,18 @@
         <label>Metadata (optional JSON object)<textarea name="metadata" rows="2" class="mono" placeholder='{"project": "daily-digest"}'></textarea></label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
-        <button type="button" class="btn btn-primary" id="submit-register">Save Agent</button>
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-register">Save Agent</button>
       </div>
     </form>
   </dialog>
 
   <!-- MODAL: Message / Wake Agent -->
   <dialog id="dlg-message" closedby="any" aria-labelledby="dlg-message-title">
-    <form method="dialog" id="form-message" class="dlg-form">
+    <form id="form-message" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-message-title">Wake / Message Agent</h2>
-        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <input type="hidden" name="kind" value="direct">
@@ -249,34 +249,34 @@
         <label>Message *<textarea name="message" rows="4" required placeholder="Write the message or instruction to wake this agent…" autofocus></textarea></label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
-        <button type="button" class="btn btn-primary" id="submit-message">Send &amp; Wake</button>
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-message">Send &amp; Wake</button>
       </div>
     </form>
   </dialog>
 
   <!-- MODAL: Live Agent Metadata Inspector -->
   <dialog id="dlg-metadata" closedby="any" aria-labelledby="dlg-metadata-title">
-    <form method="dialog" class="dlg-form">
+    <div class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-metadata-title">Live Conversation Metadata</h2>
-        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <pre class="log-box" id="metadata-json">Loading…</pre>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" formnovalidate class="btn btn-primary" autofocus>Close</button>
+        <button type="button" data-close-dialog class="btn btn-primary" autofocus>Close</button>
       </div>
-    </form>
+    </div>
   </dialog>
 
   <!-- MODAL: Create Persistent Schedule -->
   <dialog id="dlg-schedule" closedby="any" aria-labelledby="dlg-schedule-title">
-    <form method="dialog" id="form-schedule" class="dlg-form">
+    <form id="form-schedule" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-schedule-title">New Persistent Schedule</h2>
-        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -349,18 +349,18 @@
         <label>Prompt / Notification Message *<textarea name="prompt" rows="3" required placeholder="Instruction to send when this schedule fires…"></textarea></label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
-        <button type="button" class="btn btn-primary" id="submit-schedule">Create Schedule</button>
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-schedule">Create Schedule</button>
       </div>
     </form>
   </dialog>
 
   <!-- MODAL: Notify User (OS Notification) -->
   <dialog id="dlg-notify" closedby="any" aria-labelledby="dlg-notify-title">
-    <form method="dialog" id="form-notify" class="dlg-form">
+    <form id="form-notify" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-notify-title">Send OS Notification</h2>
-        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -381,18 +381,18 @@
         </label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
-        <button type="button" class="btn btn-primary" id="submit-notify">Send Banner</button>
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-notify">Send Banner</button>
       </div>
     </form>
   </dialog>
 
   <!-- MODAL: Emit Event Topic -->
   <dialog id="dlg-event" closedby="any" aria-labelledby="dlg-event-title">
-    <form method="dialog" id="form-event" class="dlg-form">
+    <form id="form-event" class="dlg-form">
       <div class="dlg-head">
         <h2 id="dlg-event-title">Emit Event / Wake Subscribers</h2>
-        <button type="submit" value="cancel" formnovalidate class="icon-btn" aria-label="Close">✕</button>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div class="dlg-fields">
         <div class="grid-2">
@@ -405,13 +405,13 @@
         <label class="check-row"><input type="checkbox" name="notifyUser" checked> Also send OS notification banner</label>
       </div>
       <div class="dlg-foot">
-        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
-        <button type="button" class="btn btn-primary" id="submit-event">Emit Event</button>
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-event">Emit Event</button>
       </div>
     </form>
   </dialog>
 
   <div id="toast" class="toast" popover="manual" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=21"></script>
+  <script src="/app.js?v=22"></script>
 </body>
 </html>

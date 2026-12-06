@@ -36,10 +36,10 @@ function isAllowedOriginForHost(originOrReferer, hostHeader) {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === 'sidecar:') return true;
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.protocol !== 'http:') return false;
     const h = parsed.hostname.toLowerCase();
     if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return false;
-    const originPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    const originPort = parsed.port || '80';
     return originPort === hostPort;
   } catch {
     return false;

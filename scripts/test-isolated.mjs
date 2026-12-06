@@ -999,7 +999,18 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=21') && uiHtml.includes('/app.js?v=21'));
+      assert.ok(uiHtml.includes('/styles.css?v=22') && uiHtml.includes('/app.js?v=22'));
+      assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
+      for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
+        assert.ok(
+          uiHtml.includes(`type="submit" class="btn btn-primary" id="${submitId}"`),
+          `Primary modal button #${submitId} must be type="submit"`
+        );
+      }
+      assert.ok(uiHtml.includes('data-close-dialog'), 'Modal close/cancel buttons must use data-close-dialog');
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(noopDir).mode & 0o777, 0o700, 'DATA_DIR must be created with 0700 permissions');
+      }
       assert.ok(uiHtml.includes('id="toast" class="toast" popover="manual"'), '#toast must use popover="manual" for top-layer display');
       assert.ok(!uiHtml.includes('id="toast" class="toast" role="status" aria-live="polite" hidden'), '#toast must not carry static hidden attribute alongside popover="manual"');
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
@@ -1014,7 +1025,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=21`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=22`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1032,7 +1043,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=21`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=22`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1140,6 +1151,17 @@ try {
           body: JSON.stringify({ name: 'csrf-cross-port' }),
         });
         assert.equal(crossPortOriginRes.status, 403, 'Cross-port localhost Origin must return 403');
+
+        // HTTPS localhost Origin on plain HTTP server must return 403
+        const httpsLocalOriginRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: `https://127.0.0.1:${parsedNoopUrl.port}`,
+          },
+          body: JSON.stringify({ name: 'csrf-https-scheme' }),
+        });
+        assert.equal(httpsLocalOriginRes.status, 403, 'HTTPS localhost Origin on plain HTTP server must return 403');
 
         // Explicit empty Origin: "" header must return 403
         const emptyOriginStatus = await new Promise((resolvePromise, reject) => {
