@@ -17,7 +17,7 @@ export function createNoopAdapter() {
     name: 'noop',
     calls,
 
-    async spawnSession(prompt, { model = 'flash', title = '', profile = '' } = {}) {
+    async spawnSession(prompt, { model = '', title = '', profile = '' } = {}) {
       const sessionId = randomUUID();
       pushCall({ op: 'spawnSession', sessionId, prompt, model, title, profile, at: Date.now() });
       return {

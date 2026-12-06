@@ -109,6 +109,23 @@ Point your MCP client at `mcp/server.mjs` (both `core/daemon.mjs` and `mcp/serve
 
 ```bash
 claude mcp add personal-hub -- node /path/to/personal-hub/mcp/server.mjs --data-dir "$HOME/.personal-hub"
+# Optional: symlink portable skills into ~/.claude/skills/
+ln -s /path/to/personal-hub/skills/* "$HOME/.claude/skills/"
+```
+
+- **OpenAI Codex CLI** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.personal-hub]
+command = "node"
+args = ["/path/to/personal-hub/mcp/server.mjs", "--data-dir", "/path/to/.personal-hub"]
+```
+
+- **Pi Coding Agent (`@earendil-works/pi-coding-agent`)** *(note: `@mariozechner/pi-coding-agent` is deprecated in favor of `@earendil-works/pi-coding-agent`, which ships native `pi mcp`)*:
+
+```bash
+# In $PI_CODING_AGENT_DIR/mcp.json (default ~/.pi/agent/mcp.json), use exposure: "direct":
+pi mcp add personal-hub --exposure direct -- node /path/to/personal-hub/mcp/server.mjs --data-dir "$HOME/.personal-hub"
 ```
 
 Copy or symlink `skills/*` into your agent's skills directory if your host loads `SKILL.md` bundles.
@@ -125,16 +142,34 @@ Set `PERSONAL_HUB_ADAPTER=command` (or `--adapter command`) with shell-free comm
 | `PERSONAL_HUB_CMD_QUOTA` | Optional quota refresh hook | `HUB_OP=quota`, `HUB_DATA_DIR` | `{{DATA_DIR}}` |
 | `PERSONAL_HUB_CMD_ARCHIVE` | Optional session archive/unarchive hook | `HUB_OP=archive`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID`, `HUB_ARCHIVED` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}`, `{{ARCHIVED}}` |
 
-- **`spawn` stdout contract**: To populate `sessionId` (and support `registerAs`), print one of:
-  1. JSON containing `sessionId`, `conversationId`, or `id` — e.g. `{"sessionId":"abc-123"}`
-  2. Output containing a UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
-  3. A single whitespace-free token of at most 128 characters
+- **Configurable timeouts**: Override default command timeouts via `PERSONAL_HUB_CMD_TIMEOUT_MS` (global fallback), `PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS` (default `120000` ms), or `PERSONAL_HUB_CMD_SEND_TIMEOUT_MS` (default `120000` ms).
+- **`spawn` stdout contract**: To populate `sessionId` (and support `registerAs` + later wake/resume), print one of:
+  1. Single JSON object containing `sessionId`, `session_id`, `threadId`, `thread_id`, `conversationId`, or `id` (e.g. Claude Code `--output-format json`)
+  2. Multi-line JSONL stream containing `{"type":"thread.started","thread_id":"..."}` (Codex `exec --json`), `{"type":"session","id":"..."}` (Pi `--mode json`), `{"type":"result","session_id":"..."}`, or a structured session/thread ID field
+  3. Output containing a UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+  4. A single whitespace-free token of at most 128 characters
+- **`standalone-<name>` wake/resume caveat**: If an agent registers without a real CLI session ID (e.g. omitting `sessionId` and `PERSONAL_HUB_SESSION_ID`), Hub assigns `standalone-<name>` for registry uniqueness. To wake/resume a real CLI session via `PERSONAL_HUB_CMD_SEND`, either spawn it through `hub_spawn_session` (`registerAs`) or pass the CLI's real session/thread ID in `hub_register_agent`.
 - **`quota` stdout contract**: Print JSON with `{ "planTier": "...", "quota": { "<bucket>": { "remaining_fraction": 0.9, "reset_time": "..." } } }` (or write `<DATA_DIR>/quota-snapshot.json` directly).
 
+**Verified CLI `--adapter=command` recipes:**
+
 ```bash
+# Claude Code (use --bare in CI/headless, ENABLE_TOOL_SEARCH=false for full MCP schema visibility):
 PERSONAL_HUB_ADAPTER=command \
-PERSONAL_HUB_CMD_SPAWN='["/path/to/spawn-session.sh", "{{TITLE}}", "{{MODEL}}"]' \
-PERSONAL_HUB_CMD_SEND='["/path/to/send-message.sh", "{{SESSION_ID}}"]' \
+PERSONAL_HUB_CMD_SPAWN='["claude","-p","{{PROMPT}}","--output-format","json","--permission-mode","bypassPermissions"]' \
+PERSONAL_HUB_CMD_SEND='["claude","--resume","{{SESSION_ID}}","-p","{{MESSAGE}}","--output-format","json","--permission-mode","bypassPermissions"]' \
+node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
+
+# OpenAI Codex CLI (JSONL thread.started thread_id extracted automatically):
+PERSONAL_HUB_ADAPTER=command \
+PERSONAL_HUB_CMD_SPAWN='["codex","exec","--json","--skip-git-repo-check","--dangerously-bypass-approvals-and-sandbox","{{PROMPT}}"]' \
+PERSONAL_HUB_CMD_SEND='["codex","exec","resume","--json","--skip-git-repo-check","--all","--dangerously-bypass-approvals-and-sandbox","{{SESSION_ID}}","{{MESSAGE}}"]' \
+node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
+
+# Pi (@earendil-works/pi-coding-agent; JSONL session.id extracted automatically):
+PERSONAL_HUB_ADAPTER=command \
+PERSONAL_HUB_CMD_SPAWN='["pi","--mode","json","-p","{{PROMPT}}"]' \
+PERSONAL_HUB_CMD_SEND='["pi","--mode","json","--session","{{SESSION_ID}}","-p","{{MESSAGE}}"]' \
 node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
 ```
 
@@ -194,12 +229,16 @@ When enabled in Antigravity (`customization://personal-hub`), the encapsulated p
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 16 JS/MJS files, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 18 JS/MJS files, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test
 # or:
 node scripts/test-isolated.mjs
+
+# Opt-in zero-quota real-CLI interop harness (Claude Code, Codex CLI, Pi, Antigravity CLI via @copilotkit/aimock):
+npm run mock-llm -- --port 4123
+npm run test:cli-interop -- --only claude,codex,pi,agy
 ```
 
 Always pass `npm test` and PII/portability checks before reloading the live Antigravity sidecar via `{ "op": "reload" }` over `~/.gemini/antigravity/personal-hub/hub.sock`.

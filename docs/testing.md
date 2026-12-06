@@ -15,11 +15,30 @@ node scripts/test-isolated.mjs
 ```
 
 What `scripts/test-isolated.mjs` verifies:
-- **Syntax**: `node --check` across all 16 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **Syntax**: `node --check` across all 18 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
 - **All 14 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, and `hub_inbox` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
 - **Registry, Lineage & Security**: Team depth validation (`chief-of-staff` → `lead` → `worker`), legacy `state.json` migration, `homeDir` containment & normalization, linked `handoffHistory` cutovers, offline state fallback, macOS 104-byte socket path guard, and programmatic zero-host-string portability assertions across `skills/` and `ui/`.
+
+---
+
+## 2b. Zero-Quota Real-CLI Interop Testing (`@copilotkit/aimock`)
+
+Personal Hub includes an opt-in zero-quota interop harness backed by **`@copilotkit/aimock`** (MIT, zero runtime dependencies, Node `>= 20.15`, invoked via `npx -y @copilotkit/aimock` while keeping `npm test` 100% offline & Node `>= 18`):
+
+```bash
+# Start a standalone local mock LLM server (prints copy-paste env/config for Claude Code, Codex, Pi & agy):
+npm run mock-llm -- --port 4123
+
+# Run automated real-CLI MCP + --adapter=command interop checks against installed CLIs:
+npm run test:cli-interop
+npm run test:cli-interop -- --only claude,codex,pi --tools-dir /path/to/cli-tools
+```
+
+Each detected CLI is tested in an isolated temp directory for:
+- **Direction A (MCP & Schemas)**: Verifies all 14 MCP tools (including `anyOf`, `properties: {}`, and tool `annotations`) appear in `/__aimock/journal` and complete a real 2-turn `hub_status` + `hub_register_agent` roundtrip.
+- **Direction B (`--adapter=command`)**: Spawns a real CLI session through `core/daemon.mjs --adapter=command`, extracts its native JSON/JSONL session/thread ID, and verifies wake/resume via `hub_send_to_agent`.
 
 ---
 

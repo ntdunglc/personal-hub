@@ -64,15 +64,83 @@ function substituteTokens(tokens, vars) {
   );
 }
 
+function resolveTimeoutMs(specificEnvName, defaultMs, explicitMs) {
+  const candidates = [
+    explicitMs,
+    specificEnvName ? process.env[specificEnvName] : undefined,
+    process.env.PERSONAL_HUB_CMD_TIMEOUT_MS,
+  ];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 100) return Math.round(n);
+  }
+  return defaultMs;
+}
+
+function pickIdFromObject(obj, { allowGenericId = false } = {}) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const t = String(obj.type || '').trim();
+  let candidate = null;
+  if (t === 'thread.started') {
+    candidate = obj.thread_id || obj.threadId;
+  } else if (t === 'session') {
+    candidate = obj.id || obj.session_id || obj.sessionId;
+  } else if (t === 'result') {
+    candidate = obj.session_id || obj.sessionId;
+  }
+  if (!candidate) {
+    candidate =
+      obj.sessionId ||
+      obj.session_id ||
+      obj.threadId ||
+      obj.thread_id ||
+      obj.conversationId ||
+      obj.conversation_id ||
+      (allowGenericId ? obj.id : null);
+  }
+  const cleaned = candidate !== undefined && candidate !== null ? String(candidate).trim() : '';
+  return cleaned || null;
+}
+
 function extractSessionId(stdout, stderr) {
   const trimmed = String(stdout || '').trim();
   if (trimmed) {
     try {
       const parsed = JSON.parse(trimmed);
-      const id = parsed?.sessionId || parsed?.conversationId || parsed?.id;
-      if (id) return String(id).trim();
+      const id = pickIdFromObject(parsed, { allowGenericId: true });
+      if (id) return id;
     } catch {}
+
+    const lines = trimmed.split(/\r?\n/);
+    let genericFallback = null;
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s || !s.startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(s);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+        const t = String(obj.type || '').trim();
+        if (t === 'thread.started') {
+          const tid = String(obj.thread_id || obj.threadId || '').trim();
+          if (tid) return tid;
+        }
+        if (t === 'session') {
+          const sid = String(obj.id || obj.session_id || obj.sessionId || '').trim();
+          if (sid) return sid;
+        }
+        if (t === 'result') {
+          const rid = String(obj.session_id || obj.sessionId || '').trim();
+          if (rid) return rid;
+        }
+        if (!genericFallback) {
+          genericFallback = pickIdFromObject(obj, { allowGenericId: false });
+        }
+      } catch {}
+    }
+    if (genericFallback) return genericFallback;
   }
+
   const combined = `${stdout || ''}\n${stderr || ''}`;
   const uuidMatch = combined.match(UUID_RE);
   if (uuidMatch) return uuidMatch[0];
@@ -86,6 +154,18 @@ function parseJsonOrRaw(stdout) {
   try {
     return JSON.parse(trimmed);
   } catch {
+    const events = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || !s.startsWith('{')) continue;
+      try {
+        const parsed = JSON.parse(s);
+        if (parsed && typeof parsed === 'object') events.push(parsed);
+      } catch {}
+    }
+    if (events.length > 0) {
+      return { events, last: events[events.length - 1] };
+    }
     return { raw: trimmed };
   }
 }
@@ -134,7 +214,10 @@ export function createCommandAdapter({
         HUB_CONVERSATION_ID: sid,
         HUB_ARCHIVED: archivedStr,
       };
-      const res = await execFn(file, rawArgs, { timeoutMs: 30000, env });
+      const res = await execFn(file, rawArgs, {
+        timeoutMs: resolveTimeoutMs('PERSONAL_HUB_CMD_ARCHIVE_TIMEOUT_MS', 30000),
+        env,
+      });
       if (!res.ok) {
         return {
           ok: false,
@@ -150,7 +233,7 @@ export function createCommandAdapter({
       };
     },
 
-    async spawnSession(prompt, { model = 'flash', title = '', profile = '' } = {}) {
+    async spawnSession(prompt, { model = '', title = '', profile = '' } = {}) {
       const tpl = parseCommandTemplate(spawnCmd ?? process.env.PERSONAL_HUB_CMD_SPAWN);
       if (!tpl) {
         return {
@@ -175,7 +258,10 @@ export function createCommandAdapter({
         HUB_TITLE: vars.TITLE,
         HUB_PROFILE: vars.PROFILE,
       };
-      const res = await execFn(file, rawArgs, { timeoutMs: 60000, env });
+      const res = await execFn(file, rawArgs, {
+        timeoutMs: resolveTimeoutMs('PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS', 120000),
+        env,
+      });
       const sessionId = extractSessionId(res.stdout, res.stderr);
       if (!res.ok) {
         return {
@@ -217,7 +303,10 @@ export function createCommandAdapter({
         HUB_MESSAGE: vars.MESSAGE,
         HUB_TITLE: vars.TITLE,
       };
-      const res = await execFn(file, rawArgs, { timeoutMs: 45000, env });
+      const res = await execFn(file, rawArgs, {
+        timeoutMs: resolveTimeoutMs('PERSONAL_HUB_CMD_SEND_TIMEOUT_MS', 120000),
+        env,
+      });
       if (!res.ok) {
         return {
           ok: false,
@@ -244,7 +333,10 @@ export function createCommandAdapter({
         HUB_SESSION_ID: sid,
         HUB_CONVERSATION_ID: sid,
       };
-      const res = await execFn(file, rawArgs, { timeoutMs: 20000, env });
+      const res = await execFn(file, rawArgs, {
+        timeoutMs: resolveTimeoutMs(null, 20000),
+        env,
+      });
       if (!res.ok) {
         return { ok: false, error: (res.stderr || res.stdout || res.error || 'Command metadata lookup failed').trim() };
       }
@@ -280,7 +372,10 @@ export function createCommandAdapter({
         HUB_OP: 'quota',
         HUB_DATA_DIR: vars.DATA_DIR,
       };
-      const res = await execFn(file, rawArgs, { timeoutMs: 20000, env });
+      const res = await execFn(file, rawArgs, {
+        timeoutMs: resolveTimeoutMs(null, 20000),
+        env,
+      });
       if (!res.ok) {
         return { ok: false, error: (res.stderr || res.stdout || res.error || 'Command quota refresh failed').trim() };
       }

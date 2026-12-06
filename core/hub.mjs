@@ -532,7 +532,7 @@ export function createHub({
         if (!result.ok && sched.fallbackNewConversation) {
           addLog(`Schedule "${sched.name}" wake failed (${result.error}); falling back to new session`);
           result = await activeAdapter.spawnSession(body, {
-            model: sched.model || 'flash',
+            model: sched.model || '',
             title: sched.title || sched.name,
           });
           const spawnedId = result.sessionId || result.conversationId;
@@ -554,7 +554,7 @@ export function createHub({
       } else {
         const body = `[Personal Hub Scheduled Task: ${sched.name}]\nTrigger: ${reason}\n\n${promptText}`;
         result = await activeAdapter.spawnSession(body, {
-          model: sched.model || 'flash',
+          model: sched.model || '',
           title: sched.title || sched.name,
         });
         const spawnedId = result.sessionId || result.conversationId;
@@ -961,7 +961,7 @@ export function createHub({
       const prompt = String(params.prompt || params.message || '').trim();
       if (!prompt) return { ok: false, error: 'prompt is required' };
       const title = String(params.title || '').trim();
-      const model = String(params.model || 'flash').trim();
+      const model = String(params.model || '').trim();
       const profile = String(params.profile || '').trim();
       const from = String(params.from || 'personal-hub').trim();
 
@@ -1636,7 +1636,7 @@ export function createHub({
         targetAgent,
         conversationId,
         fallbackNewConversation: params.fallbackNewConversation !== false,
-        model: String(params.model || 'flash').trim(),
+        model: String(params.model || '').trim(),
         title: String(params.title || name).trim(),
         prompt,
         sound: String(params.sound ?? 'Glass'),

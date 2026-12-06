@@ -131,12 +131,14 @@ const TOOLS = [
     name: 'hub_status',
     description:
       'Check if the Personal Hub daemon is running, its active runtime adapter, plus counts of registered agents, persistent schedules, and unread notifications.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'hub_register_agent',
     description:
       'Register or heartbeat an agent session (chief-of-staff, lead, or worker) in Personal Hub so peers and the user can discover its capabilities, reporting line, and message it.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['name'],
@@ -157,7 +159,7 @@ const TOOLS = [
         homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to <DATA_DIR>/agents/<name> for chief-of-staff and lead agents; empty for workers unless provided).' },
         status: { type: 'string', enum: ['online', 'idle', 'busy', 'offline'], description: 'Current availability state (default: "online").' },
         ttlMinutes: { type: 'number', description: 'Minutes without heartbeat before marked stale (default: 120).' },
-        metadata: { type: 'object', description: 'Optional structured JSON metadata object stored alongside the agent record.' },
+        metadata: { type: 'object', properties: {}, description: 'Optional structured JSON metadata object stored alongside the agent record.' },
       },
     },
   },
@@ -165,13 +167,14 @@ const TOOLS = [
     name: 'hub_spawn_session',
     description:
       'Spawn a new standalone agent session via the active Personal Hub runtime adapter, optionally pre-registering it in the hub registry.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['prompt'],
       properties: {
         prompt: { type: 'string', description: 'Initial task brief or prompt for the new standalone session.' },
         title: { type: 'string', description: 'Optional human-readable title for the spawned session.' },
-        model: { type: 'string', description: 'Optional model identifier (default: "flash").' },
+        model: { type: 'string', description: 'Optional model identifier (defaults to active adapter default when omitted).' },
         profile: { type: 'string', description: 'Optional runtime profile name.' },
         from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
         registerAs: {
@@ -179,6 +182,7 @@ const TOOLS = [
           anyOf: [
             {
               type: 'object',
+              properties: {},
               description: 'Full registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }).',
             },
             {
@@ -193,6 +197,7 @@ const TOOLS = [
   {
     name: 'hub_unregister_agent',
     description: 'Remove a registered agent from Personal Hub by name, sessionId, or conversationId (optionally archiving its session via the active runtime adapter).',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -206,6 +211,7 @@ const TOOLS = [
   {
     name: 'hub_archive_session',
     description: 'Archive (or unarchive) an agent session via the active Personal Hub runtime adapter, optionally unregistering the agent from Hub in the same call.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -222,6 +228,7 @@ const TOOLS = [
     name: 'hub_discover_agents',
     description:
       'Discover registered agents in Personal Hub (enriched with directReports and effectiveStatus), filtering by agentType, reportsTo, capability, workspace, projectId, tag, status, subscription, visibility, or search query.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -242,6 +249,7 @@ const TOOLS = [
     name: 'hub_handoff_agent',
     description:
       'Atomically cut over a registered agent to a new standalone session, append the retiring stretch to handoffHistory (linked list), and migrate matching schedules.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['name'],
@@ -260,6 +268,7 @@ const TOOLS = [
   {
     name: 'hub_send_to_agent',
     description: 'Send a message to wake up another registered agent by its friendly name, sessionId, or conversationId via the active runtime adapter and log it in Hub.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['target', 'message'],
@@ -278,6 +287,7 @@ const TOOLS = [
   {
     name: 'hub_notify_user',
     description: 'Send a user notification (native macOS Notification Center banner on darwin) with optional Markdown body and structured multi-item decision cards (up to 3 suggestions per item) for one-click batch reply in Inbox.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -313,6 +323,7 @@ const TOOLS = [
   {
     name: 'hub_emit_event',
     description: 'Publish a named event/notification topic. Automatically wakes all registered agents subscribed to matching topic patterns, fires matching event-triggered schedules, and optionally notifies the user.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['topic'],
@@ -321,7 +332,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Short event title.' },
         message: { type: 'string', description: 'Human-readable summary.' },
         from: { type: 'string', description: 'Publishing agent or source name.' },
-        payload: { type: 'object', description: 'Optional structured JSON payload.' },
+        payload: { type: 'object', properties: {}, description: 'Optional structured JSON payload.' },
         notifyUser: { type: 'boolean', description: 'Also send a native user notification banner when supported (default: false).' },
         sound: { type: 'string', description: 'System sound when notifyUser is true.' },
       },
@@ -330,6 +341,7 @@ const TOOLS = [
   {
     name: 'hub_schedule_create',
     description: 'Create a persistent schedule in Personal Hub that survives restarts & reboots. Supports cron expressions, one-shot ISO timestamps, or event-topic triggers; can wake an existing agent, spawn a new session, or notify the user.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['name', 'triggerType', 'action', 'prompt'],
@@ -345,7 +357,7 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'Direct session ID to wake (alias for conversationId).' },
         conversationId: { type: 'string', description: 'Direct session/conversation UUID to wake (for action="wake_agent").' },
         fallbackNewConversation: { type: 'boolean', description: 'If wake_agent fails, spawn a fresh session instead (default: true).' },
-        model: { type: 'string', description: 'Model ID when spawning a new session (default: "flash").' },
+        model: { type: 'string', description: 'Optional model ID when spawning a new session (defaults to active adapter default when omitted).' },
         title: { type: 'string', description: 'Title for the notification, message, or spawned session.' },
         prompt: { type: 'string', description: 'Prompt or notification body delivered when triggered.' },
         maxRuns: { type: 'number', description: 'Auto-disable after N runs (defaults to 1 for triggerType="once").' },
@@ -356,11 +368,13 @@ const TOOLS = [
   {
     name: 'hub_schedule_list',
     description: 'List all persistent schedules in Personal Hub with their next run time, run count, and last status.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'hub_schedule_manage',
     description: 'Enable, disable, immediately run ("run_now"), or delete a persistent schedule by id or name.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['op'],
@@ -374,6 +388,7 @@ const TOOLS = [
   {
     name: 'hub_inbox',
     description: 'Read recent notifications, emitted events, schedule executions, spawns, and agent-to-agent messages from the Personal Hub inbox.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {

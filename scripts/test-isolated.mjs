@@ -29,6 +29,8 @@ const CRON_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'cron.m
 const AGY_MCP_MJS = join(ROOT, 'plugins', 'antigravity', 'mcp', 'server.mjs');
 const MCP_MJS = join(ROOT, 'mcp', 'server.mjs');
 const SELF_TEST_MJS = join(ROOT, 'scripts', 'test-isolated.mjs');
+const MOCK_LLM_MJS = join(ROOT, 'scripts', 'mock-llm-server.mjs');
+const CLI_INTEROP_MJS = join(ROOT, 'scripts', 'test-cli-interop.mjs');
 
 const ALL_JS_FILES = [
   CORE_CRON_MJS,
@@ -47,6 +49,8 @@ const ALL_JS_FILES = [
   AGY_MCP_MJS,
   MCP_MJS,
   SELF_TEST_MJS,
+  MOCK_LLM_MJS,
+  CLI_INTEROP_MJS,
 ];
 
 // 1. Syntax verification across core/, adapters/, mcp/, sidecars/hub/, scripts/
@@ -281,6 +285,23 @@ try {
   assert.ok(unregSchema?.properties?.archive, 'hub_unregister_agent schema must expose optional archive boolean');
   const archiveSchema = tools.find((t) => t.name === 'hub_archive_session')?.inputSchema;
   assert.ok(archiveSchema?.properties?.target && archiveSchema?.properties?.archived && archiveSchema?.properties?.unregister, 'hub_archive_session schema must exist');
+  const emitSchema = tools.find((t) => t.name === 'hub_emit_event')?.inputSchema;
+
+  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 14 tools
+  assert.deepEqual(regSchema?.properties?.metadata?.properties, {}, 'hub_register_agent.metadata must declare properties: {}');
+  assert.deepEqual(spawnSchema?.properties?.registerAs?.anyOf?.[0]?.properties, {}, 'hub_spawn_session.registerAs.anyOf[0] must declare properties: {}');
+  assert.deepEqual(emitSchema?.properties?.payload?.properties, {}, 'hub_emit_event.payload must declare properties: {}');
+  for (const t of tools) {
+    assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} must define annotations.readOnlyHint`);
+    assert.equal(typeof t.annotations?.destructiveHint, 'boolean', `${t.name} must define annotations.destructiveHint`);
+    assert.equal(typeof t.annotations?.idempotentHint, 'boolean', `${t.name} must define annotations.idempotentHint`);
+    assert.equal(t.annotations?.openWorldHint, false, `${t.name} must define annotations.openWorldHint=false`);
+  }
+  for (const roName of ['hub_status', 'hub_discover_agents', 'hub_schedule_list', 'hub_inbox']) {
+    assert.equal(tools.find((t) => t.name === roName)?.annotations?.readOnlyHint, true, `${roName} must be readOnlyHint=true`);
+  }
+  assert.equal(tools.find((t) => t.name === 'hub_unregister_agent')?.annotations?.destructiveHint, true);
+  assert.equal(tools.find((t) => t.name === 'hub_archive_session')?.annotations?.destructiveHint, false);
 
   // 4. Verify clean defaultState via hub_status
   const st = await mcp.callTool('hub_status');
@@ -2206,6 +2227,108 @@ if (op === 'spawn') {
       const uncfgArchRes = await uncfgCmdAdapter.archiveSession(cmdSpawn.data.sessionId);
       assert.equal(uncfgArchRes.ok, false);
       assert.equal(uncfgArchRes.unsupported, true);
+
+      // Real-CLI JSON/JSONL session ID extraction, configurable timeouts, and zero "flash" model leak on command adapter
+      {
+        const decoyUuid = randomUUID();
+        const claudeSid = randomUUID();
+        const codexTid = randomUUID();
+        const piSid = randomUUID();
+        const seenTimeouts = [];
+        const seenModels = [];
+
+        const savedGlobalTimeout = process.env.PERSONAL_HUB_CMD_TIMEOUT_MS;
+        const savedSpawnTimeout = process.env.PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS;
+        const savedSendTimeout = process.env.PERSONAL_HUB_CMD_SEND_TIMEOUT_MS;
+        try {
+          process.env.PERSONAL_HUB_CMD_TIMEOUT_MS = '77000';
+          process.env.PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS = '91000';
+          delete process.env.PERSONAL_HUB_CMD_SEND_TIMEOUT_MS;
+
+          // 1) Claude Code JSON output: must extract session_id rather than earlier decoy UUID in result text
+          const claudeAdapter = createCommandAdapter({
+            spawnCmd: '["claude","-p","{{PROMPT}}","--output-format","json"]',
+            sendCmd: '["claude","--resume","{{SESSION_ID}}","-p","{{MESSAGE}}"]',
+            execFn: async (_f, _a, opts) => {
+              seenTimeouts.push(opts.timeoutMs);
+              seenModels.push(opts.env.HUB_MODEL);
+              return {
+                ok: true,
+                stdout: JSON.stringify({ type: 'result', result: `Ref UUID ${decoyUuid}`, session_id: claudeSid }),
+                stderr: '',
+              };
+            },
+          });
+          const claudeSp = await claudeAdapter.spawnSession('hi');
+          assert.equal(claudeSp.ok, true);
+          assert.equal(claudeSp.sessionId, claudeSid, 'Must extract Claude JSON session_id over earlier UUID in result');
+          assert.equal(seenTimeouts[0], 91000, 'PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS must override spawn timeout');
+          assert.equal(seenModels[0], '', 'command adapter must not leak "flash" when model is omitted');
+
+          // 2) Codex CLI JSONL output: thread.started -> thread_id + parseJsonOrRaw JSONL support on sendMessage
+          const codexAdapter = createCommandAdapter({
+            spawnCmd: '["codex","exec","--json","{{PROMPT}}"]',
+            sendCmd: '["codex","exec","resume","--json","{{SESSION_ID}}","{{MESSAGE}}"]',
+            execFn: async (_f, _a, opts) => {
+              seenTimeouts.push(opts.timeoutMs);
+              return {
+                ok: true,
+                stdout: [
+                  JSON.stringify({ type: 'thread.started', thread_id: codexTid }),
+                  JSON.stringify({ type: 'turn.completed', text: `Saw ${decoyUuid}` }),
+                ].join('\n'),
+                stderr: '',
+              };
+            },
+          });
+          const codexSp = await codexAdapter.spawnSession('hi');
+          assert.equal(codexSp.sessionId, codexTid, 'Must extract Codex JSONL thread.started thread_id');
+          const codexSend = await codexAdapter.sendMessage(codexTid, 'wake');
+          assert.equal(codexSend.ok, true);
+          assert.equal(codexSend.result?.events?.length, 2, 'parseJsonOrRaw must parse JSONL into events array');
+          assert.equal(codexSend.result?.last?.type, 'turn.completed');
+          assert.equal(seenTimeouts[seenTimeouts.length - 1], 77000, 'PERSONAL_HUB_CMD_TIMEOUT_MS must apply to sendMessage');
+
+          // 3) Pi JSONL output: session -> id
+          const piAdapter = createCommandAdapter({
+            spawnCmd: '["pi","--mode","json","-p","{{PROMPT}}"]',
+            execFn: async () => ({
+              ok: true,
+              stdout: [
+                JSON.stringify({ type: 'session', id: piSid, version: 3 }),
+                JSON.stringify({ type: 'message', text: `Decoy ${decoyUuid}` }),
+              ].join('\n'),
+              stderr: '',
+            }),
+          });
+          const piSp = await piAdapter.spawnSession('hi');
+          assert.equal(piSp.sessionId, piSid, 'Must extract Pi JSONL session.id');
+
+          // 4) Antigravity adapter retains internal "flash" default when model is omitted
+          let agySpawnArgs = null;
+          const agyModelAdapter = createAntigravityAdapter({
+            execFn: async (_f, a) => {
+              agySpawnArgs = a;
+              return { ok: true, stdout: JSON.stringify({ conversationId: randomUUID() }), stderr: '' };
+            },
+          });
+          await agyModelAdapter.spawnSession('hi', { model: '' });
+          assert.ok(agySpawnArgs.includes('--model=flash'), 'Antigravity adapter must keep internal --model=flash default');
+        } finally {
+          if (savedGlobalTimeout === undefined) delete process.env.PERSONAL_HUB_CMD_TIMEOUT_MS;
+          else process.env.PERSONAL_HUB_CMD_TIMEOUT_MS = savedGlobalTimeout;
+          if (savedSpawnTimeout === undefined) delete process.env.PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS;
+          else process.env.PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS = savedSpawnTimeout;
+          if (savedSendTimeout === undefined) delete process.env.PERSONAL_HUB_CMD_SEND_TIMEOUT_MS;
+          else process.env.PERSONAL_HUB_CMD_SEND_TIMEOUT_MS = savedSendTimeout;
+        }
+
+        // Verify mock-llm-server.mjs --help and test-cli-interop.mjs --help exit 0 cleanly
+        const mockHelpOut = execFileSync(process.execPath, [MOCK_LLM_MJS, '--help'], { encoding: 'utf8' });
+        assert.match(mockHelpOut, /@copilotkit\/aimock/);
+        const interopHelpOut = execFileSync(process.execPath, [CLI_INTEROP_MJS, '--help'], { encoding: 'utf8' });
+        assert.match(interopHelpOut, /--only/);
+      }
 
       const recordedLines = readFileSync(cmdLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
       const spawnRec = recordedLines.find((r) => r.op === 'spawn' && r.title === 'Cmd Worker $(uname)');

@@ -244,7 +244,8 @@ export function createAntigravityAdapter({
     async spawnSession(prompt, { model = 'flash', title, profile } = {}) {
       const { file, prefix } = getAgentApiInvoker();
       const args = [...prefix, 'new-conversation'];
-      if (model) args.push(`--model=${model}`);
+      const effectiveModel = String(model || '').trim() || 'flash';
+      args.push(`--model=${effectiveModel}`);
       if (title) args.push(`--title=${title}`);
       if (profile) args.push(`--profile=${profile}`);
       args.push(String(prompt));
