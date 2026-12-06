@@ -8,7 +8,7 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
 - **Persistent Scheduler (`sidecars/hub/cron.mjs`)**: Supports 5-field `cron` expressions (with IANA timezones), one-shot ISO timestamps (`once`), and wildcard `event` triggers (`*`). Both `cron` and `once` default to `catchUp: true` (coalescing missed cron windows into a single catch-up run on wake/boot; `catchUp: false` opts out), with bounded wake-retry backoff on transient delivery failures. Actions can wake an existing conversation (`wake_agent`), spawn a new session (`new_conversation`), or send a macOS notification (`notify_user`).
 - **Agent Registry & 3-Tier Org Hierarchy**:
   - Agents self-register and heartbeat with `agentType`, `reportsTo`, `homeDir`, `capabilities`, `tags`, `subscriptions`, `workspace`, `projectId`, and `discoverable`.
-  - **Durable Agent Home Folders (`homeDir`)**: `chief-of-staff` and `long-running` agents automatically receive a lean persistent directory at `~/.gemini/antigravity/personal-hub/agents/<name>/` for `mandate.md` (purpose/boundaries), `rules.md` (operating rules/preferences), `state.json` (lightweight state & path pointers), `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` (written on `/handoff` rotation). One-off `worker` agents stay folderless (`homeDir: ""`), while recurring/domain workers may opt in by passing `homeDir` explicitly (`rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, no `mandate.md` required unless promoted). No data or bulky outputs belong in `homeDir` — store data in workspace project directories.
+  - **Durable Agent Home Folders (`homeDir`)**: `chief-of-staff` and `long-running` agents automatically receive a lean persistent directory at `~/.gemini/antigravity/personal-hub/agents/<name>/` (recurring workers may opt in; one-off workers stay folderless). See `skills/agent-home/SKILL.md` for the canonical layout (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`) and strict No-Data Rule.
   - Enforces a **3-tier maximum hierarchy**: `chief-of-staff` → `long-running` → `worker`:
     - `chief-of-staff` must be top-level (`reportsTo` empty).
     - `long-running` agents may only report to `chief-of-staff` (or be top-level).
@@ -43,7 +43,8 @@ An always-on Antigravity plugin providing persistent cron/one-shot/event schedul
 
 - **`personal-hub`** (`skills/personal-hub/SKILL.md`): Core workflows for agent registration, peer discovery, persistent scheduling, and pub/sub events.
 - **`chief-of-staff`** (`skills/chief-of-staff/SKILL.md`): Top-tier coordinator manual — 3-tier org management, durable `homeDir`, team onboarding, External Communications Gate, and test-before-reload governance.
-- **`long-running-agent`** (`skills/long-running-agent/SKILL.md`): Operating manual for long-running domain owners — self-registration, durable `homeDir`, worker delegation, same-session scheduling, and mandatory upward reporting.
+- **`long-running-agent`** (`skills/long-running-agent/SKILL.md`): Operating manual for long-running domain owners — self-registration, worker delegation, same-session scheduling, mandatory upward reporting, and proactive self-rotation.
+- **`agent-home`** (`skills/agent-home/SKILL.md`): Canonical specification and operating guide for durable per-agent `homeDir` folders (layout, tier rules, and strict No-Data Rule).
 - **`handoff`** (`skills/handoff/SKILL.md`): Runbook for transferring owned resources, `homeDir`, Hub registrations, schedules, and context to a fresh standalone session.
 
 ## Testing & Safe Reload

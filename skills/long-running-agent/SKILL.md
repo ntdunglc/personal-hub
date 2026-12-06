@@ -50,27 +50,16 @@ Guidelines:
   - `long-running` agents may only report to `chief-of-staff` (or be top-level).
   - `worker` agents may report to `chief-of-staff` or a `long-running` agent (never another `worker`).
 - **TTL & Status**: Use a generous `ttlMinutes` matching your cadence (e.g., `1440` for daily, `10080` for weekly, `43200` for monthly). Update `status` to `"busy"` during heavy runs if helpful, and back to `"online"` / `"idle"` when done.
-- **Durable Home Folder (`homeDir`)**: `chief-of-staff` and `long-running` registrations automatically receive a durable `homeDir` at `~/.gemini/antigravity/personal-hub/agents/<agent-name>/` unless a custom `homeDir` is passed. One-off `worker` sessions stay folderless (`homeDir: ""`), while recurring/domain workers may opt in by passing `homeDir` explicitly (keeping lightweight `rules.md`, `state.json`, `notes.md`/`docs/`, and optional `scripts/` — no data, and no `mandate.md` required unless promoted to `long-running`).
+- **Durable Home Folder (`homeDir`)**: See the **`agent-home`** skill ([SKILL.md](../agent-home/SKILL.md) / `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`) for the canonical `homeDir` layout, tier rules, and strict No-Data Rule.
 
 ---
 
 ## 2. Durable Agent Home Folder (`homeDir`)
 
-Every `chief-of-staff` and `long-running` agent maintains its persistent memory and operating files inside `~/.gemini/antigravity/personal-hub/agents/<agent-name>/` (returned as `homeDir` on registration/discovery). Unlike per-conversation brain/scratch folders, `homeDir` survives session rotations, restarts, and handoffs.
-
-Recommended lean layout inside `homeDir`:
-- **`mandate.md`**: Job, purpose, owned deliverables, success criteria, and scope boundaries.
-- **`rules.md`**: Standing operating rules, **user-specific preferences, governance constraints, approval thresholds, pre-authorized exceptions**, and guardrails (keep skills universal; store user-specific preferences in `homeDir/rules.md` and update them continuously as the user gives feedback).
-- **`state.json`**: Lightweight structured runtime state and path pointers (schedule IDs, cursors, workspace paths, open items, active worker conversation IDs).
-- **`notes.md`**: Running log of domain learnings, decisions, and gotchas *(or a `docs/` subfolder when notes grow into multiple structured documents)*.
-- **`scripts/`**: Optional subfolder for lightweight agent-owned helper scripts.
-- **`handoff.md`**: Written when rotating sessions via `/handoff`.
-
-**No-Data Rule (strict)**: Keep `homeDir` minimal and lightweight — store **no data** (no datasets, downloaded media, generated outputs, caches, or bulky artifacts) inside `homeDir`. Store actual data and deliverables in the workspace project directory and keep only lightweight path pointers in `state.json`.
-
-Operating discipline:
-1. **Read on startup or wake**: Read `mandate.md`, `rules.md`, `state.json`, and `handoff.md` (if present) before acting.
-2. **Initialize on onboarding & keep updated**: Write your `mandate.md` during onboarding (or whenever scope changes), and after every meaningful run or rule change persist new preferences/exceptions to `rules.md`, updated state/pointers to `state.json`, and learnings to `notes.md` (or `docs/`) instead of leaving critical state only in chat history or brain scratch directories.
+Follow the **`agent-home`** skill (`../agent-home/SKILL.md`) for your persistent memory at `~/.gemini/antigravity/personal-hub/agents/<agent-name>/`:
+- **Read on startup or wake**: Read `mandate.md`, `rules.md`, `state.json`, and `handoff.md` (if present) before acting.
+- **Keep universal vs. personal separate**: Keep skills universal; store user-specific preferences, approval thresholds, and pre-authorized exceptions in `homeDir/rules.md` and update it as the user gives feedback.
+- **No data in `homeDir`**: Store actual data and deliverables in workspace project directories; keep only lightweight state and path pointers in `state.json`.
 
 ---
 

@@ -23,7 +23,7 @@ When Personal Hub is enabled and viewing its dashboard helps the user, include t
   - `capabilities`: concrete tasks/skills peers can delegate to you (e.g. `["code-review", "deploy", "research"]`).
   - `projectId`: Antigravity project UUID for project-scoped discovery (auto-populated from `ANTIGRAVITY_PROJECT_ID` if omitted).
   - `discoverable`: boolean (default `true`) to opt in/out of default peer discovery.
-  - `homeDir`: durable per-agent folder for `mandate.md`, `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` — no data/outputs stored in `homeDir` (defaults to `~/.gemini/antigravity/personal-hub/agents/<name>` for `chief-of-staff` and `long-running` agents; empty for `worker` unless explicitly provided).
+  - `homeDir`: durable per-agent home folder (see **`agent-home`** skill at `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`; auto-defaulted for `chief-of-staff` and `long-running` agents, opt-in for recurring `worker`s, empty for one-off `worker`s).
   - Also supports `role`, `description`, `tags`, `subscriptions` (event topic wildcards like `["build.failed", "deploy.*"]`), `workspace`, `status` (`online`, `idle`, `busy`, `offline`), `ttlMinutes`, and `metadata`.
 - Call `hub_register_agent` periodically with `{ name, status }` to refresh your heartbeat without overwriting existing fields.
 - Call `hub_discover_agents` to discover peers and team structure. Every returned agent is enriched with `effectiveStatus` and `directReports` (names of agents reporting to it). Supports filters:
@@ -51,3 +51,11 @@ When Personal Hub is enabled and viewing its dashboard helps the user, include t
 - Call `hub_notify_user` to send a native macOS Notification Center banner (`title`, `subtitle`, `message`, `sound`) and log it in the Hub Inbox.
 - Call `hub_emit_event` with a dot-separated `topic` (e.g. `calendar.alert`, `ci.failed`) to broadcast to all subscribed agents, trigger matching event schedules, and optionally alert the user on macOS.
 - Call `hub_inbox` to read recent notifications, events, and agent-to-agent messages.
+
+## Bundled Skills
+
+- `personal-hub`: Core workflows for registration, discovery, scheduling, and pub/sub events.
+- `chief-of-staff`: Top-tier coordinator manual (`chief-of-staff` → `long-running` → `worker`).
+- `long-running-agent`: Operating manual for long-running domain owners.
+- `agent-home`: Canonical specification for durable per-agent `homeDir` folders.
+- `handoff`: Clean session rotation and resource migration runbook.
