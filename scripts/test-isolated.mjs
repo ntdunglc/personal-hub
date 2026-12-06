@@ -28,6 +28,7 @@ const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
 const sockPath = join(tmpDir, 'hub.sock');
 const stateFile = join(tmpDir, 'state.json');
 const agentApiLog = join(tmpDir, 'agentapi-calls.jsonl');
+const failFlagPath = join(tmpDir, 'fail-agentapi.flag');
 
 // Mock sidecar_sdk via Node --import loader hook
 const mockSdkLoader = join(tmpDir, 'mock-sdk-loader.mjs');
@@ -61,9 +62,13 @@ const mockAgentApi = join(tmpDir, 'mock-agentapi.mjs');
 writeFileSync(
   mockAgentApi,
   `#!${process.execPath}
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(agentApiLog)}, JSON.stringify(args) + '\\n');
+if (existsSync(${JSON.stringify(failFlagPath)})) {
+  process.stderr.write('Simulated transient agentapi failure\\n');
+  process.exit(1);
+}
 process.stdout.write(JSON.stringify({ sendMessage: { ok: true, args } }));
 `
 );
@@ -464,6 +469,31 @@ try {
       lastError: null,
       createdAt: baseNowMs - 1000,
     },
+    {
+      id: 'legacy-once-undefined',
+      name: 'Legacy Once Undefined CatchUp',
+      enabled: true,
+      triggerType: 'once',
+      cron: '',
+      timezone: 'UTC',
+      runAt: new Date(baseNowMs - 10 * 60000).toISOString(),
+      eventTopic: '',
+      action: 'wake_agent',
+      targetAgent: 'chief-of-staff',
+      conversationId: envConvId,
+      fallbackNewConversation: false,
+      model: 'flash',
+      title: 'Legacy Once',
+      prompt: 'Legacy once without catchUp field.',
+      sound: 'Glass',
+      maxRuns: 1,
+      runCount: 0,
+      lastRunAt: null,
+      lastBucket: null,
+      lastStatus: 'pending',
+      lastError: null,
+      createdAt: baseNowMs - 12 * 60000,
+    },
   ];
   writeFileSync(stateFile, JSON.stringify(seededState, null, 2));
 
@@ -476,6 +506,7 @@ try {
         ...process.env,
         PERSONAL_HUB_DATA_DIR: tmpDir,
         ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
+        PERSONAL_HUB_RETRY_DELAYS_MS: '120,120,120',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     }
@@ -486,27 +517,19 @@ try {
   assert.ok(existsSync(sockPath), 'Sidecar2 hub.sock did not appear');
 
   await rpc('tick');
-  let schedMap = {};
-  for (let i = 0; i < 40; i++) {
-    const ls = await mcp.callTool('hub_schedule_list');
-    schedMap = Object.fromEntries(ls.data.schedules.map((s) => [s.id, s]));
-    if (schedMap['catchup-missed']?.lastStatus === 'ok' && schedMap['ontime-every-min']?.lastStatus === 'ok') {
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-
   // Second tick in same minute must NOT double-fire either catchup or on-time
   await rpc('tick');
-  await new Promise((r) => setTimeout(r, 80));
   const ls2 = await mcp.callTool('hub_schedule_list');
-  schedMap = Object.fromEntries(ls2.data.schedules.map((s) => [s.id, s]));
+  const schedMap = Object.fromEntries(ls2.data.schedules.map((s) => [s.id, s]));
 
   assert.equal(schedMap['catchup-missed'].runCount, 1, '3 missed cron occurrences must coalesce into 1 catch-up run');
   assert.equal(schedMap['catchup-missed'].lastStatus, 'ok');
   assert.ok(schedMap['catchup-missed'].lastBucket, 'lastBucket must be set after catch-up');
   assert.equal(schedMap['optout-missed'].runCount, 0, 'catchUp: false must skip missed cron windows');
   assert.equal(schedMap['ontime-every-min'].runCount, 1, 'on-time cron must run once without double-firing');
+  assert.equal(schedMap['legacy-once-undefined'].runCount, 1, 'legacy once without catchUp field must default to catchUp=true');
+  assert.equal(schedMap['legacy-once-undefined'].lastStatus, 'ok');
+  assert.equal(schedMap['legacy-once-undefined'].enabled, false);
 
   const inboxRes = await mcp.callTool('hub_inbox', { limit: 20 });
   const catchupNotif = inboxRes.data.items.find((n) => n.topic === 'schedule.catchup-missed');
@@ -519,12 +542,98 @@ try {
   assert.equal(enPaused.data.ok, true);
   assert.ok(enPaused.data.schedule.enabledAt >= baseNowMs, 'enable must record enabledAt');
   await rpc('tick');
-  await new Promise((r) => setTimeout(r, 80));
   const ls3 = await mcp.callTool('hub_schedule_list');
   const pausedAfter = ls3.data.schedules.find((s) => s.id === 'paused-old');
   assert.equal(pausedAfter.runCount, 0, 're-enabled paused schedule must not fire stale catch-up');
 
-  // 14. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
+  // 14. Bounded wake-retry on transient failure + recovery on missed once (maxRuns: 1)
+  writeFileSync(failFlagPath, '1');
+  const retryOnce = await mcp.callTool('hub_schedule_create', {
+    name: 'Retry Recovery Once',
+    triggerType: 'once',
+    runAt: new Date(baseNowMs - 5 * 60000).toISOString(),
+    action: 'wake_agent',
+    targetAgent: 'chief-of-staff',
+    fallbackNewConversation: false,
+    prompt: 'Should retry and recover.',
+  });
+  assert.equal(retryOnce.data.ok, true);
+  const retryOnceId = retryOnce.data.schedule.id;
+
+  await rpc('tick');
+  let rOnce = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === retryOnceId);
+  assert.equal(rOnce.lastStatus, 'retrying');
+  assert.equal(rOnce.retryCount, 1);
+  assert.equal(rOnce.enabled, true, 'must stay enabled while retrying');
+  assert.equal(rOnce.runCount, 0, 'must not consume runCount on transient failure');
+  assert.equal(rOnce.lastRunAt, null, 'must preserve prevLastRunAt on transient failure');
+  assert.ok(rOnce.nextRetryAt > Date.now() - 20);
+
+  // Immediate tick before nextRetryAt must be skipped
+  await rpc('tick');
+  rOnce = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === retryOnceId);
+  assert.equal(rOnce.retryCount, 1, 'must respect nextRetryAt backoff');
+  assert.equal(rOnce.runCount, 0);
+
+  // Clear failure sentinel, wait past 120ms backoff, and retry succeeds
+  rmSync(failFlagPath, { force: true });
+  await new Promise((r) => setTimeout(r, 150));
+  await rpc('tick');
+  rOnce = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === retryOnceId);
+  assert.equal(rOnce.lastStatus, 'ok');
+  assert.equal(rOnce.runCount, 1);
+  assert.equal(rOnce.retryCount, 0);
+  assert.equal(rOnce.nextRetryAt, null);
+  assert.equal(rOnce.enabled, false, 'maxRuns: 1 must auto-disable after retry succeeds');
+
+  // 15. Exhausting all 3 retries transitions cleanly to error without infinite loop (cron)
+  writeFileSync(failFlagPath, '1');
+  const exhaustCron = await mcp.callTool('hub_schedule_create', {
+    name: 'Exhaust Retry Cron',
+    triggerType: 'cron',
+    cron: '* * * * *',
+    timezone: 'UTC',
+    action: 'wake_agent',
+    targetAgent: 'chief-of-staff',
+    fallbackNewConversation: false,
+    prompt: 'Should exhaust 3 retries cleanly.',
+  });
+  assert.equal(exhaustCron.data.ok, true);
+  const exhaustId = exhaustCron.data.schedule.id;
+
+  await rpc('tick');
+  let ex = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === exhaustId);
+  assert.equal(ex.lastStatus, 'retrying');
+  assert.equal(ex.retryCount, 1);
+
+  await new Promise((r) => setTimeout(r, 150));
+  await rpc('tick');
+  ex = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === exhaustId);
+  assert.equal(ex.lastStatus, 'retrying');
+  assert.equal(ex.retryCount, 2);
+
+  await new Promise((r) => setTimeout(r, 150));
+  await rpc('tick');
+  ex = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === exhaustId);
+  assert.equal(ex.lastStatus, 'error');
+  assert.equal(ex.retryCount, 3);
+  assert.equal(ex.nextRetryAt, null);
+  assert.ok(ex.lastBucket, 'must record lastBucket after retry exhaustion');
+  assert.equal(ex.runCount, 1);
+
+  // Subsequent ticks must NOT infinite-loop
+  await new Promise((r) => setTimeout(r, 150));
+  await rpc('tick');
+  ex = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === exhaustId);
+  assert.equal(ex.retryCount, 3);
+  assert.equal(ex.runCount, 1);
+
+  const exhaustInbox = await mcp.callTool('hub_inbox', { unreadOnly: true, limit: 20 });
+  const exhaustNotif = exhaustInbox.data.items.find((n) => n.topic === `schedule.${exhaustId}.failed`);
+  assert.ok(exhaustNotif, 'retry exhaustion must leave an unread inbox notification');
+  rmSync(failFlagPath, { force: true });
+
+  // 16. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
   const exitPromise = new Promise((resolvePromise) => {
     sidecar.once('exit', (code) => resolvePromise(code));
   });

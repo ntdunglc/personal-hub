@@ -791,6 +791,8 @@ const ops = {
       maxRuns: params.maxRuns ? Number(params.maxRuns) : (triggerType === 'once' ? 1 : null),
       runCount: 0,
       catchUp: params.catchUp !== false,
+      retryCount: 0,
+      nextRetryAt: null,
       lastRunAt: null,
       lastBucket: null,
       lastStatus: 'pending',
@@ -822,6 +824,8 @@ const ops = {
     if (op === 'enable') {
       sched.enabled = true;
       sched.enabledAt = Date.now();
+      sched.retryCount = 0;
+      sched.nextRetryAt = null;
       saveState();
       addLog(`Schedule enabled: "${sched.name}"`);
       return { ok: true, schedule: sched };
@@ -839,6 +843,8 @@ const ops = {
       return { ok: true, deleted: sched.id };
     }
     if (op === 'run_now') {
+      sched.retryCount = 0;
+      sched.nextRetryAt = null;
       const res = await executeSchedule(sched, { reason: 'manual' });
       return { ok: res.ok, schedule: sched, execution: res };
     }
@@ -896,15 +902,89 @@ function computeNextScheduleRun(s) {
 }
 
 const runningSchedules = new Set();
+const RETRY_DELAYS_MS = (() => {
+  const raw = process.env.PERSONAL_HUB_RETRY_DELAYS_MS;
+  if (raw) {
+    const parsed = raw
+      .split(',')
+      .map((x) => Number(x.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    if (parsed.length) return parsed;
+  }
+  return [30000, 60000, 120000];
+})();
 
-async function executeSchedule(sched, { reason = 'timer', eventContext = null } = {}) {
+function finalizeScheduleFailure(sched, {
+  reason,
+  errorMsg,
+  result,
+  prevLastRunAt,
+  prevLastBucket,
+  prevRunCount,
+  scheduledBucket,
+  now,
+}) {
+  const isRetryable = reason !== 'manual' && (sched.triggerType === 'once' || sched.triggerType === 'cron');
+  if (isRetryable) {
+    const nextRetryCount = (Number(sched.retryCount) || 0) + 1;
+    const maxAttempts = RETRY_DELAYS_MS.length;
+    sched.retryCount = nextRetryCount;
+    if (nextRetryCount < maxAttempts) {
+      const delayMs = RETRY_DELAYS_MS[nextRetryCount - 1] ?? RETRY_DELAYS_MS[maxAttempts - 1];
+      sched.lastRunAt = prevLastRunAt;
+      sched.lastBucket = prevLastBucket;
+      sched.runCount = prevRunCount;
+      sched.lastStatus = 'retrying';
+      sched.lastError = errorMsg;
+      sched.nextRetryAt = Date.now() + delayMs;
+      addLog(`Schedule "${sched.name}" failed (${errorMsg}); scheduling retry ${nextRetryCount}/${maxAttempts - 1} in ${delayMs}ms`);
+      return;
+    }
+    sched.lastRunAt = now;
+    if (scheduledBucket) sched.lastBucket = scheduledBucket;
+    sched.runCount = prevRunCount + 1;
+    sched.nextRetryAt = null;
+    sched.lastStatus = 'error';
+    sched.lastError = errorMsg;
+    if (sched.maxRuns && sched.runCount >= sched.maxRuns) {
+      sched.enabled = false;
+      addLog(`Schedule "${sched.name}" reached maxRuns (${sched.maxRuns}) after retry exhaustion and auto-disabled.`);
+    }
+    pushNotification({
+      kind: 'schedule_run',
+      topic: `schedule.${sched.id}.failed`,
+      from: `schedule:${sched.name}`,
+      to: 'user',
+      title: `Schedule failed after retries: ${sched.name}`,
+      subtitle: `${sched.action} (${reason})`,
+      message: `Failed after ${nextRetryCount} attempts: ${errorMsg}`,
+      delivery: result ?? { ok: false, error: errorMsg },
+      read: false,
+    });
+    return;
+  }
+
+  sched.lastRunAt = now;
+  if (scheduledBucket) sched.lastBucket = scheduledBucket;
+  sched.runCount = prevRunCount + 1;
+  sched.nextRetryAt = null;
+  sched.lastStatus = 'error';
+  sched.lastError = errorMsg;
+  if (sched.maxRuns && sched.runCount >= sched.maxRuns) {
+    sched.enabled = false;
+    addLog(`Schedule "${sched.name}" reached maxRuns (${sched.maxRuns}) and auto-disabled.`);
+  }
+}
+
+async function executeSchedule(sched, { reason = 'timer', eventContext = null, scheduledBucket = null } = {}) {
   if (runningSchedules.has(sched.id)) {
     return { ok: false, error: 'Schedule is already executing' };
   }
   runningSchedules.add(sched.id);
   const now = Date.now();
-  sched.lastRunAt = now;
-  sched.runCount = (sched.runCount || 0) + 1;
+  const prevLastRunAt = sched.lastRunAt ?? null;
+  const prevLastBucket = sched.lastBucket ?? null;
+  const prevRunCount = Number(sched.runCount) || 0;
   sched.lastStatus = 'running';
   sched.lastError = null;
   saveState();
@@ -967,77 +1047,115 @@ async function executeSchedule(sched, { reason = 'timer', eventContext = null } 
       });
     }
 
-    sched.lastStatus = result.ok ? 'ok' : 'error';
-    sched.lastError = result.ok ? null : (result.error || 'Execution failed');
-    if (sched.maxRuns && sched.runCount >= sched.maxRuns) {
-      sched.enabled = false;
-      addLog(`Schedule "${sched.name}" reached maxRuns (${sched.maxRuns}) and auto-disabled.`);
+    if (result.ok) {
+      sched.lastRunAt = now;
+      sched.runCount = prevRunCount + 1;
+      if (scheduledBucket) sched.lastBucket = scheduledBucket;
+      sched.retryCount = 0;
+      sched.nextRetryAt = null;
+      sched.lastStatus = 'ok';
+      sched.lastError = null;
+      if (sched.maxRuns && sched.runCount >= sched.maxRuns) {
+        sched.enabled = false;
+        addLog(`Schedule "${sched.name}" reached maxRuns (${sched.maxRuns}) and auto-disabled.`);
+      }
+    } else {
+      finalizeScheduleFailure(sched, {
+        reason,
+        errorMsg: result.error || 'Execution failed',
+        result,
+        prevLastRunAt,
+        prevLastBucket,
+        prevRunCount,
+        scheduledBucket,
+        now,
+      });
     }
     saveState();
     addLog(`Schedule "${sched.name}" executed (${reason}) → ${sched.lastStatus}`);
     return result;
   } catch (err) {
-    sched.lastStatus = 'error';
-    sched.lastError = String(err?.message || err);
+    const errorMsg = String(err?.message || err);
+    finalizeScheduleFailure(sched, {
+      reason,
+      errorMsg,
+      result: { ok: false, error: errorMsg },
+      prevLastRunAt,
+      prevLastBucket,
+      prevRunCount,
+      scheduledBucket,
+      now,
+    });
     saveState();
-    addLog(`Schedule "${sched.name}" error: ${sched.lastError}`);
-    return { ok: false, error: sched.lastError };
+    addLog(`Schedule "${sched.name}" error: ${errorMsg}`);
+    return { ok: false, error: errorMsg };
   } finally {
     runningSchedules.delete(sched.id);
   }
 }
 
+let tickInFlight = null;
 async function schedulerTick() {
-  const now = new Date();
-  const nowMs = now.getTime();
-  for (const s of state.schedules) {
-    if (!s.enabled) continue;
-    if (s.maxRuns && s.runCount >= s.maxRuns) {
-      s.enabled = false;
-      continue;
-    }
-    if (s.triggerType === 'once') {
-      const targetMs = Date.parse(s.runAt);
-      if (Number.isNaN(targetMs)) continue;
-      // Fire if now >= targetMs (and if catchUp is false, only within 2 minutes of target)
-      const due = nowMs >= targetMs && (s.catchUp || (nowMs - targetMs) <= 120000);
-      if (due && !s.lastRunAt) {
-        executeSchedule(s, { reason: 'once' }).catch(() => {});
+  if (tickInFlight) return tickInFlight;
+  tickInFlight = (async () => {
+    const now = new Date();
+    const nowMs = now.getTime();
+    const launched = [];
+    for (const s of state.schedules) {
+      if (!s.enabled) continue;
+      if (runningSchedules.has(s.id)) continue;
+      if (s.maxRuns && s.runCount >= s.maxRuns) {
+        s.enabled = false;
+        continue;
       }
-    } else if (s.triggerType === 'cron') {
-      try {
-        const tz = s.timezone || DEFAULT_TZ;
-        const z = getZonedParts(now, tz);
-        if (s.lastBucket === z.bucket) continue;
-        const parsed = parseCron(s.cron);
-        if (matchesCron(parsed, now, tz)) {
-          s.lastBucket = z.bucket;
-          saveState();
-          executeSchedule(s, { reason: `cron:${s.cron}` }).catch(() => {});
-        } else if (s.catchUp !== false) {
-          const baselineMs = Math.max(
-            Number(s.lastRunAt) || 0,
-            Number(s.enabledAt) || 0,
-            Number(s.createdAt) || 0
-          );
-          if (baselineMs > 0 && baselineMs < nowMs) {
-            const nextAfterBaseline = computeNextCronRun(s.cron, tz, baselineMs);
-            if (nextAfterBaseline !== null && nextAfterBaseline <= nowMs) {
-              const missedBucket = getZonedParts(new Date(nextAfterBaseline), tz).bucket;
-              if (s.lastBucket !== missedBucket) {
-                s.lastBucket = z.bucket;
-                saveState();
-                executeSchedule(s, { reason: `cron-catchup:${s.cron}` }).catch(() => {});
+      const isRetrying = s.lastStatus === 'retrying' && s.nextRetryAt != null;
+      if (isRetrying && nowMs < Number(s.nextRetryAt)) {
+        continue;
+      }
+
+      if (s.triggerType === 'once') {
+        const targetMs = Date.parse(s.runAt);
+        if (Number.isNaN(targetMs)) continue;
+        // Fire if now >= targetMs (and if catchUp is false, only within 2 minutes of target unless retrying)
+        const due = nowMs >= targetMs && (isRetrying || s.catchUp !== false || (nowMs - targetMs) <= 120000);
+        if (due && !s.lastRunAt) {
+          launched.push(executeSchedule(s, { reason: isRetrying ? 'once-retry' : 'once' }).catch(() => {}));
+        }
+      } else if (s.triggerType === 'cron') {
+        try {
+          const tz = s.timezone || DEFAULT_TZ;
+          const z = getZonedParts(now, tz);
+          if (s.lastBucket === z.bucket) continue;
+          const parsed = parseCron(s.cron);
+          if (matchesCron(parsed, now, tz)) {
+            launched.push(executeSchedule(s, { reason: `cron:${s.cron}`, scheduledBucket: z.bucket }).catch(() => {}));
+          } else if (s.catchUp !== false || isRetrying) {
+            const baselineMs = Math.max(
+              Number(s.lastRunAt) || 0,
+              Number(s.enabledAt) || 0,
+              Number(s.createdAt) || 0
+            );
+            if (baselineMs > 0 && baselineMs < nowMs) {
+              const nextAfterBaseline = computeNextCronRun(s.cron, tz, baselineMs);
+              if (nextAfterBaseline !== null && nextAfterBaseline <= nowMs) {
+                const missedBucket = getZonedParts(new Date(nextAfterBaseline), tz).bucket;
+                if (s.lastBucket !== missedBucket) {
+                  launched.push(executeSchedule(s, { reason: `cron-catchup:${s.cron}`, scheduledBucket: z.bucket }).catch(() => {}));
+                }
               }
             }
           }
+        } catch (e) {
+          s.lastStatus = 'error';
+          s.lastError = e.message;
         }
-      } catch (e) {
-        s.lastStatus = 'error';
-        s.lastError = e.message;
       }
     }
-  }
+    if (launched.length) await Promise.allSettled(launched);
+  })().finally(() => {
+    tickInFlight = null;
+  });
+  return tickInFlight;
 }
 
 setInterval(() => {
