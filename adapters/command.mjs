@@ -235,7 +235,7 @@ export function createCommandAdapter({
       const snapPath = getQuotaSnapshotPath(dataDir);
       if (snapPath && parsed && (parsed.quota || parsed.buckets)) {
         try {
-          writeFileSync(snapPath, JSON.stringify({ updatedAt: Date.now(), ...parsed }, null, 2) + '\n');
+          writeFileSync(snapPath, JSON.stringify({ updatedAt: Date.now(), ...parsed }, null, 2) + '\n', { mode: 0o600 });
         } catch {}
       }
       return this.getQuota({ dataDir });

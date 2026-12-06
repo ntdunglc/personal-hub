@@ -12,7 +12,7 @@
     "personal-hub-mcp": "./mcp/server.mjs"
   },
   "scripts": {
-    "start": "node core/daemon.mjs --http-port=3777",
+    "start": "PERSONAL_HUB_HTTP_PORT=${PERSONAL_HUB_HTTP_PORT:-3777} node core/daemon.mjs",
     "daemon": "node core/daemon.mjs",
     "test": "node scripts/test-isolated.mjs"
   }

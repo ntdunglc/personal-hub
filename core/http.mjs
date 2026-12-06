@@ -8,7 +8,6 @@ const DEFAULT_UI_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'u
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const LOCALHOST_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
-const ALLOWED_ORIGIN_RE = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|sidecar:\/\/[a-z0-9._-]+)$/i;
 
 function isAllowedHostHeader(hostHeader) {
   const raw = String(hostHeader || '').trim();
@@ -16,15 +15,32 @@ function isAllowedHostHeader(hostHeader) {
   return LOCALHOST_HOST_RE.test(raw);
 }
 
-function isAllowedOriginHeader(originOrReferer) {
-  const raw = String(originOrReferer || '').trim();
-  if (!raw) return true;
-  if (raw.toLowerCase() === 'null') return false;
-  if (ALLOWED_ORIGIN_RE.test(raw)) return true;
+function parseHostPort(hostHeader) {
+  const raw = String(hostHeader || '').trim();
+  if (!raw || !LOCALHOST_HOST_RE.test(raw)) return null;
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    const rest = raw.slice(closeIdx + 1);
+    return rest.startsWith(':') ? rest.slice(1) : '80';
+  }
+  const colonIdx = raw.lastIndexOf(':');
+  return colonIdx !== -1 ? raw.slice(colonIdx + 1) : '80';
+}
+
+function isAllowedOriginForHost(originOrReferer, hostHeader) {
+  const raw = String(originOrReferer ?? '').trim();
+  if (!raw || raw.toLowerCase() === 'null') return false;
+  if (/^sidecar:\/\//i.test(raw)) return true;
+  const hostPort = parseHostPort(hostHeader);
+  if (!hostPort) return false;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === 'sidecar:') return true;
-    return ALLOWED_ORIGIN_RE.test(parsed.origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const h = parsed.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return false;
+    const originPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    return originPort === hostPort;
   } catch {
     return false;
   }
@@ -128,36 +144,28 @@ export function createHttpHandler(hub, { uiDir = DEFAULT_UI_DIR, headInject = ''
         res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header (localhost only)' }));
         return;
       }
-      const origin = req.headers?.origin;
-      const referer = req.headers?.referer;
-      if (origin !== undefined) {
-        if (!isAllowedOriginHeader(origin)) {
+      if (Object.prototype.hasOwnProperty.call(req.headers || {}, 'origin')) {
+        if (!isAllowedOriginForHost(req.headers.origin, req.headers.host)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin request' }));
           return;
         }
-      } else if (referer !== undefined && !isAllowedOriginHeader(referer)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin referer' }));
-        return;
+      } else if (Object.prototype.hasOwnProperty.call(req.headers || {}, 'referer')) {
+        if (!isAllowedOriginForHost(req.headers.referer, req.headers.host)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin referer' }));
+          return;
+        }
       }
 
-      const rawCt = String(req.headers?.['content-type'] || '').trim();
-      const contentLen = Number(req.headers?.['content-length'] || 0);
-      const hasTransferEnc = Boolean(req.headers?.['transfer-encoding']);
-      if (rawCt && !isJsonContentType(rawCt)) {
+      if (!isJsonContentType(req.headers?.['content-type'])) {
         res.writeHead(415, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: expected Content-Type application/json' }));
         return;
       }
-      if (!rawCt && ((Number.isFinite(contentLen) && contentLen > 0) || hasTransferEnc)) {
-        res.writeHead(415, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: Content-Type application/json is required' }));
-        return;
-      }
     }
 
-    if ((method === 'GET' && pathname === '/health') || (method === 'POST' && pathname === '/rpc')) {
+    if (method === 'GET' && pathname === '/health') {
       hub.handleRpcRequest(req, res);
       return;
     }

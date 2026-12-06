@@ -890,6 +890,9 @@ export function createHub({
         stretchStartedAt = chain.stretchStartedAt;
       }
 
+      const defaultRoleByType =
+        agentType === 'chief-of-staff' ? 'Chief of Staff' : (agentType === 'worker' ? 'Worker' : 'Domain Lead');
+
       const agent = {
         name,
         displayName: rawName || prev.displayName || name,
@@ -904,7 +907,7 @@ export function createHub({
         previousConversationId,
         handoffHistory,
         stretchStartedAt,
-        role: String(params.role ?? prev.role ?? 'Domain Lead').trim(),
+        role: String(params.role ?? prev.role ?? defaultRoleByType).trim(),
         description: String(params.description ?? prev.description ?? '').trim(),
         tags: params.tags !== undefined ? normalizeList(params.tags) : (prev.tags || []),
         subscriptions: params.subscriptions !== undefined ? normalizeList(params.subscriptions) : (prev.subscriptions || []),
@@ -938,20 +941,32 @@ export function createHub({
 
       let registeredAgent = null;
       let registrationError = null;
-      if (res.ok && params.registerAs && typeof params.registerAs === 'object') {
-        if (!sessionId) {
-          registrationError =
-            'Adapter spawn succeeded but returned no parseable sessionId on stdout (expected JSON {"sessionId":"..."}, a UUID, or a single token <= 128 chars); skipped registerAs.';
+      if (res.ok && params.registerAs !== undefined && params.registerAs !== null && params.registerAs !== '') {
+        let regSpec = null;
+        if (typeof params.registerAs === 'string') {
+          const trimmedName = params.registerAs.trim();
+          if (trimmedName) regSpec = { name: trimmedName };
+        } else if (typeof params.registerAs === 'object' && !Array.isArray(params.registerAs)) {
+          regSpec = params.registerAs;
         } else {
-          const regRes = ops.registerAgent({
-            ...params.registerAs,
-            conversationId: sessionId,
-            sessionId,
-          });
-          if (regRes.ok) {
-            registeredAgent = regRes.agent;
+          registrationError = 'registerAs must be an object (e.g. { name, agentType }) or non-empty agent name string';
+        }
+
+        if (regSpec) {
+          if (!sessionId) {
+            registrationError =
+              'Adapter spawn succeeded but returned no parseable sessionId on stdout (expected JSON {"sessionId":"..."}, a UUID, or a single token <= 128 chars); skipped registerAs.';
           } else {
-            registrationError = regRes.error || 'Pre-registration failed';
+            const regRes = ops.registerAgent({
+              ...regSpec,
+              conversationId: sessionId,
+              sessionId,
+            });
+            if (regRes.ok) {
+              registeredAgent = regRes.agent;
+            } else {
+              registrationError = regRes.error || 'Pre-registration failed';
+            }
           }
         }
       }
@@ -1387,7 +1402,7 @@ export function createHub({
           message: message || JSON.stringify(payload || {}),
           sound: params.sound ?? 'Ping',
         });
-        deliveries.push({ target: 'user (macOS)', ...mac });
+        deliveries.push({ target: process.platform === 'darwin' ? 'user (macOS)' : 'user (desktop)', ...mac });
       }
 
       const subscribers = Object.values(state.agents).filter(

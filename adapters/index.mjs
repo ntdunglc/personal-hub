@@ -8,8 +8,8 @@ import { createNoopAdapter } from './noop.mjs';
 export function resolveAdapterName(explicitName) {
   const chosen = String(explicitName || process.env.PERSONAL_HUB_ADAPTER || '').trim().toLowerCase();
   if (chosen) return chosen;
-  if (hasAgentApiAvailable()) return 'antigravity';
   if (process.env.PERSONAL_HUB_CMD_SPAWN || process.env.PERSONAL_HUB_CMD_SEND) return 'command';
+  if (hasAgentApiAvailable()) return 'antigravity';
   return 'noop';
 }
 

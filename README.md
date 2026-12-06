@@ -139,7 +139,7 @@ node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
 
 #### Always-On Auto-Start Examples
 
-- **macOS (`launchd` — `~/Library/LaunchAgents/com.personal-hub.daemon.plist`)**:
+- **macOS (`launchd` — `~/Library/LaunchAgents/com.personal-hub.daemon.plist`)** (check `which node` — `/opt/homebrew/bin/node` on Apple Silicon, `/usr/local/bin/node` on Intel):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -147,10 +147,15 @@ node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
 <plist version="1.0"><dict>
   <key>Label</key><string>com.personal-hub.daemon</string>
   <key>ProgramArguments</key><array>
-    <string>/usr/local/bin/node</string>
+    <string>/opt/homebrew/bin/node</string>
     <string>/path/to/personal-hub/core/daemon.mjs</string>
     <string>--http-port=3777</string>
   </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PERSONAL_HUB_ADAPTER</key><string>command</string>
+    <key>PERSONAL_HUB_CMD_SPAWN</key><string>["/path/to/spawn-session.sh","{{TITLE}}","{{MODEL}}"]</string>
+    <key>PERSONAL_HUB_CMD_SEND</key><string>["/path/to/send-message.sh","{{SESSION_ID}}"]</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict></plist>
@@ -202,6 +207,7 @@ See **[docs/testing.md](docs/testing.md)** for full step-by-step guides covering
 
 ## Requirements
 
-- **Node.js** >= 18 (`node` / `agy-node`)
-- **Desktop notifications** (optional: native macOS Notification Center via `osascript` on macOS, best-effort `notify-send` on Linux; skipped gracefully elsewhere)
-- **Runtime adapter** (`adapters/command.mjs`, `adapters/noop.mjs`, or Antigravity `agentapi`)
+- **OS**: **macOS & Linux** (IPC uses `0600` Unix domain sockets; Windows named pipes are not yet supported)
+- **Node.js**: >= 18 (`node` / `agy-node`)
+- **Desktop notifications**: Optional — native macOS Notification Center via `osascript` on macOS, best-effort `notify-send` on Linux; skipped gracefully elsewhere
+- **Runtime adapter**: `adapters/command.mjs`, `adapters/noop.mjs`, or Antigravity `agentapi`

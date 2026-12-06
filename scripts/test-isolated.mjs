@@ -58,6 +58,7 @@ console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} 
 const { createHub } = await import(pathToFileURL(CORE_HUB_MJS).href);
 const { createNoopAdapter } = await import(pathToFileURL(ADAPTER_NOOP_MJS).href);
 const { createAntigravityAdapter } = await import(pathToFileURL(ADAPTER_AGY_MJS).href);
+const { resolveAdapterName } = await import(pathToFileURL(ADAPTER_INDEX_MJS).href);
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
 const sockPath = join(tmpDir, 'hub.sock');
@@ -1012,29 +1013,31 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=16') && uiHtml.includes('/app.js?v=16'));
+      assert.ok(uiHtml.includes('/styles.css?v=17') && uiHtml.includes('/app.js?v=17'));
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
       assert.ok(uiHtml.includes('<link rel="icon"'), 'Inline SVG favicon should be present in index.html');
       assert.ok(uiHtml.includes('id="model-presets"'), 'Schedule modal should use model-presets datalist');
+      assert.ok(!uiHtml.includes('name="conversationId" required'), 'Register modal conversationId input should be optional');
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=16`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=17`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
         uiJsText.includes('renderAgents') &&
           uiJsText.includes('renderMarkdown') &&
           uiJsText.includes('renderQuota') &&
+          uiJsText.includes('formatSnippet') &&
           uiJsText.includes('groupInboxThreads') &&
           uiJsText.includes('coalesceThreadMessages') &&
           uiJsText.includes('formatParticipantsLabel') &&
           uiJsText.includes('data-quick-reply-target')
       );
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=16`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=17`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1104,6 +1107,53 @@ try {
         });
         assert.equal(badHostStatus, 403, 'Non-localhost Host header must return 403 (DNS rebinding guard)');
 
+        // Cross-port localhost Origin must return 403
+        const crossPortOriginRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'http://localhost:9999',
+          },
+          body: JSON.stringify({ name: 'csrf-cross-port' }),
+        });
+        assert.equal(crossPortOriginRes.status, 403, 'Cross-port localhost Origin must return 403');
+
+        // Explicit empty Origin: "" header must return 403
+        const emptyOriginStatus = await new Promise((resolvePromise, reject) => {
+          const req = httpRequest(
+            {
+              host: parsedNoopUrl.hostname,
+              port: Number(parsedNoopUrl.port),
+              path: '/api/agents/register',
+              method: 'POST',
+              headers: {
+                Origin: '',
+                'Content-Type': 'application/json',
+                'Content-Length': 2,
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolvePromise(res.statusCode));
+            }
+          );
+          req.on('error', reject);
+          req.end('{}');
+        });
+        assert.equal(emptyOriginStatus, 403, 'Explicit empty Origin header must return 403');
+
+        // TCP HTTP POST /rpc must be disabled (404); /rpc is strictly Unix-socket only
+        const tcpRpcRes = await fetch(`${noopHttpUrl}/rpc`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op: 'status', params: {} }),
+        });
+        assert.equal(tcpRpcRes.status, 404, 'TCP HTTP POST /rpc must return 404');
+
+        // Unix socket /rpc must still work
+        const unixRpcRes = await rpcOnSocket(noopSock, 'status');
+        assert.equal(unixRpcRes.ok, true);
+
         const legitPostRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
           method: 'POST',
           headers: {
@@ -1117,6 +1167,41 @@ try {
         assert.equal(legitPostJson.ok, true);
         assert.equal(legitPostJson.generatedSessionId, true);
         assert.equal(legitPostJson.agent.sessionId, 'standalone-csrf-legit-agent');
+        assert.equal(legitPostJson.agent.role, 'Domain Lead');
+
+        // Default role inference per agentType (worker -> Worker, chief-of-staff -> Chief of Staff)
+        const workerRoleRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'role-default-worker', agentType: 'worker' }),
+        });
+        assert.equal((await workerRoleRes.json()).agent.role, 'Worker');
+        const cosRoleRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'chief-of-staff' }),
+        });
+        const cosRoleJson = await cosRoleRes.json();
+        assert.equal(cosRoleJson.agent.agentType, 'chief-of-staff');
+        assert.equal(cosRoleJson.agent.role, 'Chief of Staff');
+
+        // Adapter auto-detect prioritizes PERSONAL_HUB_CMD_SPAWN/SEND over ANTIGRAVITY_AGENTAPI_EXE
+        const savedAdapterEnv = process.env.PERSONAL_HUB_ADAPTER;
+        const savedCmdSpawn = process.env.PERSONAL_HUB_CMD_SPAWN;
+        const savedAgyExe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+        try {
+          delete process.env.PERSONAL_HUB_ADAPTER;
+          process.env.PERSONAL_HUB_CMD_SPAWN = '["echo","ok"]';
+          process.env.ANTIGRAVITY_AGENTAPI_EXE = mockAgentApi;
+          assert.equal(resolveAdapterName(), 'command', 'PERSONAL_HUB_CMD_* must take priority over AGY auto-detect');
+        } finally {
+          if (savedAdapterEnv === undefined) delete process.env.PERSONAL_HUB_ADAPTER;
+          else process.env.PERSONAL_HUB_ADAPTER = savedAdapterEnv;
+          if (savedCmdSpawn === undefined) delete process.env.PERSONAL_HUB_CMD_SPAWN;
+          else process.env.PERSONAL_HUB_CMD_SPAWN = savedCmdSpawn;
+          if (savedAgyExe === undefined) delete process.env.ANTIGRAVITY_AGENTAPI_EXE;
+          else process.env.ANTIGRAVITY_AGENTAPI_EXE = savedAgyExe;
+        }
       }
 
       // --help exits 0 without touching disk; mcp/server.mjs --data-dir=... connects cleanly; standalone register ergonomics
@@ -1332,10 +1417,38 @@ try {
       assert.equal(noopQuota.canRefresh, false);
       assert.deepEqual(noopQuota.buckets, []);
 
-      const noopRefreshRes = await fetch(`${noopHttpUrl}/api/quota/refresh`, { method: 'POST' });
+      // Empty-body POST without Content-Type: application/json must return 415
+      const noopRefreshNoCtRes = await fetch(`${noopHttpUrl}/api/quota/refresh`, { method: 'POST' });
+      assert.equal(noopRefreshNoCtRes.status, 415, 'Empty-body POST without Content-Type: application/json must return 415');
+
+      const noopRefreshRes = await fetch(`${noopHttpUrl}/api/quota/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
       assert.equal(noopRefreshRes.status, 200);
       const noopRefresh = await noopRefreshRes.json();
       assert.equal(noopRefresh.ok, false);
+
+      // String registerAs shorthand & invalid registerAs type check via /api/agents/spawn
+      const shorthandSpawnRes = await fetch(`${noopHttpUrl}/api/agents/spawn`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Shorthand registerAs test', registerAs: 'shorthand-worker' }),
+      });
+      assert.equal(shorthandSpawnRes.status, 200);
+      const shorthandSpawn = await shorthandSpawnRes.json();
+      assert.equal(shorthandSpawn.ok, true);
+      assert.equal(shorthandSpawn.registeredAgent?.name, 'shorthand-worker');
+
+      const invalidRegAsRes = await fetch(`${noopHttpUrl}/api/agents/spawn`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Invalid registerAs test', registerAs: 42 }),
+      });
+      assert.equal(invalidRegAsRes.status, 200);
+      const invalidRegAs = await invalidRegAsRes.json();
+      assert.equal(invalidRegAs.ok, true);
+      assert.match(String(invalidRegAs.registrationError || ''), /registerAs must be an object/i);
 
       const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
       assert.equal(apiStateRes.status, 200);

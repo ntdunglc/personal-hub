@@ -1046,11 +1046,19 @@ function formatAgentRef(idOrName) {
   return /^[0-9a-f]{8}-/i.test(idOrName) ? `${idOrName.slice(0, 8)}…` : `@${idOrName}`;
 }
 
+function formatSnippet(raw) {
+  return String(raw || '')
+    .replace(/(^|\n)\s*>\s?/g, '$1')
+    .replace(/[#*`_~|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function renderThreadMessageCard(msg, fallbackReplyTarget, isCollapsibleMiddle = false) {
   const msgReplyTarget = resolveReplyTarget(msg) || fallbackReplyTarget;
   const badgeText = msg.messageKind ? `${msg.kind}:${msg.messageKind}` : (msg.topic || msg.kind);
   const hasExtra = Boolean(msg.payload || msg.delivery);
-  const snippet = String(msg.message || msg.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
+  const snippet = formatSnippet(msg.message || msg.subtitle);
 
   const cardInner = `
     <article class="thread-entry ${msg.read ? '' : 'thread-entry-unread'}">
@@ -1142,7 +1150,7 @@ function renderBroadcastCard(msgs, fallbackReplyTarget, isCollapsibleMiddle = fa
   const hasUnread = msgs.some((m) => !m.read);
   const badgeText = first.messageKind ? `${first.kind}:${first.messageKind}` : (first.topic || first.kind);
   const msgReplyTarget = resolveReplyTarget(first) || fallbackReplyTarget;
-  const snippet = String(first.message || first.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
+  const snippet = formatSnippet(first.message || first.subtitle);
 
   const recipients = [];
   const seenRecipients = new Set();
@@ -1328,7 +1336,7 @@ function renderInbox() {
   } else {
     listEl.innerHTML = threads.map((t) => {
       const latest = t.latest;
-      const snippet = String(latest.message || latest.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
+      const snippet = formatSnippet(latest.message || latest.subtitle);
       const isSelected = Boolean(activeThread && t.key === activeThread.key);
       const countBadge = t.messages.length > 1
         ? `<span class="thread-count-pill">${t.messages.length}</span>`
