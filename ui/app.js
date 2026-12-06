@@ -201,11 +201,33 @@ function renderQuota() {
   if (!wrap) return;
   const q = hubState.quota;
   const buckets = Array.isArray(q?.buckets) ? q.buckets : [];
-  if (!q?.supported || !buckets.length) {
+  const hasBuckets = Boolean(q?.supported && buckets.length);
+  const canBootstrap = Boolean(q?.canRefresh);
+  if (!hasBuckets && !canBootstrap) {
     wrap.hidden = true;
     return;
   }
   wrap.hidden = false;
+
+  const dotEl = $('#quota-dot');
+  const pillTextEl = $('#quota-pill-text');
+  const tierEl = $('#quota-plan-tier');
+  const updEl = $('#quota-updated');
+  const refreshBtn = $('#btn-quota-refresh');
+  const bucketsEl = $('#quota-buckets');
+
+  if (refreshBtn) refreshBtn.hidden = !q.canRefresh;
+
+  if (!hasBuckets) {
+    if (dotEl) dotEl.className = 'dot-sm';
+    if (pillTextEl) pillTextEl.textContent = 'Quota —';
+    if (tierEl) tierEl.textContent = q.planTier || 'Usage Quota';
+    if (updEl) updEl.textContent = 'No snapshot yet';
+    if (bucketsEl) {
+      bucketsEl.innerHTML = '<div class="muted">Click ↻ to fetch current quota.</div>';
+    }
+    return;
+  }
 
   const pctBuckets = buckets.filter((b) => typeof b.remainingPercent === 'number');
   const lowestPct = pctBuckets.length
@@ -216,19 +238,15 @@ function renderQuota() {
     ? `${Math.round(primary.remainingPercent)}%`
     : (typeof primary.remainingAmount === 'number' ? String(primary.remainingAmount) : 'Active');
 
-  const dotEl = $('#quota-dot');
   const tone = quotaTone(lowestPct ?? primary.remainingPercent, Boolean(q.stale));
   if (dotEl) dotEl.className = `dot-sm ${tone}`;
 
-  const pillTextEl = $('#quota-pill-text');
   if (pillTextEl) {
     pillTextEl.textContent = `Quota ${primaryPct}${q.stale ? ' · stale' : ''}`;
   }
 
-  const tierEl = $('#quota-plan-tier');
   if (tierEl) tierEl.textContent = q.planTier || 'Usage Quota';
 
-  const updEl = $('#quota-updated');
   if (updEl) {
     const parts = [`Updated ${ago(q.updatedAt)}`];
     if (q.stale) parts.push('stale');
@@ -236,10 +254,6 @@ function renderQuota() {
     updEl.textContent = parts.join(' · ');
   }
 
-  const refreshBtn = $('#btn-quota-refresh');
-  if (refreshBtn) refreshBtn.hidden = !q.canRefresh;
-
-  const bucketsEl = $('#quota-buckets');
   if (bucketsEl) {
     bucketsEl.innerHTML = buckets.map((b) => {
       const hasPct = typeof b.remainingPercent === 'number';
@@ -1726,7 +1740,7 @@ $('#submit-notify').addEventListener('click', async () => {
   const fd = new FormData($('#form-notify'));
   const res = await postJson('/api/notifications/send', Object.fromEntries(fd.entries()));
   $('#dlg-notify').close();
-  showToast(res.macos?.ok ? 'macOS notification sent' : `Logged (${res.macos?.error || 'ok'})`);
+  showToast(res.macos?.ok ? 'OS notification sent' : `Logged (${res.macos?.error || 'ok'})`);
   loadState();
 });
 

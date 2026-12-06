@@ -15,7 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { createAdapter } from '../adapters/index.mjs';
@@ -121,40 +121,96 @@ function appendHandoffStretch(prevAgent, newConversationId, { reason = 'manual',
   };
 }
 
-// Native macOS notification via AppleScript `on run argv` (immune to quote/shell injection)
-async function sendMacOsNotification({ title = 'Personal Hub', subtitle = '', message = '', sound = 'Glass' } = {}) {
-  if (process.platform !== 'darwin') {
-    return { ok: false, error: 'macOS notifications only supported on darwin' };
-  }
-  const script = [
-    'on run argv',
-    '  set msg to item 1 of argv',
-    '  set ttl to item 2 of argv',
-    '  set sub to item 3 of argv',
-    '  set snd to item 4 of argv',
-    '  if sub is not "" and snd is not "" then',
-    '    display notification msg with title ttl subtitle sub sound name snd',
-    '  else if sub is not "" then',
-    '    display notification msg with title ttl subtitle sub',
-    '  else if snd is not "" then',
-    '    display notification msg with title ttl sound name snd',
-    '  else',
-    '    display notification msg with title ttl',
-    '  end if',
-    'end run',
-  ].join('\n');
-
-  const res = await execCommand('osascript', [
-    '-e', script,
-    '--',
-    String(message || title),
-    String(title || 'Personal Hub'),
-    String(subtitle || ''),
-    String(sound || ''),
-  ], { timeoutMs: 10000 });
-
-  return res.ok ? { ok: true } : { ok: false, error: (res.stderr || res.error || 'osascript failed').trim() };
+/** Probe an existing Unix domain socket to check whether a live Personal Hub daemon is listening. */
+export function probeLiveDaemon(sockPath, { timeoutMs = 500 } = {}) {
+  return new Promise((resolvePromise) => {
+    if (!sockPath || !existsSync(sockPath)) {
+      resolvePromise({ alive: false });
+      return;
+    }
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(val);
+    };
+    const req = httpRequest(
+      { socketPath: sockPath, path: '/health', method: 'GET', timeout: timeoutMs },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(data || '{}');
+            if (res.statusCode === 200 && parsed?.ok && parsed?.running) {
+              finish({
+                alive: true,
+                bootId: parsed.bootId || null,
+                pid: parsed.pid || null,
+                adapter: parsed.adapter || null,
+              });
+              return;
+            }
+          } catch {}
+          finish({ alive: false });
+        });
+      }
+    );
+    req.on('error', () => finish({ alive: false }));
+    req.on('timeout', () => {
+      req.destroy();
+      finish({ alive: false });
+    });
+    req.end();
+  });
 }
+
+// Native OS desktop notification: macOS via AppleScript `on run argv`, Linux via best-effort `notify-send`
+async function sendOsNotification({ title = 'Personal Hub', subtitle = '', message = '', sound = 'Glass' } = {}) {
+  if (process.platform === 'darwin') {
+    const script = [
+      'on run argv',
+      '  set msg to item 1 of argv',
+      '  set ttl to item 2 of argv',
+      '  set sub to item 3 of argv',
+      '  set snd to item 4 of argv',
+      '  if sub is not "" and snd is not "" then',
+      '    display notification msg with title ttl subtitle sub sound name snd',
+      '  else if sub is not "" then',
+      '    display notification msg with title ttl subtitle sub',
+      '  else if snd is not "" then',
+      '    display notification msg with title ttl sound name snd',
+      '  else',
+      '    display notification msg with title ttl',
+      '  end if',
+      'end run',
+    ].join('\n');
+
+    const res = await execCommand('osascript', [
+      '-e', script,
+      '--',
+      String(message || title),
+      String(title || 'Personal Hub'),
+      String(subtitle || ''),
+      String(sound || ''),
+    ], { timeoutMs: 10000 });
+
+    return res.ok ? { ok: true, platform: 'darwin' } : { ok: false, platform: 'darwin', error: (res.stderr || res.error || 'osascript failed').trim() };
+  }
+
+  if (process.platform === 'linux') {
+    const heading = subtitle ? `${title} — ${subtitle}` : String(title || 'Personal Hub');
+    const body = String(message || title || 'Personal Hub');
+    const res = await execCommand('notify-send', ['--', heading, body], { timeoutMs: 8000 });
+    return res.ok
+      ? { ok: true, platform: 'linux' }
+      : { ok: false, platform: 'linux', error: (res.stderr || res.error || 'notify-send unavailable').trim() };
+  }
+
+  return { ok: false, platform: process.platform, error: `OS desktop notifications are not supported on ${process.platform}` };
+}
+
+const sendMacOsNotification = sendOsNotification;
 
 /** Create a runtime-agnostic Personal Hub engine bound to a dataDir and runtime adapter. */
 export function createHub({
@@ -644,6 +700,7 @@ export function createHub({
         running: true,
         adapter: activeAdapter.name,
         bootId: BOOT_ID,
+        pid: process.pid,
         startedAt: STARTED_AT,
         uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
         dataDir: DATA_DIR,
@@ -727,18 +784,26 @@ export function createHub({
     },
 
     registerAgent(params = {}) {
-      const conversationId = String(params.conversationId || params.sessionId || '').trim();
+      const explicitId = String(params.conversationId || params.sessionId || '').trim();
       const rawName = String(params.name || '').trim();
-      if (!conversationId) {
-        return { ok: false, error: 'conversationId (or sessionId) is required' };
+      if (!rawName && !explicitId) {
+        return { ok: false, error: 'name or conversationId (or sessionId) is required' };
       }
-      const name = slugify(rawName || `agent-${conversationId.slice(0, 8)}`);
+      const name = slugify(rawName || `agent-${explicitId.slice(0, 8)}`);
       if (!name) return { ok: false, error: 'Valid agent name is required' };
 
       const now = Date.now();
       const prev = state.agents[name] || {};
 
-      let agentType = prev.agentType || 'lead';
+      let conversationId = explicitId || prev.conversationId || '';
+      let generatedSessionId = false;
+      if (!conversationId) {
+        conversationId = `standalone-${name}`;
+        generatedSessionId = true;
+      }
+
+      const inferredChief = name === 'chief-of-staff' || slugify(params.role) === 'chief-of-staff';
+      let agentType = prev.agentType || (inferredChief ? 'chief-of-staff' : 'lead');
       if (params.agentType !== undefined && String(params.agentType).trim() !== '') {
         const candidate = String(params.agentType).trim().toLowerCase();
         if (!VALID_AGENT_TYPES.has(candidate)) {
@@ -853,7 +918,11 @@ export function createHub({
       state.agents[name] = agent;
       saveState();
       addLog(`Agent registered/heartbeat: "${name}" (${conversationId.slice(0, 8)}…) [${agent.agentType}/${agent.status}]`);
-      return { ok: true, agent: enrichAgent(agent) };
+      return {
+        ok: true,
+        agent: enrichAgent(agent),
+        ...(generatedSessionId ? { generatedSessionId: true } : {}),
+      };
     },
 
     async spawnSession(params = {}) {
@@ -869,16 +938,21 @@ export function createHub({
 
       let registeredAgent = null;
       let registrationError = null;
-      if (res.ok && sessionId && params.registerAs && typeof params.registerAs === 'object') {
-        const regRes = ops.registerAgent({
-          ...params.registerAs,
-          conversationId: sessionId,
-          sessionId,
-        });
-        if (regRes.ok) {
-          registeredAgent = regRes.agent;
+      if (res.ok && params.registerAs && typeof params.registerAs === 'object') {
+        if (!sessionId) {
+          registrationError =
+            'Adapter spawn succeeded but returned no parseable sessionId on stdout (expected JSON {"sessionId":"..."}, a UUID, or a single token <= 128 chars); skipped registerAs.';
         } else {
-          registrationError = regRes.error || 'Pre-registration failed';
+          const regRes = ops.registerAgent({
+            ...params.registerAs,
+            conversationId: sessionId,
+            sessionId,
+          });
+          if (regRes.ok) {
+            registeredAgent = regRes.agent;
+          } else {
+            registrationError = regRes.error || 'Pre-registration failed';
+          }
         }
       }
 
@@ -1589,14 +1663,7 @@ export function createHub({
     res.end(JSON.stringify({ ok: false, error: 'Not found' }));
   }
 
-  function startIpcServer() {
-    if (ipcServerRef) return ipcServerRef;
-    const sockBytes = Buffer.byteLength(SOCK_PATH);
-    if (process.platform === 'darwin' && sockBytes >= 104) {
-      throw new Error(
-        `IPC Unix socket path is ${sockBytes} bytes, exceeding macOS's 104-byte sockaddr_un limit: "${SOCK_PATH}". Use a shorter PERSONAL_HUB_DATA_DIR (e.g. "/tmp/personal-hub-test").`
-      );
-    }
+  function bindIpcSocket() {
     try {
       if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH);
     } catch {}
@@ -1611,7 +1678,7 @@ export function createHub({
     if (!cleanupRegistered) {
       cleanupRegistered = true;
       const cleanup = () => {
-        try { if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}
+        try { if (ipcServerRef && existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}
       };
       const shutdown = () => {
         stop();
@@ -1623,6 +1690,33 @@ export function createHub({
       process.on('SIGTERM', shutdown);
     }
     return ipc;
+  }
+
+  function startIpcServer() {
+    if (ipcServerRef) return ipcServerRef;
+    const sockBytes = Buffer.byteLength(SOCK_PATH);
+    const maxSockBytes = process.platform === 'darwin' ? 104 : (process.platform === 'linux' ? 108 : null);
+    if (maxSockBytes && sockBytes >= maxSockBytes) {
+      const osName = process.platform === 'darwin' ? 'macOS' : 'Linux';
+      throw new Error(
+        `IPC Unix socket path is ${sockBytes} bytes, exceeding ${osName}'s ${maxSockBytes}-byte sockaddr_un limit: "${SOCK_PATH}". Use a shorter PERSONAL_HUB_DATA_DIR or --data-dir (e.g. "/tmp/personal-hub-test").`
+      );
+    }
+    if (existsSync(SOCK_PATH)) {
+      return probeLiveDaemon(SOCK_PATH).then((probe) => {
+        if (probe.alive) {
+          const detail = [
+            probe.pid ? `pid ${probe.pid}` : null,
+            probe.bootId ? `bootId ${probe.bootId}` : null,
+          ].filter(Boolean).join(', ');
+          throw new Error(
+            `Personal Hub daemon already running on ${SOCK_PATH}${detail ? ` (${detail})` : ''}. Refusing to overwrite live socket.`
+          );
+        }
+        return bindIpcSocket();
+      });
+    }
+    return bindIpcSocket();
   }
 
   function startScheduler({ initialDelayMs = 3000 } = {}) {

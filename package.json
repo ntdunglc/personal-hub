@@ -4,8 +4,16 @@
   "private": true,
   "type": "module",
   "description": "Runtime-agnostic personal agent hub (core daemon, MCP server, pluggable adapters, portable skills) with an Antigravity Aux-Pane plugin wrapper.",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "personal-hub": "./core/daemon.mjs",
+    "personal-hub-mcp": "./mcp/server.mjs"
+  },
   "scripts": {
-    "test": "node scripts/test-isolated.mjs",
-    "daemon": "node core/daemon.mjs"
+    "start": "node core/daemon.mjs --http-port=3777",
+    "daemon": "node core/daemon.mjs",
+    "test": "node scripts/test-isolated.mjs"
   }
 }

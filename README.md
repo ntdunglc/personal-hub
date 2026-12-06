@@ -13,9 +13,10 @@ personal-hub/
 │   └── daemon.mjs             # Standalone Node.js daemon (optional --http-port localhost Web UI)
 ├── ui/                        # Shared host-agnostic Web UI (index.html, app.js, styles.css)
 ├── adapters/                  # Pluggable runtime adapters
-│   ├── antigravity.mjs        # Antigravity CLI adapter (new-conversation, send-message, metadata)
+│   ├── antigravity.mjs        # Antigravity CLI adapter (new-conversation, send-message, metadata, quota)
 │   ├── command.mjs            # Shell-free PERSONAL_HUB_CMD_* adapter (Claude Code, Codex, Gemini CLI, etc.)
 │   ├── noop.mjs               # In-memory / no-op adapter for headless hosts
+│   ├── quota.mjs              # Shared host-agnostic quota snapshot reader & normalizer
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
@@ -69,26 +70,110 @@ personal-hub/
 
 ## Usage
 
-### 1. Standalone / Any MCP Host (Claude Code, Codex, Gemini CLI, OpenCode)
+### 1. Standalone / Any MCP Host (Claude Desktop, Claude Code, Cursor, Codex, Gemini CLI)
 
-Start the runtime-agnostic daemon (defaults to `~/.personal-hub` and auto-detects `command` or `noop` adapter):
+Zero external dependencies — requires only Node.js >= 18. Start the daemon (defaults to `~/.personal-hub` and auto-detects `command` or `noop` adapter):
 
 ```bash
-# Headless / notification & registry mode:
-PERSONAL_HUB_ADAPTER=noop node core/daemon.mjs
+# Quick start with localhost Web UI & REST API on http://127.0.0.1:3777:
+npm start
+# Or invoke directly (supports both --flag=value and --flag value):
+node core/daemon.mjs --adapter noop --http-port 3777 --data-dir ~/.personal-hub
+node core/daemon.mjs --help
+node mcp/server.mjs --help
+```
 
-# Or plug in any CLI runtime safely via shell-free command templates:
+> **Security note**: The HTTP dashboard binds to `127.0.0.1` by default and enforces localhost-only `Host`, same-origin `Origin`/`Referer`, and `Content-Type: application/json` checks on mutating requests.
+
+#### Connect Your MCP Host
+
+Point your MCP client at `mcp/server.mjs` (both `core/daemon.mjs` and `mcp/server.mjs` support `--data-dir <path>` and `PERSONAL_HUB_DATA_DIR`, and `mcp/server.mjs` automatically connects to `~/.personal-hub/hub.sock` when present). Optional `PERSONAL_HUB_SESSION_ID` binds your agent's session ID automatically; if omitted in standalone hosts, `hub_register_agent` reuses the existing ID on updates or auto-generates a stable `standalone-<name>` ID.
+
+- **Claude Desktop** (`claude_desktop_config.json`) / **Cursor** (`.cursor/mcp.json`) / **Generic stdio MCP**:
+
+```json
+{
+  "mcpServers": {
+    "personal-hub": {
+      "command": "node",
+      "args": ["/path/to/personal-hub/mcp/server.mjs", "--data-dir", "/path/to/.personal-hub"],
+      "env": {
+        "PERSONAL_HUB_SESSION_ID": "optional-session-id"
+      }
+    }
+  }
+}
+```
+
+- **Claude Code CLI**:
+
+```bash
+claude mcp add personal-hub -- node /path/to/personal-hub/mcp/server.mjs --data-dir "$HOME/.personal-hub"
+```
+
+Copy or symlink `skills/*` into your agent's skills directory if your host loads `SKILL.md` bundles.
+
+#### `command` Adapter Contract (Plug In Any CLI Runtime)
+
+Set `PERSONAL_HUB_ADAPTER=command` (or `--adapter command`) with shell-free command templates (JSON argv array or quoted string; **never** executed through `/bin/sh`):
+
+| Environment Variable | Purpose | Context Env Vars (`HUB_*`) | `{{PLACEHOLDER}}` Tokens |
+| :--- | :--- | :--- | :--- |
+| `PERSONAL_HUB_CMD_SPAWN` | Spawn a new session | `HUB_OP=spawn`, `HUB_PROMPT`, `HUB_MODEL`, `HUB_TITLE`, `HUB_PROFILE` | `{{PROMPT}}`, `{{MODEL}}`, `{{TITLE}}`, `{{PROFILE}}` |
+| `PERSONAL_HUB_CMD_SEND` | Send/wake an existing session | `HUB_OP=send`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID`, `HUB_MESSAGE`, `HUB_TITLE` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}`, `{{MESSAGE}}`, `{{TITLE}}` |
+| `PERSONAL_HUB_CMD_META` | Optional session metadata lookup | `HUB_OP=metadata`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}` |
+| `PERSONAL_HUB_CMD_QUOTA` | Optional quota refresh hook | `HUB_OP=quota`, `HUB_DATA_DIR` | `{{DATA_DIR}}` |
+
+- **`spawn` stdout contract**: To populate `sessionId` (and support `registerAs`), print one of:
+  1. JSON containing `sessionId`, `conversationId`, or `id` — e.g. `{"sessionId":"abc-123"}`
+  2. Output containing a UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+  3. A single whitespace-free token of at most 128 characters
+- **`quota` stdout contract**: Print JSON with `{ "planTier": "...", "quota": { "<bucket>": { "remaining_fraction": 0.9, "reset_time": "..." } } }` (or write `<DATA_DIR>/quota-snapshot.json` directly).
+
+```bash
 PERSONAL_HUB_ADAPTER=command \
 PERSONAL_HUB_CMD_SPAWN='["/path/to/spawn-session.sh", "{{TITLE}}", "{{MODEL}}"]' \
 PERSONAL_HUB_CMD_SEND='["/path/to/send-message.sh", "{{SESSION_ID}}"]' \
-node core/daemon.mjs --data-dir="$HOME/.personal-hub"
-
-# Enable the localhost Web UI & REST API dashboard (strictly bound to 127.0.0.1):
-node core/daemon.mjs --adapter=noop --http-port=3777
-# Open http://127.0.0.1:3777 (or set PERSONAL_HUB_HTTP_PORT=3777)
+node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
 ```
 
-Then point your MCP host at `node /path/to/personal-hub/mcp/server.mjs` and copy or symlink `skills/*` into your agent's skills folder. Commands invoked by `adapters/command.mjs` receive context via `HUB_SESSION_ID`, `HUB_TITLE`, `HUB_MODEL`, `HUB_PROMPT`, and `HUB_MESSAGE` env vars and safe `execFile` argv placeholders (`{{SESSION_ID}}`, `{{PROMPT}}`, `{{MESSAGE}}`, `{{TITLE}}`, `{{MODEL}}`, `{{PROFILE}}`) — never passed through `/bin/sh`.
+#### Always-On Auto-Start Examples
+
+- **macOS (`launchd` — `~/Library/LaunchAgents/com.personal-hub.daemon.plist`)**:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.personal-hub.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/bin/node</string>
+    <string>/path/to/personal-hub/core/daemon.mjs</string>
+    <string>--http-port=3777</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+```
+
+- **Linux (`systemd --user` — `~/.config/systemd/user/personal-hub.service`)**:
+
+```ini
+[Unit]
+Description=Personal Hub Daemon
+
+[Service]
+ExecStart=/usr/bin/node /path/to/personal-hub/core/daemon.mjs --http-port=3777
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+#### Troubleshooting
+
+- **Unix socket path length limit**: macOS enforces a **104-byte** `sockaddr_un.sun_path` limit and Linux enforces **108 bytes**. If `hub.sock` exceeds that limit, Personal Hub fails fast with an explicit error — pass a shorter `--data-dir` / `PERSONAL_HUB_DATA_DIR` (for example `/tmp/personal-hub` or `~/.personal-hub`).
+- **Duplicate daemon startup**: Launching a second daemon against the same `--data-dir` probes `hub.sock` (`/health`) and exits with a clear error instead of overwriting the live socket.
 
 ### 2. Antigravity Plugin Installation
 
@@ -103,7 +188,7 @@ When enabled in Antigravity (`customization://personal-hub`), the encapsulated p
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 15 JS/MJS files, `core/daemon.mjs` localhost HTTP dashboard & `noop`/`command` adapters, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 16 JS/MJS files, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test
@@ -118,5 +203,5 @@ See **[docs/testing.md](docs/testing.md)** for full step-by-step guides covering
 ## Requirements
 
 - **Node.js** >= 18 (`node` / `agy-node`)
-- **macOS** (optional, for native Notification Center banners via `osascript`; skipped gracefully elsewhere)
+- **Desktop notifications** (optional: native macOS Notification Center via `osascript` on macOS, best-effort `notify-send` on Linux; skipped gracefully elsewhere)
 - **Runtime adapter** (`adapters/command.mjs`, `adapters/noop.mjs`, or Antigravity `agentapi`)

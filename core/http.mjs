@@ -6,6 +6,33 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_UI_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const LOCALHOST_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const ALLOWED_ORIGIN_RE = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|sidecar:\/\/[a-z0-9._-]+)$/i;
+
+function isAllowedHostHeader(hostHeader) {
+  const raw = String(hostHeader || '').trim();
+  if (!raw) return false;
+  return LOCALHOST_HOST_RE.test(raw);
+}
+
+function isAllowedOriginHeader(originOrReferer) {
+  const raw = String(originOrReferer || '').trim();
+  if (!raw) return true;
+  if (raw.toLowerCase() === 'null') return false;
+  if (ALLOWED_ORIGIN_RE.test(raw)) return true;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'sidecar:') return true;
+    return ALLOWED_ORIGIN_RE.test(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContentType(contentType) {
+  return String(contentType || '').trim().toLowerCase().startsWith('application/json');
+}
 
 /** Return the canonical list of Personal Hub REST API routes bound to hub.ops. */
 export function getApiRouteTable(ops) {
@@ -38,7 +65,7 @@ export function readUiAsset(name, { uiDir = DEFAULT_UI_DIR, headInject = '' } = 
   return content;
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, { requireJsonContentType = false } = {}) {
   return new Promise((resolvePromise, reject) => {
     let bytes = 0;
     const chunks = [];
@@ -55,6 +82,12 @@ function readJsonBody(req) {
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
         resolvePromise({});
+        return;
+      }
+      if (requireJsonContentType && !isJsonContentType(req.headers?.['content-type'])) {
+        const err = new Error('Unsupported Media Type: expected Content-Type application/json');
+        err.statusCode = 415;
+        reject(err);
         return;
       }
       try {
@@ -83,8 +116,55 @@ export function createHttpHandler(hub, { uiDir = DEFAULT_UI_DIR, headInject = ''
       return;
     }
 
+    if (req.headers?.host !== undefined && !isAllowedHostHeader(req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header (localhost only)' }));
+      return;
+    }
+
+    if (MUTATING_METHODS.has(method)) {
+      if (!isAllowedHostHeader(req.headers?.host)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header (localhost only)' }));
+        return;
+      }
+      const origin = req.headers?.origin;
+      const referer = req.headers?.referer;
+      if (origin !== undefined) {
+        if (!isAllowedOriginHeader(origin)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin request' }));
+          return;
+        }
+      } else if (referer !== undefined && !isAllowedOriginHeader(referer)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin referer' }));
+        return;
+      }
+
+      const rawCt = String(req.headers?.['content-type'] || '').trim();
+      const contentLen = Number(req.headers?.['content-length'] || 0);
+      const hasTransferEnc = Boolean(req.headers?.['transfer-encoding']);
+      if (rawCt && !isJsonContentType(rawCt)) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: expected Content-Type application/json' }));
+        return;
+      }
+      if (!rawCt && ((Number.isFinite(contentLen) && contentLen > 0) || hasTransferEnc)) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: Content-Type application/json is required' }));
+        return;
+      }
+    }
+
     if ((method === 'GET' && pathname === '/health') || (method === 'POST' && pathname === '/rpc')) {
       hub.handleRpcRequest(req, res);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/favicon.ico') {
+      res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+      res.end();
       return;
     }
 
@@ -107,12 +187,12 @@ export function createHttpHandler(hub, { uiDir = DEFAULT_UI_DIR, headInject = ''
     const handler = routeMap.get(`${method} ${pathname}`);
     if (handler) {
       try {
-        const body = method === 'POST' ? await readJsonBody(req) : {};
+        const body = method === 'POST' ? await readJsonBody(req, { requireJsonContentType: true }) : {};
         const result = await handler(body);
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(result));
       } catch (err) {
-        const status = /too large|Invalid JSON/i.test(String(err?.message)) ? 400 : 500;
+        const status = err?.statusCode || (/too large|Invalid JSON/i.test(String(err?.message)) ? 400 : 500);
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
       }

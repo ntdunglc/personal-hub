@@ -5,24 +5,105 @@
 import { request as httpRequest } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { matchTopic } from '../core/cron.mjs';
 
+const PKG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+const AGY_DEFAULT_DIR = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
+const STANDALONE_DEFAULT_DIR = join(homedir(), '.personal-hub');
+
+function readPackageVersion() {
+  try {
+    return JSON.parse(readFileSync(PKG_PATH, 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function parseCliArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      opts.version = true;
+    } else if (arg.startsWith('--data-dir=')) {
+      opts.dataDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--data-dir') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error('Missing value for --data-dir');
+      }
+      opts.dataDir = argv[++i];
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option "${arg}". Run with --help for usage.`);
+    }
+  }
+  return opts;
+}
+
+function printHelp() {
+  const version = readPackageVersion();
+  process.stdout.write(
+    `personal-hub-mcp v${version} — Stdio JSON-RPC 2.0 MCP server for Personal Hub
+
+Usage:
+  personal-hub-mcp [options]
+  node mcp/server.mjs [options]
+
+Options:
+  --data-dir <path>   Data directory containing hub.sock & state.json
+  -v, --version       Print version and exit
+  -h, --help          Show this help message and exit
+
+Environment variables:
+  PERSONAL_HUB_DATA_DIR    Explicit Personal Hub data directory
+  PERSONAL_HUB_SESSION_ID  Default sessionId for hub_register_agent
+  PERSONAL_HUB_PROJECT_ID  Default projectId for hub_register_agent
+`
+  );
+}
+
+let cliArgs;
+try {
+  cliArgs = parseCliArgs(process.argv.slice(2));
+} catch (err) {
+  process.stderr.write(`Error: ${err.message}\n`);
+  process.exit(2);
+}
+
+if (cliArgs.help) {
+  printHelp();
+  process.exit(0);
+}
+if (cliArgs.version) {
+  process.stdout.write(`personal-hub-mcp v${readPackageVersion()}\n`);
+  process.exit(0);
+}
+
+const HAS_EXPLICIT_DATA_DIR = Boolean(cliArgs.dataDir || process.env.PERSONAL_HUB_DATA_DIR);
+
 function resolveDataDir() {
+  if (cliArgs.dataDir) return cliArgs.dataDir;
   if (process.env.PERSONAL_HUB_DATA_DIR) return process.env.PERSONAL_HUB_DATA_DIR;
-  const agyDir = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
+  // Prefer a running standalone daemon at ~/.personal-hub before falling back to AGY dir
+  if (existsSync(join(STANDALONE_DEFAULT_DIR, 'hub.sock'))) {
+    return STANDALONE_DEFAULT_DIR;
+  }
   if (
-    existsSync(join(agyDir, 'hub.sock')) ||
-    existsSync(join(agyDir, 'state.json')) ||
+    existsSync(join(AGY_DEFAULT_DIR, 'hub.sock')) ||
+    existsSync(join(AGY_DEFAULT_DIR, 'state.json')) ||
     process.env.ANTIGRAVITY_CONVERSATION_ID ||
     process.env.ANTIGRAVITY_AGENTAPI_EXE
   ) {
-    return agyDir;
+    return AGY_DEFAULT_DIR;
   }
-  return join(homedir(), '.personal-hub');
+  return STANDALONE_DEFAULT_DIR;
 }
 
 const DATA_DIR = resolveDataDir();
+const IS_ISOLATED_NON_AGY_DIR = HAS_EXPLICIT_DATA_DIR && resolve(DATA_DIR) !== resolve(AGY_DEFAULT_DIR);
 const SOCK_PATH = join(DATA_DIR, 'hub.sock');
 const STATE_FILE = join(DATA_DIR, 'state.json');
 
@@ -42,9 +123,9 @@ const TOOLS = [
       required: ['name'],
       properties: {
         name: { type: 'string', description: 'Short unique agent name (e.g. "chief-of-staff", "daily-digest", "ops-monitor").' },
-        sessionId: { type: 'string', description: 'Agent session ID (alias for conversationId). Auto-populated from host environment if omitted.' },
-        conversationId: { type: 'string', description: 'Agent session/conversation UUID so others and schedules can wake it. Auto-populated from host environment if omitted.' },
-        agentType: { type: 'string', enum: ['chief-of-staff', 'lead', 'worker'], description: 'Team role ("chief-of-staff", "lead", or "worker"; default: "lead"; preserved on heartbeat updates).' },
+        sessionId: { type: 'string', description: 'Agent session ID (alias for conversationId). Auto-populated from host environment or auto-generated for standalone hosts if omitted.' },
+        conversationId: { type: 'string', description: 'Agent session/conversation ID so others and schedules can wake it. Reuses existing ID on updates or auto-generates a standalone ID if omitted.' },
+        agentType: { type: 'string', enum: ['chief-of-staff', 'lead', 'worker'], description: 'Team role ("chief-of-staff", "lead", or "worker"; infers "chief-of-staff" when name/role is chief-of-staff, otherwise defaults to "lead"; preserved on heartbeat updates).' },
         reportsTo: { type: 'string', description: 'Registered agent name or sessionId/conversationId to report upward to (default: ""; preserved on heartbeat updates).' },
         capabilities: { type: 'array', items: { type: 'string' }, description: 'Concrete tasks/skills peers can delegate to this agent (e.g. ["code-review", "deploy", "research"]).' },
         projectId: { type: 'string', description: 'Project identifier for project-scoped discovery. Auto-populated from host environment if omitted.' },
@@ -535,8 +616,9 @@ async function handleRequest(msg) {
       }
       const callArgs = { ...args };
       if (toolName === 'hub_register_agent') {
-        const envSessionId = process.env.PERSONAL_HUB_SESSION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID;
-        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || process.env.ANTIGRAVITY_PROJECT_ID;
+        const allowAgyEnv = process.env.PERSONAL_HUB_HOST === 'antigravity' || !IS_ISOLATED_NON_AGY_DIR;
+        const envSessionId = process.env.PERSONAL_HUB_SESSION_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_CONVERSATION_ID : '');
+        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_PROJECT_ID : '');
         if (!String(callArgs.conversationId || callArgs.sessionId || '').trim() && envSessionId) {
           callArgs.conversationId = envSessionId;
         }

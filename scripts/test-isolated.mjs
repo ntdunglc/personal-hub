@@ -170,13 +170,15 @@ function rpc(op, params = {}) {
   return rpcOnSocket(sockPath, op, params);
 }
 
-function createMcpClient(envOverrides = {}, dataDirOverride = tmpDir, serverScript = MCP_MJS) {
-  const child = spawn(process.execPath, [serverScript], {
-    env: {
-      ...process.env,
-      PERSONAL_HUB_DATA_DIR: dataDirOverride,
-      ...envOverrides,
-    },
+function createMcpClient(envOverrides = {}, dataDirOverride = tmpDir, serverScript = MCP_MJS, extraArgs = []) {
+  const env = { ...process.env, ...envOverrides };
+  if (dataDirOverride !== null && dataDirOverride !== undefined) {
+    env.PERSONAL_HUB_DATA_DIR = dataDirOverride;
+  } else {
+    delete env.PERSONAL_HUB_DATA_DIR;
+  }
+  const child = spawn(process.execPath, [serverScript, ...extraArgs], {
+    env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -262,13 +264,17 @@ try {
   }
   assert.ok(existsSync(sockPath), 'Isolated hub.sock did not appear');
 
-  // 3. Connect MCP client and verify initialization & tool schemas
+  // 3. Connect AGY plugin MCP client and verify initialization & tool schemas
   const envConvId = randomUUID();
   const envProjId = randomUUID();
-  mcp = createMcpClient({
-    ANTIGRAVITY_CONVERSATION_ID: envConvId,
-    ANTIGRAVITY_PROJECT_ID: envProjId,
-  });
+  mcp = createMcpClient(
+    {
+      ANTIGRAVITY_CONVERSATION_ID: envConvId,
+      ANTIGRAVITY_PROJECT_ID: envProjId,
+    },
+    tmpDir,
+    AGY_MCP_MJS
+  );
   const initRes = await mcp.request('initialize', { protocolVersion: '2024-11-05' });
   assert.equal(initRes.result?.serverInfo?.name, 'personal_hub_mcp');
 
@@ -1006,11 +1012,16 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=15') && uiHtml.includes('/app.js?v=15'));
+      assert.ok(uiHtml.includes('/styles.css?v=16') && uiHtml.includes('/app.js?v=16'));
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
+      assert.ok(uiHtml.includes('<link rel="icon"'), 'Inline SVG favicon should be present in index.html');
+      assert.ok(uiHtml.includes('id="model-presets"'), 'Schedule modal should use model-presets datalist');
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=15`);
+      const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
+      assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
+
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=16`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1023,7 +1034,7 @@ try {
           uiJsText.includes('data-quick-reply-target')
       );
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=15`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=16`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1032,6 +1043,163 @@ try {
           uiCssText.includes('.quick-reply-select') &&
           uiCssText.includes('.quota-bar')
       );
+
+      // Localhost HTTP CSRF / Cross-Origin / Host-rebinding hardening checks
+      {
+        const textPlainRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify({ name: 'csrf-probe' }),
+        });
+        assert.equal(textPlainRes.status, 415, 'Non-JSON Content-Type on POST must return 415');
+
+        const formEncRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'name=csrf-probe',
+        });
+        assert.equal(formEncRes.status, 415, 'Form-encoded POST must return 415');
+
+        const evilOriginRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://evil.example',
+          },
+          body: JSON.stringify({ name: 'csrf-probe' }),
+        });
+        assert.equal(evilOriginRes.status, 403, 'Cross-origin Origin header must return 403');
+
+        const nullOriginRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'null',
+          },
+          body: JSON.stringify({ name: 'csrf-probe' }),
+        });
+        assert.equal(nullOriginRes.status, 403, 'Origin: null must return 403');
+
+        const parsedNoopUrl = new URL(noopHttpUrl);
+        const badHostStatus = await new Promise((resolvePromise, reject) => {
+          const req = httpRequest(
+            {
+              host: parsedNoopUrl.hostname,
+              port: Number(parsedNoopUrl.port),
+              path: '/api/agents/register',
+              method: 'POST',
+              headers: {
+                Host: 'evil.example:3777',
+                'Content-Type': 'application/json',
+                'Content-Length': 2,
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolvePromise(res.statusCode));
+            }
+          );
+          req.on('error', reject);
+          req.end('{}');
+        });
+        assert.equal(badHostStatus, 403, 'Non-localhost Host header must return 403 (DNS rebinding guard)');
+
+        const legitPostRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: noopHttpUrl,
+          },
+          body: JSON.stringify({ name: 'csrf-legit-agent' }),
+        });
+        assert.equal(legitPostRes.status, 200, 'Same-origin localhost JSON POST must succeed');
+        const legitPostJson = await legitPostRes.json();
+        assert.equal(legitPostJson.ok, true);
+        assert.equal(legitPostJson.generatedSessionId, true);
+        assert.equal(legitPostJson.agent.sessionId, 'standalone-csrf-legit-agent');
+      }
+
+      // --help exits 0 without touching disk; mcp/server.mjs --data-dir=... connects cleanly; standalone register ergonomics
+      {
+        const untouchedDir = join(tmpDir, 'never-created-by-help');
+        const daemonHelpOut = execFileSync(process.execPath, [DAEMON_MJS, '--help', '--data-dir', untouchedDir], {
+          encoding: 'utf8',
+        });
+        assert.match(daemonHelpOut, /--data-dir/);
+        assert.ok(!existsSync(untouchedDir), 'daemon --help must not create data dir on disk');
+
+        const mcpHelpOut = execFileSync(process.execPath, [MCP_MJS, '--help', '--data-dir', untouchedDir], {
+          encoding: 'utf8',
+        });
+        assert.match(mcpHelpOut, /--data-dir/);
+        assert.ok(!existsSync(untouchedDir), 'mcp --help must not create data dir on disk');
+
+        // Standalone MCP connected via --data-dir CLI arg (not env) with leaked AGY env vars must stay isolated
+        const leakedConvId = randomUUID();
+        const leakedProjId = randomUUID();
+        const cliFlagMcp = createMcpClient(
+          {
+            ANTIGRAVITY_CONVERSATION_ID: leakedConvId,
+            ANTIGRAVITY_PROJECT_ID: leakedProjId,
+          },
+          null,
+          MCP_MJS,
+          ['--data-dir', noopDir]
+        );
+        try {
+          const stCli = await cliFlagMcp.callTool('hub_status');
+          assert.equal(stCli.data.ok, true);
+          assert.equal(stCli.data.adapter, 'noop');
+
+          const soloReg = await cliFlagMcp.callTool('hub_register_agent', {
+            name: 'solo-standalone-agent',
+            role: 'Helper',
+          });
+          assert.equal(soloReg.data.ok, true);
+          assert.equal(soloReg.data.generatedSessionId, true);
+          assert.equal(soloReg.data.agent.sessionId, 'standalone-solo-standalone-agent');
+          assert.notEqual(soloReg.data.agent.sessionId, leakedConvId, 'Isolated --data-dir must not leak ANTIGRAVITY_CONVERSATION_ID');
+          assert.equal(soloReg.data.agent.projectId, '', 'Isolated --data-dir must not leak ANTIGRAVITY_PROJECT_ID');
+
+          // Heartbeat update by name reuses existing generated sessionId cleanly
+          const soloHb = await cliFlagMcp.callTool('hub_register_agent', {
+            name: 'solo-standalone-agent',
+            status: 'idle',
+          });
+          assert.equal(soloHb.data.ok, true);
+          assert.equal(soloHb.data.agent.sessionId, 'standalone-solo-standalone-agent');
+          assert.equal(soloHb.data.agent.status, 'idle');
+
+          // role: "Chief of Staff" without agentType infers agentType: "chief-of-staff"
+          const inferredCos = await cliFlagMcp.callTool('hub_register_agent', {
+            name: 'workspace-coord',
+            role: 'Chief of Staff',
+          });
+          assert.equal(inferredCos.data.ok, true);
+          assert.equal(inferredCos.data.agent.agentType, 'chief-of-staff');
+        } finally {
+          await cliFlagMcp.close();
+        }
+      }
+
+      // Duplicate daemon launch must detect live /health and exit non-zero without unlinking hub.sock
+      {
+        const dupDaemon = spawn(process.execPath, [DAEMON_MJS, '--data-dir', noopDir, '--adapter', 'noop'], {
+          env: { ...process.env, PERSONAL_HUB_DATA_DIR: noopDir },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let dupStderr = '';
+        dupDaemon.stderr.on('data', (c) => { dupStderr += c.toString(); });
+        const dupCode = await new Promise((resolvePromise) => {
+          dupDaemon.once('exit', (code) => resolvePromise(code));
+        });
+        assert.notEqual(dupCode, 0, 'Duplicate daemon on live socket must exit non-zero');
+        assert.match(dupStderr, /already running/i, 'Duplicate daemon stderr must report already running');
+        assert.ok(existsSync(noopSock), 'Live hub.sock must NOT be unlinked by rejected duplicate daemon');
+        const stillAlive = await rpcOnSocket(noopSock, 'status');
+        assert.equal(stillAlive.ok, true);
+        assert.equal(stillAlive.running, true);
+      }
 
       // Structured multi-item hub_notify_user (items-only fallback, <=3 suggestions clamp, replyTo & threadId default)
       const notifyItemsRes = await noopMcp.callTool('hub_notify_user', {
@@ -1285,8 +1453,17 @@ if (existsSync(${JSON.stringify(cmdFailFlag)})) {
   process.exit(1);
 }
 if (op === 'spawn') {
-  const sid = randomUUID();
-  process.stdout.write(JSON.stringify({ sessionId: sid }));
+  if (process.env.HUB_TITLE === 'EMPTY_STDOUT_TEST') {
+    process.stdout.write('');
+  } else {
+    const sid = randomUUID();
+    process.stdout.write(JSON.stringify({ sessionId: sid }));
+  }
+} else if (op === 'quota') {
+  process.stdout.write(JSON.stringify({
+    planTier: 'Command Test Plan',
+    quota: { 'gemini-5h': { remaining_fraction: 0.85 } },
+  }));
 } else if (op === 'metadata') {
   process.stdout.write(JSON.stringify({ ok: true, adapter: 'command', sessionId: process.env.HUB_SESSION_ID }));
 } else {
@@ -1296,7 +1473,7 @@ if (op === 'spawn') {
   );
   chmodSync(cmdScript, 0o755);
 
-  const cmdDaemon = spawn(process.execPath, [DAEMON_MJS, `--data-dir=${cmdDir}`, '--adapter=command'], {
+  const cmdDaemon = spawn(process.execPath, [DAEMON_MJS, '--data-dir', cmdDir, '--adapter', 'command', '--http-port', '0'], {
     env: {
       ...process.env,
       PERSONAL_HUB_DATA_DIR: cmdDir,
@@ -1304,21 +1481,65 @@ if (op === 'spawn') {
       PERSONAL_HUB_CMD_SPAWN: JSON.stringify([cmdScript, 'spawn', '{{TITLE}}', '{{MODEL}}']),
       PERSONAL_HUB_CMD_SEND: JSON.stringify([cmdScript, 'send', '{{SESSION_ID}}']),
       PERSONAL_HUB_CMD_META: JSON.stringify([cmdScript, 'meta', '{{SESSION_ID}}']),
+      PERSONAL_HUB_CMD_QUOTA: JSON.stringify([cmdScript, 'quota', '{{DATA_DIR}}']),
       PERSONAL_HUB_RETRY_DELAYS_MS: '0,0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let cmdHttpUrl = '';
+  cmdDaemon.stderr.on('data', (chunk) => {
+    const m = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/);
+    if (m) cmdHttpUrl = m[0];
+  });
+  cmdDaemon.stdout.on('data', (chunk) => {
+    const m = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/);
+    if (m) cmdHttpUrl = m[0];
   });
   try {
     for (let i = 0; i < 60 && !existsSync(cmdSock); i++) {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(existsSync(cmdSock), 'Standalone command daemon hub.sock did not appear');
+    for (let i = 0; i < 40 && !cmdHttpUrl; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(cmdHttpUrl, 'Command daemon did not advertise HTTP URL');
+
+    // GET /api/quota with PERSONAL_HUB_CMD_QUOTA configured and no snapshot yet must report canRefresh: true
+    const cmdQuotaBeforeRes = await fetch(`${cmdHttpUrl}/api/quota`);
+    assert.equal(cmdQuotaBeforeRes.status, 200);
+    const cmdQuotaBefore = await cmdQuotaBeforeRes.json();
+    assert.equal(cmdQuotaBefore.ok, true);
+    assert.equal(cmdQuotaBefore.supported, false);
+    assert.equal(cmdQuotaBefore.canRefresh, true);
+
+    const cmdQuotaRefreshRes = await fetch(`${cmdHttpUrl}/api/quota/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(cmdQuotaRefreshRes.status, 200);
+    const cmdQuotaRefresh = await cmdQuotaRefreshRes.json();
+    assert.equal(cmdQuotaRefresh.ok, true);
+    assert.equal(cmdQuotaRefresh.supported, true);
+    assert.equal(cmdQuotaRefresh.planTier, 'Command Test Plan');
+    assert.equal(cmdQuotaRefresh.buckets[0].remainingPercent, 85);
 
     const cmdMcp = createMcpClient({}, cmdDir);
     try {
       const cmdStatus = await cmdMcp.callTool('hub_status');
       assert.equal(cmdStatus.data.ok, true);
       assert.equal(cmdStatus.data.adapter, 'command');
+
+      // spawnSession with registerAs when adapter stdout is empty must populate registrationError
+      const emptySpawn = await cmdMcp.callTool('hub_spawn_session', {
+        prompt: 'Test empty stdout registration feedback',
+        title: 'EMPTY_STDOUT_TEST',
+        registerAs: { name: 'unparseable-worker', agentType: 'worker' },
+      });
+      assert.equal(emptySpawn.data.ok, true);
+      assert.equal(emptySpawn.data.sessionId, null);
+      assert.match(String(emptySpawn.data.registrationError || ''), /no parseable sessionId/i);
 
       // Shell metacharacters inside prompt must NOT be interpreted by /bin/sh
       const trickyPrompt = `$(touch ${pwnedProbe}) && \`echo pwned\`; echo 'safe'`;
@@ -1406,7 +1627,7 @@ if (op === 'spawn') {
       assert.equal(cmdThreadSend.data.threadId, cmdThreadId);
 
       const recordedLines = readFileSync(cmdLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-      const spawnRec = recordedLines.find((r) => r.op === 'spawn');
+      const spawnRec = recordedLines.find((r) => r.op === 'spawn' && r.title === 'Cmd Worker $(uname)');
       assert.equal(spawnRec.prompt, trickyPrompt);
       assert.deepEqual(spawnRec.argv, ['spawn', 'Cmd Worker $(uname)', 'sonnet']);
       const threadSendRec = recordedLines.find((r) => r.op === 'send' && r.message.includes('Threaded command reply'));

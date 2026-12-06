@@ -2,20 +2,94 @@
 // Standalone runtime-agnostic Personal Hub daemon (zero sidecar_sdk dependency).
 // Suitable for Claude Code, Codex, Gemini CLI, OpenCode, or headless/localhost dashboard hosts.
 
+import { readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createAdapter } from '../adapters/index.mjs';
 import { createHttpHandler } from './http.mjs';
 import { createHub } from './hub.mjs';
 
+const PKG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+
+function readPackageVersion() {
+  try {
+    return JSON.parse(readFileSync(PKG_PATH, 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function printHelp() {
+  const version = readPackageVersion();
+  process.stdout.write(
+    `personal-hub v${version} — Standalone runtime-agnostic Personal Hub daemon
+
+Usage:
+  personal-hub [options]
+  node core/daemon.mjs [options]
+
+Options:
+  --data-dir <path>      Data directory for state.json & hub.sock (default: ~/.personal-hub)
+  --adapter <name>       Runtime adapter: noop | command | antigravity (auto-detected if omitted)
+  --http-port <port>     Enable localhost Web UI & REST API on port (0 for ephemeral)
+  --http-host <host>     Bind host for HTTP dashboard (default: 127.0.0.1)
+  --timezone <iana>      Default IANA timezone for cron schedules (default: host timezone)
+  -v, --version          Print version and exit
+  -h, --help             Show this help message and exit
+
+Environment variables:
+  PERSONAL_HUB_DATA_DIR    Override default data directory
+  PERSONAL_HUB_ADAPTER     Default adapter (noop | command | antigravity)
+  PERSONAL_HUB_HTTP_PORT   Default HTTP dashboard port
+  PERSONAL_HUB_HTTP_HOST   Default HTTP dashboard bind host (default: 127.0.0.1)
+  PERSONAL_HUB_CMD_SPAWN   Command template for command adapter spawnSession
+  PERSONAL_HUB_CMD_SEND    Command template for command adapter sendMessage
+  PERSONAL_HUB_CMD_META    Command template for command adapter getSessionMetadata
+  PERSONAL_HUB_CMD_QUOTA   Command template for command adapter refreshQuota
+`
+  );
+}
+
 function parseArgs(argv) {
   const opts = {};
-  for (const arg of argv) {
-    if (arg.startsWith('--data-dir=')) opts.dataDir = arg.slice('--data-dir='.length);
-    else if (arg.startsWith('--adapter=')) opts.adapter = arg.slice('--adapter='.length);
-    else if (arg.startsWith('--timezone=')) opts.timezone = arg.slice('--timezone='.length);
-    else if (arg.startsWith('--http-port=')) opts.httpPortRaw = arg.slice('--http-port='.length);
+  const takeValue = (i, flag) => {
+    if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return argv[i + 1];
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      opts.version = true;
+    } else if (arg.startsWith('--data-dir=')) {
+      opts.dataDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--data-dir') {
+      opts.dataDir = takeValue(i++, '--data-dir');
+    } else if (arg.startsWith('--adapter=')) {
+      opts.adapter = arg.slice('--adapter='.length);
+    } else if (arg === '--adapter') {
+      opts.adapter = takeValue(i++, '--adapter');
+    } else if (arg.startsWith('--timezone=')) {
+      opts.timezone = arg.slice('--timezone='.length);
+    } else if (arg === '--timezone') {
+      opts.timezone = takeValue(i++, '--timezone');
+    } else if (arg.startsWith('--http-port=')) {
+      opts.httpPortRaw = arg.slice('--http-port='.length);
+    } else if (arg === '--http-port') {
+      opts.httpPortRaw = takeValue(i++, '--http-port');
+    } else if (arg.startsWith('--http-host=')) {
+      opts.httpHost = arg.slice('--http-host='.length);
+    } else if (arg === '--http-host') {
+      opts.httpHost = takeValue(i++, '--http-host');
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option "${arg}". Run with --help for usage.`);
+    }
   }
   return opts;
 }
@@ -30,9 +104,32 @@ function parseHttpPort(raw) {
   return n;
 }
 
-const args = parseArgs(process.argv.slice(2));
+let args;
+try {
+  args = parseArgs(process.argv.slice(2));
+} catch (err) {
+  process.stderr.write(`Error: ${err.message}\n`);
+  process.exit(2);
+}
+
+if (args.help) {
+  printHelp();
+  process.exit(0);
+}
+if (args.version) {
+  process.stdout.write(`personal-hub v${readPackageVersion()}\n`);
+  process.exit(0);
+}
+
 const dataDir = args.dataDir || process.env.PERSONAL_HUB_DATA_DIR || join(homedir(), '.personal-hub');
-const httpPort = parseHttpPort(args.httpPortRaw ?? process.env.PERSONAL_HUB_HTTP_PORT);
+let httpPort;
+try {
+  httpPort = parseHttpPort(args.httpPortRaw ?? process.env.PERSONAL_HUB_HTTP_PORT);
+} catch (err) {
+  process.stderr.write(`Error: ${err.message}\n`);
+  process.exit(2);
+}
+const httpHost = String(args.httpHost || process.env.PERSONAL_HUB_HTTP_HOST || '127.0.0.1').trim() || '127.0.0.1';
 const adapter = createAdapter(args.adapter);
 
 let httpServer = null;
@@ -47,7 +144,13 @@ const hub = createHub({
   },
 });
 
-hub.startIpcServer();
+try {
+  await hub.startIpcServer();
+} catch (err) {
+  process.stderr.write(`Error: ${err.message}\n`);
+  process.exit(1);
+}
+
 hub.startScheduler({ initialDelayMs: 3000 });
 
 if (httpPort !== null) {
@@ -60,10 +163,15 @@ if (httpPort !== null) {
       }
     });
   });
-  httpServer.listen(httpPort, '127.0.0.1', () => {
+  httpServer.on('error', (err) => {
+    process.stderr.write(`Error: Failed to bind HTTP dashboard on ${httpHost}:${httpPort}: ${err.message}\n`);
+    hub.stop({ flush: false });
+    process.exit(1);
+  });
+  httpServer.listen(httpPort, httpHost, () => {
     const addr = httpServer.address();
     const port = typeof addr === 'object' && addr ? addr.port : httpPort;
-    hub.addLog(`Standalone Web UI & HTTP API listening at http://127.0.0.1:${port}`);
+    hub.addLog(`Standalone Web UI & HTTP API listening at http://${httpHost}:${port}`);
   });
 }
 

@@ -29,7 +29,7 @@ for (const route of getApiRouteTable(hub.ops)) {
   app.api(route.path, route.handler, route.method);
 }
 
-hub.startIpcServer();
+await hub.startIpcServer();
 hub.startScheduler({ initialDelayMs: 3000 });
 
 app.run().then(() => {
