@@ -23,7 +23,7 @@ When Personal Hub is enabled and viewing its dashboard helps the user, include t
   - `capabilities`: concrete tasks/skills peers can delegate to you (e.g. `["code-review", "deploy", "research"]`).
   - `projectId`: Antigravity project UUID for project-scoped discovery (auto-populated from `ANTIGRAVITY_PROJECT_ID` if omitted).
   - `discoverable`: boolean (default `true`) to opt in/out of default peer discovery.
-  - `homeDir`: durable per-agent folder for `mandate.md`, `rules.md`, `state.json`, `notes.md`, and `handoff.md` (defaults to `~/.gemini/antigravity/personal-hub/agents/<name>` for `chief-of-staff` and `long-running` agents; empty for `worker` unless explicitly provided).
+  - `homeDir`: durable per-agent folder for `mandate.md`, `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` — no data/outputs stored in `homeDir` (defaults to `~/.gemini/antigravity/personal-hub/agents/<name>` for `chief-of-staff` and `long-running` agents; empty for `worker` unless explicitly provided).
   - Also supports `role`, `description`, `tags`, `subscriptions` (event topic wildcards like `["build.failed", "deploy.*"]`), `workspace`, `status` (`online`, `idle`, `busy`, `offline`), `ttlMinutes`, and `metadata`.
 - Call `hub_register_agent` periodically with `{ name, status }` to refresh your heartbeat without overwriting existing fields.
 - Call `hub_discover_agents` to discover peers and team structure. Every returned agent is enriched with `effectiveStatus` and `directReports` (names of agents reporting to it). Supports filters:

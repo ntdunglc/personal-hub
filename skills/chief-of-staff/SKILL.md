@@ -41,12 +41,15 @@ On startup, onboarding, or after major state changes, register with
 ```
 
 - **Top-level constraint**: `chief-of-staff` must keep `reportsTo` empty (enforced by Personal Hub).
-- **Durable Home Folder (`homeDir`)**: Defaults to `~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`:
-  - `mandate.md`: Your **job, mission, and purpose**: coordination scope, success criteria, in-scope vs. out-of-scope boundaries, and reporting line.
-  - `rules.md`: Standing operating rules, user-specific preferences, governance constraints, approval thresholds, and pre-authorized exceptions (learned and evolved over time). Read on every startup/wake and update whenever the user establishes or adjusts a preference.
-  - `state.json`: Machine-readable current state (canonical roster, schedule IDs, pending approvals, open items).
-  - `notes.md`: Running log of cross-domain learnings, decisions, and gotchas.
-  - `handoff.md`: Latest handoff snapshot when rotating sessions via `/handoff`.
+- **Durable Home Folder (`homeDir`)**: Defaults to `~/.gemini/antigravity/personal-hub/agents/chief-of-staff/` (lean layout):
+  - `mandate.md`: Job, purpose, deliverables, and boundaries.
+  - `rules.md`: Standing operating rules, user-specific preferences, governance constraints, and guardrails (learned and updated continuously).
+  - `state.json`: Lightweight structured runtime state and workspace path pointers (roster, schedule IDs, pending approvals, open items).
+  - `notes.md`: Running log of cross-domain learnings, decisions, and gotchas *(or a `docs/` subfolder when notes grow into multiple structured documents)*.
+  - `scripts/`: Optional subfolder for lightweight agent-owned helper scripts.
+  - `handoff.md`: Written when rotating sessions via `/handoff`.
+  - **Worker `homeDir` (opt-in for recurring workers)**: One-off workers stay folderless (`homeDir: ""`). Recurring/domain workers may opt into a lightweight `homeDir` (`~/.gemini/antigravity/personal-hub/agents/<worker-name>/`) with `rules.md`, `state.json`, `notes.md` (or `docs/`), and optional `scripts/` — still **no data**, and no `mandate.md` required unless promoted to `long-running`.
+  - **No-Data Rule**: Store **no data** (no datasets, downloaded media, generated outputs, caches, or bulky artifacts) inside `homeDir` — store data/outputs in workspace project directories and keep only lightweight path pointers in `state.json`.
 
 ---
 
@@ -56,7 +59,7 @@ On startup, onboarding, or after major state changes, register with
    - Call `hub_discover_agents({})` to inspect registered agents, `agentType`, `reportsTo`, `homeDir`, `directReports`, and `effectiveStatus`.
    - When scanning workspace sessions for unregistered recurring agents, present candidates to the **user for approval** before onboarding them.
 2. **Onboard or promote approved agents**:
-   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `~/.gemini/config/plugins/personal-hub/skills/long-running-agent/SKILL.md` (or `chief-of-staff/SKILL.md`), call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its `homeDir` (`mandate.md` defining its job/scope/success criteria, `rules.md`, `state.json`, `notes.md`, `handoff.md`), and reply with a check-in report (`kind: "report"`).
+   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `~/.gemini/config/plugins/personal-hub/skills/long-running-agent/SKILL.md` (or `chief-of-staff/SKILL.md`), call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its lean `homeDir` (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, and no data inside `homeDir`), and reply with a check-in report (`kind: "report"`).
 3. **Verify check-ins**:
    - Confirm via `hub_discover_agents({ reportsTo: "chief-of-staff" })` that the agent appears with fresh heartbeat, valid tier, and populated `homeDir` (including `mandate.md`, `rules.md`, and `state.json`).
 
@@ -99,6 +102,7 @@ On startup, onboarding, or after major state changes, register with
 
 ## 6. Clean Rotation via `/handoff`
 
-When rotating `chief-of-staff` to a fresh standalone session:
-1. Flush the latest `mandate.md`, `rules.md`, `state.json`, `notes.md`, and `handoff.md` into `homeDir` (`~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`).
-2. Follow `~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md` to spawn the replacement standalone session, pass `homeDir` as its primary continuity source, migrate any schedules, and verify takeover registration before retiring the old session.
+- **Proactive self-rotation**: When a `chief-of-staff` session grows very long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` to rotate cleanly to a fresh standalone session.
+- **Rotation steps**:
+  1. Flush the latest `mandate.md`, `rules.md`, `state.json`, `notes.md` (and `docs/` / `scripts/` if used), and `handoff.md` into `homeDir` (`~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`), keeping `homeDir` free of data/outputs.
+  2. Follow `~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md` to spawn the replacement standalone session, pass `homeDir` as its primary continuity source, migrate any schedules, and verify takeover registration before retiring the old session.

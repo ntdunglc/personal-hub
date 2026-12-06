@@ -27,7 +27,7 @@ session owns:
 2. **Persistent Schedules**:
    - Call `hub_schedule_list` and identify every schedule where `conversationId` matches this session (or `targetAgent` matches this session's registered name).
 3. **Durable Agent Home Folder (`homeDir`) & Owned Files**:
-   - If this session is a `chief-of-staff` or `long-running` agent, flush the latest `mandate.md`, `rules.md`, `state.json`, `notes.md`, and `handoff.md` into its durable `homeDir` (`~/.gemini/antigravity/personal-hub/agents/<agent-name>/`). Keeping canonical state in `homeDir` eliminates fragile brain-directory copying across handoffs.
+   - If this session is a `chief-of-staff` or `long-running` agent, flush the latest `mandate.md`, `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` into its durable `homeDir` (`~/.gemini/antigravity/personal-hub/agents/<agent-name>/`). Keep **no data** (datasets, downloaded media, generated outputs, caches) in `homeDir` — store data in workspace project paths and only path pointers in `state.json`. Keeping canonical state in `homeDir` eliminates fragile brain-directory copying across handoffs.
    - Workspace files/directories this session owns or modified.
    - Only if an asset still lives exclusively in `~/.gemini/antigravity/brain/<old-conv-id>/scratch/`, copy it into `homeDir` (or a durable workspace path) before the old session is archived or killed.
 4. **Live Work State**:
@@ -68,7 +68,7 @@ If this is a long-running role, read `~/.gemini/config/plugins/personal-hub/skil
 - Workspace: `<workspace-path>`
 
 ## 2. Owned Resources & Files
-- Primary continuity source (`homeDir`): `<homeDir>/mandate.md`, `<homeDir>/rules.md`, `<homeDir>/state.json`, `<homeDir>/notes.md`, `<homeDir>/handoff.md`
+- Primary continuity source (`homeDir`): `<homeDir>/mandate.md`, `<homeDir>/rules.md`, `<homeDir>/state.json`, `<homeDir>/notes.md` (or `<homeDir>/docs/`), `<homeDir>/scripts/` (if any), `<homeDir>/handoff.md`
 - Workspace files/dirs: <exact paths>
 - Active Personal Hub schedules to verify/own: <schedule names/IDs or "None">
 
@@ -80,7 +80,7 @@ If this is a long-running role, read `~/.gemini/config/plugins/personal-hub/skil
 - <known constraints, caveats, or open blockers>
 
 ## 5. Required Takeover Actions (Do Immediately)
-1. Read `<homeDir>/mandate.md`, `<homeDir>/rules.md`, `<homeDir>/state.json`, `<homeDir>/notes.md`, and `<homeDir>/handoff.md` (if `homeDir` is set) as your primary continuity source.
+1. Read `<homeDir>/mandate.md`, `<homeDir>/rules.md`, `<homeDir>/state.json`, `<homeDir>/notes.md` (and `<homeDir>/docs/` / `<homeDir>/scripts/` if present), and `<homeDir>/handoff.md` (if `homeDir` is set) as your primary continuity source.
 2. Register yourself in Personal Hub via `hub_register_agent` with your NEW `conversationId` (from your `<user_information>`), taking over `<agent-name>`, setting `reportsTo: "<manager-name>"`, and preserving `homeDir`.
 3. Verify any migrated schedules point to your new `conversationId`.
 4. Send a takeover confirmation (and task report if work is ready) to `<manager-name>` via `hub_send_to_agent` (include your new `conversationId`, status, and summary).

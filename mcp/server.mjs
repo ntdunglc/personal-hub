@@ -41,7 +41,7 @@ const TOOLS = [
         tags: { type: 'array', items: { type: 'string' }, description: 'Discovery tags (e.g. ["digest", "web", "monitor"]).' },
         subscriptions: { type: 'array', items: { type: 'string' }, description: 'Event topic patterns to wake up on (supports * wildcards, e.g. ["build.failed", "deploy.*"]).' },
         workspace: { type: 'string', description: 'Workspace directory path this agent operates in.' },
-        homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md, and handoff.md (defaults to ~/.gemini/antigravity/personal-hub/agents/<name> for chief-of-staff and long-running agents; empty for workers unless provided).' },
+        homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to ~/.gemini/antigravity/personal-hub/agents/<name> for chief-of-staff and long-running agents; empty for workers unless provided).' },
         status: { type: 'string', enum: ['online', 'idle', 'busy', 'offline'], description: 'Current availability state (default: "online").' },
         ttlMinutes: { type: 'number', description: 'Minutes without heartbeat before marked stale (default: 120).' },
         metadata: { type: 'object', description: 'Optional structured JSON metadata object stored alongside the agent record.' },
