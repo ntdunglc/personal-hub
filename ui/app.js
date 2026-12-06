@@ -1533,7 +1533,7 @@ $('#btn-quota-refresh')?.addEventListener('click', async () => {
   try {
     const res = await postJson('/api/quota/refresh', {});
     if (!res.ok) {
-      showToast(`Quota refresh failed: ${res.error || 'unknown error'}`);
+      showToast(`Quota refresh failed: ${res.error || res.reason || 'unknown error'}`);
     } else {
       hubState.quota = res;
       renderQuota();
@@ -1770,11 +1770,18 @@ $('#btn-open-notify').addEventListener('click', () => {
   $('#dlg-notify').showModal();
 });
 $('#submit-notify').addEventListener('click', async () => {
-  const fd = new FormData($('#form-notify'));
-  const res = await postJson('/api/notifications/send', Object.fromEntries(fd.entries()));
-  $('#dlg-notify').close();
-  showToast(res.macos?.ok ? 'OS notification sent' : `Logged (${res.macos?.error || 'ok'})`);
-  loadState();
+  const form = $('#form-notify');
+  if (!form.reportValidity()) return;
+  const fd = new FormData(form);
+  try {
+    const res = await postJson('/api/notifications/send', Object.fromEntries(fd.entries()));
+    if (!res.ok) return showToast(`Failed: ${res.error || 'notification error'}`);
+    $('#dlg-notify').close();
+    showToast(res.macos?.ok ? 'OS notification sent' : `Logged (${res.macos?.error || 'ok'})`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err.message}`);
+  }
 });
 
 $('#btn-open-event').addEventListener('click', () => {

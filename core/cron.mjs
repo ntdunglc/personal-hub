@@ -9,13 +9,25 @@ const MON_NAMES = {
 function parseField(field, min, max, nameMap = null) {
   const out = new Set();
   const raw = String(field || '').trim().toLowerCase();
-  if (!raw) throw new Error(`Empty cron field`);
+  if (!raw) throw new Error('Empty cron field');
 
   for (const part of raw.split(',')) {
-    const [rangePart, stepPart] = part.split('/');
-    const step = stepPart !== undefined ? Number(stepPart) : 1;
-    if (!Number.isInteger(step) || step <= 0) {
-      throw new Error(`Invalid cron step "${part}"`);
+    if (!part) throw new Error(`Empty segment in cron field "${field}"`);
+    const slashParts = part.split('/');
+    if (slashParts.length > 2) {
+      throw new Error(`Invalid cron step syntax "${part}"`);
+    }
+    const [rangePart, stepPart] = slashParts;
+    if (!rangePart) throw new Error(`Missing range before "/" in "${part}"`);
+    let step = 1;
+    if (stepPart !== undefined) {
+      if (!/^\d+$/.test(stepPart)) {
+        throw new Error(`Invalid cron step "${part}"`);
+      }
+      step = Number(stepPart);
+      if (!Number.isInteger(step) || step <= 0) {
+        throw new Error(`Invalid cron step "${part}"`);
+      }
     }
 
     let start, end;
@@ -23,9 +35,12 @@ function parseField(field, min, max, nameMap = null) {
       start = min;
       end = max;
     } else if (rangePart.includes('-')) {
-      const [a, b] = rangePart.split('-');
-      start = parseValue(a, min, max, nameMap);
-      end = parseValue(b, min, max, nameMap);
+      const dashParts = rangePart.split('-');
+      if (dashParts.length !== 2 || !dashParts[0] || !dashParts[1]) {
+        throw new Error(`Invalid cron range "${part}"`);
+      }
+      start = parseValue(dashParts[0], min, max, nameMap);
+      end = parseValue(dashParts[1], min, max, nameMap);
     } else {
       start = parseValue(rangePart, min, max, nameMap);
       end = stepPart !== undefined ? max : start;
@@ -42,8 +57,12 @@ function parseField(field, min, max, nameMap = null) {
 
 function parseValue(token, min, max, nameMap) {
   const t = String(token || '').trim().toLowerCase();
+  if (!t) throw new Error('Empty cron value');
   if (nameMap && Object.prototype.hasOwnProperty.call(nameMap, t)) {
     return nameMap[t];
+  }
+  if (!/^\d+$/.test(t)) {
+    throw new Error(`Invalid cron value "${token}"`);
   }
   const n = Number(t);
   if (!Number.isInteger(n) || n < min || n > max) {
@@ -137,16 +156,20 @@ export function computeNextCronRun(expr, timeZone = 'America/New_York', fromMs =
     steps++;
     const d = new Date(cursor);
     const z = getZonedParts(d, timeZone);
-    if (!parsed.month.has(z.month)) {
+    const nextDayStepMs = () => {
       const minsLeft = (23 - z.hour) * 60 + (60 - z.minute);
-      cursor += Math.max(1, minsLeft) * 60000;
+      // Buffer 60 min on jumps > 60 min so 23-hour spring-forward DST days never overshoot 00:00
+      return (minsLeft > 60 ? minsLeft - 60 : Math.max(1, minsLeft)) * 60000;
+    };
+    if (!parsed.month.has(z.month)) {
+      cursor += nextDayStepMs();
       continue;
     }
     const domOk = parsed.dom.has(z.dom);
     const dowOk = parsed.dow.has(z.dow);
     const dayOk = (!parsed.domWildcard && !parsed.dowWildcard) ? (domOk || dowOk) : (domOk && dowOk);
     if (!dayOk) {
-      cursor += (23 - z.hour) * 3600000 + (60 - z.minute) * 60000;
+      cursor += nextDayStepMs();
       continue;
     }
     if (!parsed.hour.has(z.hour)) {

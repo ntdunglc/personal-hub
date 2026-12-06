@@ -47,7 +47,8 @@ function isAllowedOriginForHost(originOrReferer, hostHeader) {
 }
 
 function isJsonContentType(contentType) {
-  return String(contentType || '').trim().toLowerCase().startsWith('application/json');
+  const mediaType = String(contentType || '').split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json';
 }
 
 /** Return the canonical list of Personal Hub REST API routes bound to hub.ops. */
@@ -122,13 +123,22 @@ function readJsonBody(req, { requireJsonContentType = false } = {}) {
         reject(err);
         return;
       }
+      let parsed;
       try {
-        resolvePromise(JSON.parse(raw));
+        parsed = JSON.parse(raw);
       } catch {
         const err = new Error('Invalid JSON request body');
         err.statusCode = 400;
         reject(err);
+        return;
       }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        const err = new Error('Request body must be a JSON object');
+        err.statusCode = 400;
+        reject(err);
+        return;
+      }
+      resolvePromise(parsed);
     });
     req.on('error', reject);
   });

@@ -33,7 +33,7 @@ Usage:
 
 Options:
   --data-dir <path>      Data directory for state.json & hub.sock (default: ~/.personal-hub)
-  --adapter <name>       Runtime adapter: noop | command | antigravity (auto-detected if omitted)
+  --adapter <name>       Runtime adapter: noop | command | antigravity | auto (auto-detected if omitted)
   --http-port <port>     Enable localhost Web UI & REST API on port (0 for ephemeral)
   --http-host <host>     Bind host for HTTP dashboard (default: 127.0.0.1)
   --timezone <iana>      Default IANA timezone for cron schedules (default: host timezone)
@@ -41,8 +41,9 @@ Options:
   -h, --help             Show this help message and exit
 
 Environment variables:
-  PERSONAL_HUB_DATA_DIR    Override default data directory
-  PERSONAL_HUB_ADAPTER     Default adapter (noop | command | antigravity)
+  PERSONAL_HUB_DATA_DIR    Override default data directory (supports leading ~/)
+  PERSONAL_HUB_ADAPTER     Default adapter (noop | command | antigravity | auto)
+  PERSONAL_HUB_TIMEZONE    Default IANA timezone for cron schedules
   PERSONAL_HUB_HTTP_PORT   Default HTTP dashboard port
   PERSONAL_HUB_HTTP_HOST   Default HTTP dashboard bind host (default: 127.0.0.1)
   PERSONAL_HUB_CMD_SPAWN   Command template for command adapter spawnSession
@@ -122,7 +123,14 @@ if (args.version) {
   process.exit(0);
 }
 
-const dataDir = args.dataDir || process.env.PERSONAL_HUB_DATA_DIR || join(homedir(), '.personal-hub');
+function expandHome(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+const dataDir = expandHome(args.dataDir || process.env.PERSONAL_HUB_DATA_DIR || join(homedir(), '.personal-hub'));
 let httpPort;
 try {
   httpPort = parseHttpPort(args.httpPortRaw ?? process.env.PERSONAL_HUB_HTTP_PORT);
@@ -136,7 +144,13 @@ if (timezoneOverride !== undefined && String(timezoneOverride).trim() !== '' && 
   process.exit(2);
 }
 const httpHost = String(args.httpHost || process.env.PERSONAL_HUB_HTTP_HOST || '127.0.0.1').trim() || '127.0.0.1';
-const adapter = createAdapter(args.adapter);
+let adapter;
+try {
+  adapter = createAdapter(args.adapter);
+} catch (err) {
+  process.stderr.write(`Error: ${err.message}\n`);
+  process.exit(2);
+}
 
 let httpServer = null;
 const hub = createHub({

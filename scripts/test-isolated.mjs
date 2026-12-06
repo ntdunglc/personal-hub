@@ -55,10 +55,11 @@ for (const file of ALL_JS_FILES) {
 }
 console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} JS/MJS files.`);
 
-const { computeNextCronRun, isValidTimeZone } = await import(pathToFileURL(CORE_CRON_MJS).href);
+const { computeNextCronRun, isValidTimeZone, parseCron } = await import(pathToFileURL(CORE_CRON_MJS).href);
 const { createHub } = await import(pathToFileURL(CORE_HUB_MJS).href);
 const { createNoopAdapter } = await import(pathToFileURL(ADAPTER_NOOP_MJS).href);
 const { createAntigravityAdapter } = await import(pathToFileURL(ADAPTER_AGY_MJS).href);
+const { createCommandAdapter } = await import(pathToFileURL(ADAPTER_CMD_MJS).href);
 const { resolveAdapterName } = await import(pathToFileURL(ADAPTER_INDEX_MJS).href);
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
@@ -998,7 +999,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=18') && uiHtml.includes('/app.js?v=18'));
+      assert.ok(uiHtml.includes('/styles.css?v=19') && uiHtml.includes('/app.js?v=19'));
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
       assert.ok(uiHtml.includes('<link rel="icon"'), 'Inline SVG favicon should be present in index.html');
       assert.ok(uiHtml.includes('id="model-presets"'), 'Schedule modal should use model-presets datalist');
@@ -1011,7 +1012,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=18`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=19`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1022,10 +1023,11 @@ try {
           uiJsText.includes('groupInboxThreads') &&
           uiJsText.includes('coalesceThreadMessages') &&
           uiJsText.includes('formatParticipantsLabel') &&
-          uiJsText.includes('data-quick-reply-target')
+          uiJsText.includes('data-quick-reply-target') &&
+          uiJsText.includes('reportValidity()')
       );
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=18`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=19`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1050,6 +1052,32 @@ try {
           body: 'name=csrf-probe',
         });
         assert.equal(formEncRes.status, 415, 'Form-encoded POST must return 415');
+
+        const spoofedCtRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json-evil' },
+          body: JSON.stringify({ name: 'csrf-probe' }),
+        });
+        assert.equal(spoofedCtRes.status, 415, 'Spoofed Content-Type application/json-evil must return 415');
+
+        // Non-object JSON bodies (null, array, primitive) must return HTTP 400 (never 500)
+        for (const badBody of ['null', '[]', '"hello"', '123']) {
+          const nonObjRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: badBody,
+          });
+          assert.equal(nonObjRes.status, 400, `JSON body ${badBody} must return HTTP 400`);
+          const nonObjJson = await nonObjRes.json();
+          assert.equal(nonObjJson.ok, false);
+          assert.match(String(nonObjJson.error || ''), /JSON object/i);
+        }
+
+        // GET /health?foo=1 must match pathname and return 200
+        const healthQueryRes = await fetch(`${noopHttpUrl}/health?foo=1`);
+        assert.equal(healthQueryRes.status, 200, 'GET /health?foo=1 must return 200');
+        const healthQueryJson = await healthQueryRes.json();
+        assert.equal(healthQueryJson.ok, true);
 
         const evilOriginRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
           method: 'POST',
@@ -1199,7 +1227,21 @@ try {
           encoding: 'utf8',
         });
         assert.match(daemonHelpOut, /--data-dir/);
+        assert.match(daemonHelpOut, /PERSONAL_HUB_TIMEZONE/);
         assert.ok(!existsSync(untouchedDir), 'daemon --help must not create data dir on disk');
+
+        // Unknown --adapter must exit 2 cleanly without a stack trace
+        const badAdapterProc = spawn(process.execPath, [DAEMON_MJS, '--adapter', 'bogus'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let badAdapterErr = '';
+        badAdapterProc.stderr.on('data', (c) => { badAdapterErr += c.toString(); });
+        const badAdapterCode = await new Promise((resolvePromise) => {
+          badAdapterProc.once('exit', (code) => resolvePromise(code));
+        });
+        assert.equal(badAdapterCode, 2, 'Unknown --adapter must exit with code 2');
+        assert.match(badAdapterErr, /^Error: Unknown Personal Hub adapter "bogus"/m);
+        assert.ok(!badAdapterErr.includes('    at '), 'Unknown --adapter must not print a stack trace');
 
         const mcpHelpOut = execFileSync(process.execPath, [MCP_MJS, '--help', '--data-dir', untouchedDir], {
           encoding: 'utf8',
@@ -1438,6 +1480,27 @@ try {
       assert.equal(invalidRegAs.ok, true);
       assert.match(String(invalidRegAs.registrationError || ''), /registerAs must be an object/i);
 
+      const whitespaceRegAsRes = await fetch(`${noopHttpUrl}/api/agents/spawn`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Whitespace registerAs test', registerAs: '   ' }),
+      });
+      assert.equal(whitespaceRegAsRes.status, 200);
+      const whitespaceRegAs = await whitespaceRegAsRes.json();
+      assert.equal(whitespaceRegAs.ok, true);
+      assert.equal(whitespaceRegAs.registeredAgent, null);
+      assert.match(String(whitespaceRegAs.registrationError || ''), /registerAs must be an object/i);
+
+      // Verify MCP hub_spawn_session schema supports both object and string registerAs via anyOf
+      const noopToolsList = await noopMcp.request('tools/list', {});
+      const spawnToolSchema = (noopToolsList.result?.tools || []).find((t) => t.name === 'hub_spawn_session');
+      assert.ok(
+        Array.isArray(spawnToolSchema?.inputSchema?.properties?.registerAs?.anyOf) &&
+          spawnToolSchema.inputSchema.properties.registerAs.anyOf.some((s) => s.type === 'object') &&
+          spawnToolSchema.inputSchema.properties.registerAs.anyOf.some((s) => s.type === 'string'),
+        'hub_spawn_session registerAs schema must allow both object and string via anyOf'
+      );
+
       // Invalid timezone in createSchedule must return HTTP 400 and leave /api/state & hub_schedule_list healthy
       {
         const badTzRes = await fetch(`${noopHttpUrl}/api/schedules/create`, {
@@ -1464,7 +1527,7 @@ try {
         assert.ok(!listAfterBadTz.data.schedules.some((s) => s.name === 'Bad Timezone Job'));
       }
 
-      // Cron month fast-forward regression test: Jan 31 15:00 EST -> Feb 1 09:00 EST (2026, not 2027!)
+      // Cron month fast-forward, DST spring-forward / fall-back, and strict syntax validation regression tests
       {
         assert.equal(isValidTimeZone('America/New_York'), true);
         assert.equal(isValidTimeZone('Mars/Olympus_Mons'), false);
@@ -1478,7 +1541,53 @@ try {
           '2026-02-01T14:00:00.000Z',
           'computeNextCronRun must reset to 00:00 when advancing across non-matching months'
         );
+        // DST spring-forward (2026-03-08 is a 23-hour day in America/New_York):
+        const dstMondayMidnight = computeNextCronRun(
+          '0 0 * * 1',
+          'America/New_York',
+          Date.parse('2026-03-08T05:00:00Z')
+        );
+        assert.equal(
+          new Date(dstMondayMidnight).toISOString(),
+          '2026-03-09T04:00:00.000Z',
+          'DST spring-forward must not skip Monday 00:00 EDT'
+        );
+        const dstMar9HalfPast = computeNextCronRun(
+          '30 0 9 3 *',
+          'America/New_York',
+          Date.parse('2026-03-08T05:00:00Z')
+        );
+        assert.equal(
+          new Date(dstMar9HalfPast).toISOString(),
+          '2026-03-09T04:30:00.000Z',
+          'DST spring-forward must not skip 00:30 EDT on day after spring-forward'
+        );
+        // DST fall-back (2026-11-01 is a 25-hour day in America/New_York):
+        const dstFallbackRun = computeNextCronRun(
+          '30 1 1 11 *',
+          'America/New_York',
+          Date.parse('2026-11-01T04:00:00Z')
+        );
+        assert.equal(
+          new Date(dstFallbackRun).toISOString(),
+          '2026-11-01T05:30:00.000Z',
+          'DST fall-back must fire at the first 01:30 EDT'
+        );
         assert.equal(computeNextCronRun('0 9 * * *', 'Mars/Olympus_Mons'), null);
+
+        // Strict parseCron rejection of malformed syntax
+        for (const badCron of [
+          '1,,2 * * * *',
+          '-5 * * * *',
+          '1, * * * *',
+          ',1 * * * *',
+          '1/2/3 * * * *',
+          '1-3-5 * * * *',
+          '1e1 * * * *',
+          '0x10 * * * *',
+        ]) {
+          assert.throws(() => parseCron(badCron), `Malformed cron "${badCron}" must be rejected`);
+        }
       }
 
       // >2MB POST body must return clean HTTP 413 without ECONNRESET and keep daemon healthy
@@ -1577,6 +1686,34 @@ try {
         const qMissing = missingAdapter.getQuota({ dataDir: tmpDir });
         assert.equal(qMissing.supported, false);
         assert.deepEqual(qMissing.buckets, []);
+
+        // Command adapter refreshQuota must fail cleanly on invalid non-JSON or empty stdout even when a prior snapshot exists
+        const cmdQuotaDir = join(tmpDir, 'cmd-quota-unit');
+        const { mkdirSync: mkd } = await import('node:fs');
+        mkd(cmdQuotaDir, { recursive: true });
+        writeFileSync(
+          join(cmdQuotaDir, 'quota-snapshot.json'),
+          JSON.stringify({
+            updatedAt: Date.now() - 10_000,
+            planTier: 'Old Plan',
+            quota: { 'gemini-5h': { remaining_fraction: 0.7 } },
+          })
+        );
+        const badJsonQuotaAdapter = createCommandAdapter({
+          quotaCmd: '["mock-quota"]',
+          execFn: async () => ({ ok: true, stdout: 'NOT VALID JSON\n', stderr: '' }),
+        });
+        const badJsonRes = await badJsonQuotaAdapter.refreshQuota({ dataDir: cmdQuotaDir });
+        assert.equal(badJsonRes.ok, false, 'Invalid JSON stdout from PERSONAL_HUB_CMD_QUOTA must return ok: false');
+        assert.match(String(badJsonRes.error || ''), /invalid JSON/i);
+
+        const emptyStdoutQuotaAdapter = createCommandAdapter({
+          quotaCmd: '["mock-quota"]',
+          execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+        });
+        const emptyStdoutRes = await emptyStdoutQuotaAdapter.refreshQuota({ dataDir: cmdQuotaDir });
+        assert.equal(emptyStdoutRes.ok, false, 'Empty stdout without snapshot update must return ok: false');
+        assert.match(String(emptyStdoutRes.error || ''), /no JSON output/i);
       }
     } finally {
       await noopMcp.close();

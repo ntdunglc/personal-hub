@@ -3,7 +3,7 @@
 // Arguments are tokenized safely in JS and invoked with execCommand (no /bin/sh), passing context
 // both in HUB_* environment variables and optional {{PLACEHOLDER}} argv tokens.
 
-import { writeFileSync } from 'node:fs';
+import { existsSync, statSync, writeFileSync } from 'node:fs';
 import { execCommand } from './exec.mjs';
 import { getQuotaSnapshotPath, readQuotaSnapshotFile } from './quota.mjs';
 
@@ -220,6 +220,12 @@ export function createCommandAdapter({
           error: 'Command adapter quota refresh is not configured (set PERSONAL_HUB_CMD_QUOTA)',
         };
       }
+      const snapPath = getQuotaSnapshotPath(dataDir);
+      let prevMtimeMs = null;
+      if (snapPath && existsSync(snapPath)) {
+        try { prevMtimeMs = statSync(snapPath).mtimeMs; } catch {}
+      }
+
       const vars = { DATA_DIR: String(dataDir ?? '') };
       const [file, ...rawArgs] = substituteTokens(tpl, vars);
       const env = {
@@ -231,12 +237,64 @@ export function createCommandAdapter({
       if (!res.ok) {
         return { ok: false, error: (res.stderr || res.stdout || res.error || 'Command quota refresh failed').trim() };
       }
-      const parsed = parseJsonOrRaw(res.stdout);
-      const snapPath = getQuotaSnapshotPath(dataDir);
-      if (snapPath && parsed && (parsed.quota || parsed.buckets)) {
+
+      const trimmed = String(res.stdout || '').trim();
+      let afterMtimeMs = null;
+      if (snapPath && existsSync(snapPath)) {
+        try { afterMtimeMs = statSync(snapPath).mtimeMs; } catch {}
+      }
+      const snapUpdatedOnDisk = afterMtimeMs !== null && afterMtimeMs !== prevMtimeMs;
+
+      if (trimmed) {
+        let parsed;
         try {
-          writeFileSync(snapPath, JSON.stringify({ updatedAt: Date.now(), ...parsed }, null, 2) + '\n', { mode: 0o600 });
-        } catch {}
+          parsed = JSON.parse(trimmed);
+        } catch {
+          const cur = this.getQuota({ dataDir });
+          return {
+            ok: false,
+            supported: Boolean(cur.supported),
+            canRefresh: true,
+            error: 'PERSONAL_HUB_CMD_QUOTA returned invalid JSON',
+          };
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const cur = this.getQuota({ dataDir });
+          return {
+            ok: false,
+            supported: Boolean(cur.supported),
+            canRefresh: true,
+            error: 'PERSONAL_HUB_CMD_QUOTA returned invalid JSON object',
+          };
+        }
+        if (parsed.quota || parsed.buckets) {
+          if (snapPath) {
+            try {
+              writeFileSync(snapPath, JSON.stringify({ updatedAt: Date.now(), ...parsed }, null, 2) + '\n', { mode: 0o600 });
+            } catch {}
+          }
+          return this.getQuota({ dataDir });
+        }
+        if (!snapUpdatedOnDisk) {
+          const cur = this.getQuota({ dataDir });
+          return {
+            ok: false,
+            supported: Boolean(cur.supported),
+            canRefresh: true,
+            error: 'PERSONAL_HUB_CMD_QUOTA JSON output must include a "quota" or "buckets" field',
+          };
+        }
+        return this.getQuota({ dataDir });
+      }
+
+      if (!snapUpdatedOnDisk) {
+        const cur = this.getQuota({ dataDir });
+        return {
+          ok: false,
+          supported: Boolean(cur.supported),
+          canRefresh: true,
+          error: 'PERSONAL_HUB_CMD_QUOTA produced no JSON output and did not update quota-snapshot.json',
+        };
       }
       return this.getQuota({ dataDir });
     },

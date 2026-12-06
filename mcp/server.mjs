@@ -84,9 +84,16 @@ if (cliArgs.version) {
 
 const HAS_EXPLICIT_DATA_DIR = Boolean(cliArgs.dataDir || process.env.PERSONAL_HUB_DATA_DIR);
 
+function expandHome(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
 function resolveDataDir() {
-  if (cliArgs.dataDir) return cliArgs.dataDir;
-  if (process.env.PERSONAL_HUB_DATA_DIR) return process.env.PERSONAL_HUB_DATA_DIR;
+  if (cliArgs.dataDir) return expandHome(cliArgs.dataDir);
+  if (process.env.PERSONAL_HUB_DATA_DIR) return expandHome(process.env.PERSONAL_HUB_DATA_DIR);
   // Prefer a running standalone daemon at ~/.personal-hub before falling back to AGY dir
   if (existsSync(join(STANDALONE_DEFAULT_DIR, 'hub.sock'))) {
     return STANDALONE_DEFAULT_DIR;
@@ -156,8 +163,17 @@ const TOOLS = [
         profile: { type: 'string', description: 'Optional runtime profile name.' },
         from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
         registerAs: {
-          type: 'object',
-          description: 'Optional registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }) to pre-register the spawned session immediately.',
+          description: 'Optional registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }) or agent name string shorthand to pre-register the spawned session immediately.',
+          anyOf: [
+            {
+              type: 'object',
+              description: 'Full registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }).',
+            },
+            {
+              type: 'string',
+              description: 'Shorthand non-empty agent name string.',
+            },
+          ],
         },
       },
     },

@@ -950,7 +950,11 @@ export function createHub({
         let regSpec = null;
         if (typeof params.registerAs === 'string') {
           const trimmedName = params.registerAs.trim();
-          if (trimmedName) regSpec = { name: trimmedName };
+          if (trimmedName) {
+            regSpec = { name: trimmedName };
+          } else {
+            registrationError = 'registerAs must be an object (e.g. { name, agentType }) or non-empty agent name string';
+          }
         } else if (typeof params.registerAs === 'object' && !Array.isArray(params.registerAs)) {
           regSpec = params.registerAs;
         } else {
@@ -1660,17 +1664,31 @@ export function createHub({
   };
 
   function handleRpcRequest(req, res) {
-    if (req.method === 'GET' && req.url === '/health') {
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Malformed URL' }));
+      return;
+    }
+    if (req.method === 'GET' && pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(ops.status()));
       return;
     }
-    if (req.method === 'POST' && req.url === '/rpc') {
+    if (req.method === 'POST' && pathname === '/rpc') {
       let body = '';
       req.on('data', (c) => { body += c; });
       req.on('end', async () => {
         try {
-          const { op, params } = body ? JSON.parse(body) : {};
+          const parsed = body ? JSON.parse(body) : {};
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'RPC body must be a JSON object' }));
+            return;
+          }
+          const { op, params } = parsed;
           if (!op || !Object.prototype.hasOwnProperty.call(ops, op)) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: `Unknown op "${op}"` }));
