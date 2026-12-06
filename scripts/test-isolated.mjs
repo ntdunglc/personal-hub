@@ -55,6 +55,7 @@ console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} 
 
 const { createHub } = await import(pathToFileURL(CORE_HUB_MJS).href);
 const { createNoopAdapter } = await import(pathToFileURL(ADAPTER_NOOP_MJS).href);
+const { createAntigravityAdapter } = await import(pathToFileURL(ADAPTER_AGY_MJS).href);
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
 const sockPath = join(tmpDir, 'hub.sock');
@@ -121,7 +122,16 @@ if (existsSync(${JSON.stringify(failFlagPath)})) {
   process.exit(1);
 }
 if (args.includes('new-conversation')) {
-  process.stdout.write(randomUUID() + '\\n');
+  const realId = randomUUID();
+  const promptArg = args[args.length - 1] || '';
+  process.stdout.write(JSON.stringify({
+    response: {
+      newConversation: {
+        prompt: promptArg,
+        conversationId: realId,
+      },
+    },
+  }) + '\\n');
 } else {
   process.stdout.write(JSON.stringify({ sendMessage: { ok: true, args } }));
 }
@@ -813,8 +823,9 @@ try {
   assert.equal(msgQueryPrev.data.kind, 'query');
   assert.equal(msgQueryPrev.data.topic, 'agent.query');
 
+  const decoyPromptUuid = randomUUID();
   const spawnedAgy = await mcp.callTool('hub_spawn_session', {
-    prompt: 'Verify AGY adapter spawnSession via hub_spawn_session',
+    prompt: `Verify AGY adapter spawnSession via hub_spawn_session (reporting to ${decoyPromptUuid})`,
     title: 'AGY Spawned Worker',
     model: 'flash',
     from: 'chief-of-staff',
@@ -828,7 +839,54 @@ try {
   assert.equal(spawnedAgy.data.ok, true);
   assert.equal(spawnedAgy.data.adapter, 'antigravity');
   assert.ok(spawnedAgy.data.sessionId);
+  assert.notEqual(
+    spawnedAgy.data.sessionId,
+    decoyPromptUuid,
+    'spawnSession must return response.newConversation.conversationId rather than first UUID echoed in prompt'
+  );
   assert.equal(spawnedAgy.data.registeredAgent?.name, 'agy-spawned-worker');
+
+  // Direct unit regression tests for extractSpawnSessionId precedence in adapters/antigravity.mjs
+  {
+    const decoyId = '11111111-1111-4111-8111-111111111111';
+    const realNewId = '22222222-2222-4222-8222-222222222222';
+    const agyJsonAdapter = createAntigravityAdapter({
+      execFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({
+          response: {
+            newConversation: {
+              prompt: `Team worker reporting to chief-of-staff (${decoyId})`,
+              conversationId: realNewId,
+            },
+          },
+        }),
+        stderr: '',
+      }),
+    });
+    const resJson = await agyJsonAdapter.spawnSession(`Team worker reporting to chief-of-staff (${decoyId})`);
+    assert.equal(resJson.ok, true);
+    assert.equal(resJson.sessionId, realNewId);
+    assert.equal(resJson.conversationId, realNewId);
+
+    const realFallbackId = '33333333-3333-4333-8333-333333333333';
+    const agyRegexFallbackAdapter = createAntigravityAdapter({
+      execFn: async () => ({
+        ok: true,
+        stdout: `INFO spawned\n"prompt": "reporting to (${decoyId})"\n"conversationId": "${realFallbackId}"\n[truncated`,
+        stderr: '',
+      }),
+    });
+    const resTargeted = await agyRegexFallbackAdapter.spawnSession(`reporting to (${decoyId})`);
+    assert.equal(resTargeted.sessionId, realFallbackId);
+
+    const bareUuidId = '44444444-4444-4444-8444-444444444444';
+    const agyBareAdapter = createAntigravityAdapter({
+      execFn: async () => ({ ok: true, stdout: `${bareUuidId}\n`, stderr: '' }),
+    });
+    const resBare = await agyBareAdapter.spawnSession('bare');
+    assert.equal(resBare.sessionId, bareUuidId);
+  }
 
   // 17. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
   const exitPromise = new Promise((resolvePromise) => {

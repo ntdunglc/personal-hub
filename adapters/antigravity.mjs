@@ -6,6 +6,34 @@ import { join } from 'node:path';
 import { execCommand } from './exec.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const CONVERSATION_ID_FIELD_RE = /(?:^|[^\\])"conversationId"\s*:\s*"([0-9a-f-]{36})"/i;
+
+/** Extract the created conversation/session UUID from agentapi new-conversation output. */
+function extractSpawnSessionId(stdout, stderr) {
+  const trimmed = String(stdout || '').trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const fromJson =
+        parsed?.response?.newConversation?.conversationId ||
+        parsed?.newConversation?.conversationId ||
+        parsed?.conversationId ||
+        parsed?.sessionId;
+      if (fromJson && String(fromJson).trim()) {
+        return String(fromJson).trim();
+      }
+    } catch {
+      // Non-JSON stdout; fall through to targeted field regex then bare UUID regex.
+    }
+  }
+
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  const targetedMatch = combined.match(CONVERSATION_ID_FIELD_RE);
+  if (targetedMatch) return targetedMatch[1];
+
+  const match = combined.match(UUID_RE);
+  return match ? match[0] : null;
+}
 
 /** Resolve the agentapi executable and fixed subcommand prefix for the current host. */
 export function getAgentApiInvoker() {
@@ -36,9 +64,7 @@ export function createAntigravityAdapter({ execFn = execCommand } = {}) {
       args.push(String(prompt));
 
       const res = await execFn(file, args, { timeoutMs: 60000 });
-      const combined = `${res.stdout}\n${res.stderr}`;
-      const match = combined.match(UUID_RE);
-      const sessionId = match ? match[0] : null;
+      const sessionId = extractSpawnSessionId(res.stdout, res.stderr);
       if (!res.ok) {
         return {
           ok: false,
