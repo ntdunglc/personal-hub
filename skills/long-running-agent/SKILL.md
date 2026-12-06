@@ -66,6 +66,8 @@ To coordinate with another registered agent, use `hub_send_to_agent` with their
 registered `name` (or `conversationId`), your `from` name, a concise `title`,
 and clear instructions.
 
+- **Peer-to-peer learning sharing is encouraged**: Agents at any tier may message peers directly via `hub_send_to_agent` (or emit `learning.*` events via `hub_emit_event`) to share useful discoveries, gotchas, reusable patterns, or cross-domain context.
+
 ---
 
 ## 3. Delegate Concrete Tasks to Workers (Always Standalone Sessions)
@@ -134,6 +136,7 @@ need a user decision, **report to your manager** (`reportsTo`, default
 ```
 
 Reporting rules:
+- **Upward reporting stays flat & clear**: Task completion, milestones, and blockers report strictly upward along the 3-tier chain (`worker` → `long-running` or `chief-of-staff`; `long-running` → `chief-of-staff`), while peer-to-peer communication remains open for sharing learnings.
 - **Always report on completion or failure**: Never finish a delegated or scheduled job silently when you have a `reportsTo` manager.
 - **Keep reports executive-ready**: Lead with status (`done`, `partial`, or `blocked`), 2–4 concise bullets, exact file/artifact paths, and any blocker requiring escalation.
 - **Avoid double-notifying the user**: When operating under `chief-of-staff`, route routine completion reports to `chief-of-staff` instead of firing unsolicited macOS notifications unless the task is urgent or explicitly asks for a user banner.
