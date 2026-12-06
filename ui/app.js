@@ -15,6 +15,20 @@ let inboxQuery = '';
 let inboxFilter = 'all';
 let selectedInboxId = null;
 let logQuery = '';
+let activityFilter = 'all';
+const inboxDrafts = new Map();
+
+function getInboxDraft(id) {
+  if (!inboxDrafts.has(id)) {
+    inboxDrafts.set(id, { items: {}, note: '', quickReply: '' });
+  }
+  return inboxDrafts.get(id);
+}
+
+const isHumanActor = (v) => v === 'user' || v === 'user-ui';
+const isInboxMessage = (n) => Boolean(n && (n.kind === 'user_notification' || n.kind === 'agent_message'));
+const hasPendingDecision = (n) => Boolean(n && Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
+const isNeedsReply = (n) => Boolean(isInboxMessage(n) && (!n.read || hasPendingDecision(n)));
 
 // Remember which <details> sections the user expanded across background polls
 document.addEventListener('toggle', (e) => {
@@ -140,20 +154,23 @@ function render() {
   $('#hub-subtitle').textContent = hubState.running
     ? `Always-on · ${hubState.timezone || 'local'} · uptime ${Math.floor((hubState.uptimeSec || 0) / 60)}m`
     : 'Hub offline';
+  const inboxItems = (hubState.notifications || []).filter(isInboxMessage);
+  const unreadInbox = c.unreadInbox ?? inboxItems.filter((n) => !n.read).length;
+  const needsReply = c.needsReply ?? inboxItems.filter(isNeedsReply).length;
   $('#stat-agents').textContent = `${c.onlineAgents ?? 0}/${c.agents ?? hubState.agents.length}`;
   $('#stat-agents-sub').textContent = 'Agents Online';
   $('#stat-schedules').textContent = `${c.activeSchedules ?? 0}/${c.schedules ?? hubState.schedules.length}`;
   $('#stat-schedules-sub').textContent = 'Active Jobs';
-  $('#stat-unread').textContent = `${c.unreadNotifications ?? 0}/${c.notifications ?? hubState.notifications.length}`;
-  $('#stat-unread-sub').textContent = 'Unread / Total';
+  $('#stat-unread').textContent = `${unreadInbox}/${inboxItems.length}`;
+  $('#stat-unread-sub').textContent = needsReply ? `${needsReply} Needs Reply` : 'Inbox Unread';
 
   $('#agent-names-datalist').innerHTML = (hubState.agents || [])
     .map((a) => `<option value="${esc(a.name)}">${esc(a.role || a.displayName || a.name)}</option>`)
     .join('');
 
+  renderInbox();
   renderAgents();
   renderSchedules();
-  renderInbox();
   renderLogs();
   renderStore();
 }
@@ -436,21 +453,179 @@ function formatInboxShortTime(ms) {
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+// ---------------------------------------------------------------------------
+// XSS-safe zero-dependency Markdown renderer (escape first, parse safely)
+// ---------------------------------------------------------------------------
+function renderInlineMarkdown(text) {
+  const codeSpans = [];
+  const tokenized = String(text ?? '').replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code class="md-code-inline">${esc(code)}</code>`);
+    return `@@CODESPAN_${idx}@@`;
+  });
+
+  const links = [];
+  let safe = esc(tokenized).replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, labelHtml, urlRaw) => {
+    const cleanUrl = urlRaw.replace(/&amp;/g, '&');
+    if (!/^(https?:\/\/|mailto:)/i.test(cleanUrl)) return labelHtml;
+    const idx = links.length;
+    links.push(`<a class="md-link" href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
+    return `@@MDLINK_${idx}@@`;
+  });
+
+  safe = safe
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/__(.+?)__/g, '<strong>$1</strong>')
+    .replace(/~~(.+?)~~/g, '<del>$1</del>')
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, '$1<em>$2</em>')
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1<em>$2</em>');
+
+  safe = safe
+    .replace(/@@MDLINK_(\d+)@@/g, (_, idx) => links[Number(idx)] || '')
+    .replace(/@@CODESPAN_(\d+)@@/g, (_, idx) => codeSpans[Number(idx)] || '');
+  return safe;
+}
+
+function splitTableRow(line) {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+}
+
+function renderMarkdown(md) {
+  const blocks = [];
+  const normalized = String(md ?? '').replace(/\r\n?/g, '\n');
+  const fenced = normalized.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre class="md-pre"><code>${esc(code.replace(/\n$/, ''))}</code></pre>`);
+    return `\n@@CODEBLOCK_${idx}@@\n`;
+  });
+
+  const lines = fenced.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    const codeMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
+    if (codeMatch) {
+      out.push(blocks[Number(codeMatch[1])] || '');
+      i++;
+      continue;
+    }
+
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      out.push('<hr class="md-hr">');
+      i++;
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      out.push(`<h${level + 3} class="md-h${level}">${renderInlineMarkdown(headingMatch[2])}</h${level + 3}>`);
+      i++;
+      continue;
+    }
+
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(renderInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')));
+        i++;
+      }
+      out.push(`<blockquote class="md-quote">${quoteLines.join('<br>')}</blockquote>`);
+      continue;
+    }
+
+    // Markdown table: header | sep | body
+    if (
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      /^\s*\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(lines[i + 1])
+    ) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        bodyRows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const thHtml = headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join('');
+      const trHtml = bodyRows
+        .map((cols) => `<tr>${headers.map((_, ci) => `<td>${renderInlineMarkdown(cols[ci] || '')}</td>`).join('')}</tr>`)
+        .join('');
+      out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${trHtml}</tbody></table></div>`);
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !/^@@CODEBLOCK_(\d+)@@$/.test(lines[i].trim()) &&
+      !/^(#{1,3})\s+/.test(lines[i].trim()) &&
+      !/^>\s?/.test(lines[i].trim()) &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^([-*_])\1{2,}$/.test(lines[i].trim())
+    ) {
+      paraLines.push(renderInlineMarkdown(lines[i]));
+      i++;
+    }
+    out.push(`<p>${paraLines.join('<br>')}</p>`);
+  }
+
+  return `<div class="md-body">${out.join('')}</div>`;
+}
+
 function getFilteredInbox() {
   const q = inboxQuery.trim().toLowerCase();
   return (hubState.notifications || []).filter((n) => {
+    if (!isInboxMessage(n)) return false;
+    if (inboxFilter === 'needs_reply' && !isNeedsReply(n)) return false;
     if (inboxFilter === 'unread' && n.read) return false;
-    if (inboxFilter !== 'all' && inboxFilter !== 'unread' && n.kind !== inboxFilter) return false;
+    if (inboxFilter === 'direct_me' && !isHumanActor(n.from) && !isHumanActor(n.to)) return false;
+    if (inboxFilter === 'agent_message' && n.kind !== 'agent_message') return false;
     if (q) {
+      const itemHay = Array.isArray(n.items)
+        ? n.items.map((it) => `${it.title || ''} ${it.body || ''} ${(it.suggestions || []).join(' ')}`).join(' ')
+        : '';
       const hay = [
         n.from,
         n.to,
+        n.replyTo,
         n.title,
         n.subtitle,
         n.topic,
         n.kind,
         n.messageKind,
         n.message,
+        itemHay,
       ].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -459,49 +634,148 @@ function getFilteredInbox() {
 }
 
 function resolveReplyTarget(n) {
-  const raw = String(n?.from || '').trim().replace(/^@+/, '');
-  if (!raw) return null;
-  const low = raw.toLowerCase();
-  const match = (hubState.agents || []).find(
-    (a) =>
-      a.name?.toLowerCase() === low ||
-      a.displayName?.toLowerCase() === low ||
-      a.conversationId?.toLowerCase() === low
-  );
-  if (match) return match.name;
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
-    return raw;
+  const candidates = [n?.replyTo, isHumanActor(n?.from) ? n?.to : n?.from];
+  for (const cand of candidates) {
+    const raw = String(cand || '').trim().replace(/^@+/, '');
+    if (!raw || isHumanActor(raw)) continue;
+    const low = raw.toLowerCase();
+    const match = (hubState.agents || []).find(
+      (a) =>
+        a.name?.toLowerCase() === low ||
+        a.displayName?.toLowerCase() === low ||
+        a.conversationId?.toLowerCase() === low
+    );
+    if (match) return match.name;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
+      return raw;
+    }
   }
   return null;
 }
 
-function openWakeMessageModal(target, title = '', kind = 'direct') {
+function openWakeMessageModal(target = '', title = '', kind = 'direct') {
   const form = $('#form-message');
   form.reset();
   form.elements.target.value = target;
   if (form.elements.kind) form.elements.kind.value = kind || 'direct';
   if (title) form.elements.title.value = title;
-  const labelTarget = /^[0-9a-f]{8}-/i.test(target) ? `${target.slice(0, 8)}…` : `@${target}`;
-  $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via Personal Hub (${hubState.adapter || 'adapter'}) to ${labelTarget}`;
+  if (target) {
+    const labelTarget = /^[0-9a-f]{8}-/i.test(target) ? `${target.slice(0, 8)}…` : `@${target}`;
+    $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via Personal Hub (${hubState.adapter || 'adapter'}) to ${labelTarget}`;
+  } else {
+    $('#msg-target-label').textContent = `Send a direct message via Personal Hub (${hubState.adapter || 'adapter'})`;
+  }
   $('#dlg-message').showModal();
-  if (title) form.elements.message.focus();
+  if (!target) form.elements.target.focus();
+  else form.elements.message.focus();
+}
+
+function getBatchProgress(msg) {
+  const items = Array.isArray(msg?.items) ? msg.items : [];
+  const draft = getInboxDraft(msg.id);
+  let answeredCount = 0;
+  for (const item of items) {
+    const d = draft.items[item.id] || {};
+    if (String(d.suggestion || '').trim() || String(d.custom || '').trim()) {
+      answeredCount++;
+    }
+  }
+  const hasNote = Boolean(String(draft.note || '').trim());
+  return { answeredCount, total: items.length, canSend: answeredCount > 0 || hasNote };
+}
+
+function syncDecisionFooterDom(notifId) {
+  const msg = (hubState.notifications || []).find((n) => n.id === notifId);
+  if (!msg) return;
+  const { answeredCount, total, canSend } = getBatchProgress(msg);
+  const countEl = document.querySelector(`[data-batch-count="${CSS.escape(notifId)}"]`);
+  if (countEl) countEl.textContent = `${answeredCount} / ${total} answered`;
+  const btnEl = document.querySelector(`[data-send-batch="${CSS.escape(notifId)}"]`);
+  if (btnEl) btnEl.disabled = !canSend || !resolveReplyTarget(msg);
+}
+
+function renderDecisionSection(msg, replyTarget) {
+  const items = Array.isArray(msg.items) ? msg.items : [];
+  if (!items.length) return '';
+
+  const draft = getInboxDraft(msg.id);
+  const replyLabel = replyTarget
+    ? (/^[0-9a-f]{8}-/i.test(replyTarget) ? `${replyTarget.slice(0, 8)}…` : `@${replyTarget}`)
+    : 'agent';
+
+  const submittedHtml = msg.userResponse
+    ? `
+      <div class="user-response-banner">
+        <strong>✓ Sent to ${esc(/^[0-9a-f]{8}-/i.test(msg.userResponse.target || '') ? msg.userResponse.target.slice(0, 8) + '…' : '@' + (msg.userResponse.target || replyTarget || 'agent'))} · ${esc(fmtTime(msg.userResponse.repliedAt))}</strong>
+        ${Array.isArray(msg.userResponse.answers) && msg.userResponse.answers.length
+          ? `<ul class="user-response-list">${msg.userResponse.answers.map((a) => `<li><strong>${esc(a.title)}</strong> → ${esc(a.selectedSuggestion && a.customText ? `${a.selectedSuggestion} — ${a.customText}` : (a.selectedSuggestion || a.customText))}</li>`).join('')}</ul>`
+          : ''}
+        ${msg.userResponse.note ? `<div><strong>Note:</strong> ${esc(msg.userResponse.note)}</div>` : ''}
+      </div>`
+    : '';
+
+  const cardsHtml = items.map((item, idx) => {
+    const d = draft.items[item.id] || {};
+    const selected = String(d.suggestion || '');
+    const custom = String(d.custom || '');
+    const answered = Boolean(selected.trim() || custom.trim());
+    const suggestions = Array.isArray(item.suggestions) ? item.suggestions.slice(0, 3) : [];
+    return `
+      <div class="decision-card ${answered ? 'answered' : ''}" data-decision-card="${esc(msg.id)}:${esc(item.id)}">
+        <div class="decision-card-top">
+          <span class="decision-num">${idx + 1}</span>
+          <span class="decision-title">${esc(item.title || `Item ${idx + 1}`)}</span>
+        </div>
+        ${item.body ? `<div class="decision-body">${renderMarkdown(item.body)}</div>` : ''}
+        ${suggestions.length ? `
+          <div class="suggestion-row" role="group" aria-label="Suggestions for ${esc(item.title || `Item ${idx + 1}`)}">
+            ${suggestions.map((s) => `
+              <button type="button" class="suggestion-pill" data-suggest-notif="${esc(msg.id)}" data-suggest-item="${esc(item.id)}" data-suggest-val="${esc(s)}" aria-pressed="${selected === s ? 'true' : 'false'}">${esc(s)}</button>
+            `).join('')}
+          </div>` : ''}
+        <input type="text" class="decision-custom-input" data-custom-notif="${esc(msg.id)}" data-custom-item="${esc(item.id)}" value="${esc(custom)}" placeholder="Or type your own reply…" aria-label="Custom reply for ${esc(item.title || `Item ${idx + 1}`)}">
+      </div>`;
+  }).join('');
+
+  const { answeredCount, total, canSend } = getBatchProgress(msg);
+  return `
+    ${submittedHtml}
+    <div class="decision-section">
+      <div class="decision-head">
+        <span>${msg.userResponse ? 'Send Follow-Up Decisions' : `Action Items (${items.length})`}</span>
+        <span class="mono" data-batch-count="${esc(msg.id)}">${answeredCount} / ${total} answered</span>
+      </div>
+      ${cardsHtml}
+      <div class="batch-reply-footer">
+        <input type="text" class="batch-note-input" data-note-notif="${esc(msg.id)}" value="${esc(draft.note || '')}" placeholder="Optional overall note…" aria-label="Optional overall note">
+        <div class="batch-reply-actions">
+          <span class="muted">${replyTarget ? `Batch Markdown reply will wake ${esc(replyLabel)}` : 'No reply target agent registered'}</span>
+          <button type="button" class="btn btn-primary btn-sm" data-send-batch="${esc(msg.id)}" ${canSend && replyTarget ? '' : 'disabled'}>Send All Replies → ${esc(replyLabel)}</button>
+        </div>
+      </div>
+    </div>`;
 }
 
 function renderInboxReader(msg, filteredList) {
   const readerEl = $('#inbox-reader');
   const navList = filteredList.some((x) => x.id === msg.id)
     ? filteredList
-    : (hubState.notifications || []);
+    : (hubState.notifications || []).filter(isInboxMessage);
   const idx = navList.findIndex((x) => x.id === msg.id);
   const prevMsg = idx > 0 ? navList[idx - 1] : null;
   const nextMsg = idx >= 0 && idx < navList.length - 1 ? navList[idx + 1] : null;
 
   const replyTarget = resolveReplyTarget(msg);
+  const replyLabel = replyTarget
+    ? (/^[0-9a-f]{8}-/i.test(replyTarget) ? `${replyTarget.slice(0, 8)}…` : `@${replyTarget}`)
+    : '';
   const replyTitle = msg.title
     ? (/^re:\s/i.test(msg.title) ? msg.title : `Re: ${msg.title}`)
     : '';
   const hasExtra = Boolean(msg.payload || msg.delivery);
   const badgeText = msg.messageKind ? `${msg.kind}:${msg.messageKind}` : (msg.topic || msg.kind);
+  const showQuickReply = Boolean(replyTarget && !hasPendingDecision(msg));
+  const draft = getInboxDraft(msg.id);
 
   readerEl.innerHTML = `
     <div class="reader-toolbar">
@@ -511,7 +785,7 @@ function renderInboxReader(msg, filteredList) {
         <button type="button" class="btn btn-sm" data-reader-nav="${esc(nextMsg?.id || '')}" ${nextMsg ? '' : 'disabled'} title="Next message">↓</button>
       </div>
       <div class="btn-group">
-        ${replyTarget ? `<button type="button" class="btn btn-sm btn-primary" data-reader-reply="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">↩ Reply</button>` : ''}
+        ${replyTarget ? `<button type="button" class="btn btn-sm" data-reader-reply="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">↗ Pop-Out Reply</button>` : ''}
         ${!msg.read ? `<button type="button" class="btn btn-sm" data-read-id="${esc(msg.id)}">✓ Mark Read</button>` : ''}
       </div>
     </div>
@@ -524,11 +798,21 @@ function renderInboxReader(msg, filteredList) {
         <dl class="reader-meta">
           <dt>From</dt><dd class="mono">${esc(msg.from || '—')}</dd>
           <dt>To</dt><dd class="mono">${esc(msg.to || '—')}</dd>
+          ${msg.replyTo ? `<dt>Reply To</dt><dd class="mono">@${esc(msg.replyTo)}</dd>` : ''}
           <dt>Date</dt><dd>${esc(fmtTime(msg.createdAt))} <span class="muted">(${ago(msg.createdAt)})</span></dd>
           ${msg.topic ? `<dt>Topic</dt><dd class="mono">${esc(msg.topic)}</dd>` : ''}
         </dl>
       </div>
-      <div class="reader-body">${esc(msg.message || msg.subtitle || '(Empty message)')}</div>
+      <div class="reader-body">${renderMarkdown(msg.message || msg.subtitle || '(Empty message)')}</div>
+      ${renderDecisionSection(msg, replyTarget)}
+      ${showQuickReply ? `
+        <div class="quick-reply-box">
+          <textarea rows="2" class="quick-reply-input" data-quick-reply-input="${esc(msg.id)}" placeholder="Reply to ${esc(replyLabel)}…" aria-label="Quick reply to ${esc(replyLabel)}">${esc(draft.quickReply || '')}</textarea>
+          <div class="quick-reply-actions">
+            <span class="muted">Direct message (wakes ${esc(replyLabel)})</span>
+            <button type="button" class="btn btn-primary btn-sm" data-send-quick-reply="${esc(msg.id)}" data-reply-target="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">Send Reply → ${esc(replyLabel)}</button>
+          </div>
+        </div>` : ''}
       ${hasExtra ? `
         <div class="reader-footer">
           <details class="details-inline" data-details-key="notif:${esc(msg.id)}" ${openDetailsKeys.has(`notif:${msg.id}`) ? 'open' : ''}>
@@ -546,6 +830,12 @@ function renderInboxReader(msg, filteredList) {
     </article>`;
 }
 
+const isEditingReader = () => Boolean(
+  document.activeElement &&
+  $('#inbox-reader')?.contains(document.activeElement) &&
+  /^(INPUT|TEXTAREA)$/i.test(document.activeElement.tagName)
+);
+
 let lastReaderIdRendered = null;
 function renderInbox() {
   const listEl = $('#inbox-list');
@@ -556,24 +846,29 @@ function renderInbox() {
 
   const list = getFilteredInbox();
   const unreadInView = list.filter((n) => !n.read).length;
-  $('#inbox-count').textContent = unreadInView
-    ? `${list.length} (${unreadInView} unread)`
+  const needsInView = list.filter(isNeedsReply).length;
+  $('#inbox-count').textContent = needsInView
+    ? `${list.length} (${unreadInView} unread · ${needsInView} need reply)`
     : `${list.length} ${list.length === 1 ? 'message' : 'messages'}`;
 
   const activeMsg = selectedInboxId
-    ? (hubState.notifications || []).find((n) => n.id === selectedInboxId) || null
+    ? (hubState.notifications || []).find((n) => n.id === selectedInboxId && isInboxMessage(n)) || null
     : null;
   if (!activeMsg) selectedInboxId = null;
 
   shellEl.dataset.reading = activeMsg ? 'true' : 'false';
 
   if (!list.length) {
-    listEl.innerHTML = `<div class="empty">No notifications or events match this filter.</div>`;
+    listEl.innerHTML = `<div class="empty">No inbox messages match this filter.<br>Click <strong>✉ New Message</strong> to message an agent directly.</div>`;
   } else {
     listEl.innerHTML = list.map((n) => {
-      const snippet = String(n.message || n.subtitle || '').replace(/\s+/g, ' ').trim();
-      const badgeLabel = n.messageKind || n.topic || n.kind;
+      const snippet = String(n.message || n.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
+      const itemCount = Array.isArray(n.items) ? n.items.length : 0;
+      const badgeLabel = n.messageKind || (n.kind === 'user_notification' ? 'notify' : n.kind);
       const isSelected = Boolean(activeMsg && n.id === activeMsg.id);
+      const statusBadge = n.userResponse
+        ? '<span class="badge ok badge-xs">✓ Replied</span>'
+        : (itemCount > 0 ? `<span class="badge accent badge-xs">${itemCount} item${itemCount === 1 ? '' : 's'}</span>` : '');
       return `
         <button type="button" class="mail-row ${n.read ? '' : 'unread'} ${isSelected ? 'selected' : ''}" data-open-mail="${esc(n.id)}" ${isSelected ? 'aria-current="true"' : ''}>
           <div class="mail-row-top">
@@ -588,7 +883,10 @@ function renderInbox() {
               <span class="mail-subject">${esc(n.title || '(No subject)')}</span>
               ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
             </span>
-            <span class="badge badge-xs">${esc(badgeLabel)}</span>
+            <span class="mail-badges">
+              ${statusBadge}
+              <span class="badge badge-xs">${esc(badgeLabel)}</span>
+            </span>
           </div>
         </button>`;
     }).join('');
@@ -596,15 +894,17 @@ function renderInbox() {
   listEl.scrollTop = listScroll;
 
   if (activeMsg) {
-    renderInboxReader(activeMsg, list);
-    readerEl.scrollTop = lastReaderIdRendered === activeMsg.id ? readerScroll : 0;
-    lastReaderIdRendered = activeMsg.id;
+    if (!isEditingReader() || lastReaderIdRendered !== activeMsg.id) {
+      renderInboxReader(activeMsg, list);
+      readerEl.scrollTop = lastReaderIdRendered === activeMsg.id ? readerScroll : 0;
+      lastReaderIdRendered = activeMsg.id;
+    }
   } else {
     lastReaderIdRendered = null;
     readerEl.innerHTML = `
       <div class="reader-empty">
         <strong>Select a message to read</strong>
-        <span class="muted">Click any item in the inbox to inspect its full message, metadata, or reply.</span>
+        <span class="muted">Rich Markdown, multi-item decision cards, and direct agent replies live here.</span>
       </div>`;
   }
 }
@@ -616,10 +916,9 @@ async function openInboxMessage(id) {
   const wasUnread = Boolean(msg && !msg.read);
   if (wasUnread) {
     msg.read = true;
-    if (hubState.counts && typeof hubState.counts.unreadNotifications === 'number') {
-      hubState.counts.unreadNotifications = Math.max(0, hubState.counts.unreadNotifications - 1);
-      $('#stat-unread').textContent = `${hubState.counts.unreadNotifications}/${hubState.counts.notifications ?? hubState.notifications.length}`;
-    }
+    const inboxItems = (hubState.notifications || []).filter(isInboxMessage);
+    const unreadInbox = inboxItems.filter((n) => !n.read).length;
+    $('#stat-unread').textContent = `${unreadInbox}/${inboxItems.length}`;
   }
   renderInbox();
   if (wasUnread) {
@@ -630,8 +929,62 @@ async function openInboxMessage(id) {
 
 function renderLogs() {
   const q = logQuery.trim().toLowerCase();
-  const lines = (hubState.logs || []).filter((l) => !q || l.toLowerCase().includes(q));
-  $('#log-count').textContent = `${lines.length} line(s)`;
+  const isSpawnOrHandoff = (n) =>
+    n.kind === 'agent_spawn' || n.kind === 'handoff' || n.topic === 'agent.handoff' || n.topic === 'agent.spawn';
+
+  const activities = activityFilter === 'daemon_log'
+    ? []
+    : (hubState.notifications || []).filter((n) => {
+        if (isInboxMessage(n)) return false;
+        if (activityFilter === 'event' && (n.kind !== 'event' || isSpawnOrHandoff(n))) return false;
+        if (activityFilter === 'schedule_run' && n.kind !== 'schedule_run') return false;
+        if (activityFilter === 'spawns_handoffs' && !isSpawnOrHandoff(n)) return false;
+        if (q) {
+          const hay = [n.kind, n.topic, n.from, n.to, n.title, n.subtitle, n.message].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+  const showDaemonLog = activityFilter === 'all' || activityFilter === 'daemon_log';
+  const lines = showDaemonLog
+    ? (hubState.logs || []).filter((l) => !q || l.toLowerCase().includes(q))
+    : [];
+
+  const actEl = $('#activity-list');
+  actEl.hidden = activityFilter === 'daemon_log';
+  $('#daemon-log-wrap').hidden = !showDaemonLog;
+
+  $('#log-count').textContent = activityFilter === 'daemon_log'
+    ? `${lines.length} line(s)`
+    : (activityFilter === 'all'
+        ? `${activities.length} event(s) · ${lines.length} log line(s)`
+        : `${activities.length} activity item(s)`);
+
+  if (activityFilter !== 'daemon_log') {
+    actEl.innerHTML = activities.length
+      ? activities.map((n) => `
+        <article class="card activity-card">
+          <div class="card-row">
+            <div>
+              <strong>${esc(n.title || n.topic || n.kind)}</strong>
+              <p class="muted mono">${esc(n.from || 'hub')} → ${esc(n.to || 'all')} · ${ago(n.createdAt)} (${esc(fmtTime(n.createdAt))})</p>
+            </div>
+            <span class="badge badge-xs">${esc(n.topic || n.kind)}</span>
+          </div>
+          ${n.message ? `<p class="muted">${esc(n.message)}</p>` : ''}
+          ${(n.payload || n.delivery) ? `
+            <details class="details-inline" data-details-key="act:${esc(n.id)}" ${openDetailsKeys.has(`act:${n.id}`) ? 'open' : ''}>
+              <summary>Payload &amp; Delivery</summary>
+              <div class="details-body">
+                ${n.payload ? `<pre class="prompt-pre">${esc(JSON.stringify(n.payload, null, 2))}</pre>` : ''}
+                ${n.delivery ? `<pre class="prompt-pre">${esc(JSON.stringify(n.delivery, null, 2))}</pre>` : ''}
+              </div>
+            </details>` : ''}
+        </article>`).join('')
+      : `<div class="empty">No matching operational events or schedule runs.</div>`;
+  }
+
   $('#log-box').textContent = lines.join('\n') || 'No matching log entries.';
 }
 
@@ -655,6 +1008,7 @@ async function loadState(force = false) {
     const next = await r.json();
     const sig = JSON.stringify({
       running: next.running,
+      adapter: next.adapter,
       counts: next.counts,
       agents: (next.agents || []).map(({ lastSeenAgoMs, ...rest }) => rest),
       schedules: next.schedules,
@@ -708,6 +1062,19 @@ $('#inbox-filters').addEventListener('click', (e) => {
   inboxFilter = btn.dataset.ifilter;
   $$('#inbox-filters [data-ifilter]').forEach((b) => { b.ariaPressed = String(b === btn); });
   renderInbox();
+});
+
+$('#activity-filters').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-lfilter]');
+  if (!btn) return;
+  activityFilter = btn.dataset.lfilter;
+  $$('#activity-filters [data-lfilter]').forEach((b) => { b.ariaPressed = String(b === btn); });
+  renderLogs();
+});
+
+$('#btn-open-new-msg').addEventListener('click', () => {
+  const chief = (hubState.agents || []).find((a) => a.name === 'chief-of-staff');
+  openWakeMessageModal(chief ? chief.name : '', '', 'direct');
 });
 
 $('#btn-copy-store').addEventListener('click', () => {
@@ -909,6 +1276,34 @@ $('#inbox-list').addEventListener('click', (e) => {
   if (row) openInboxMessage(row.dataset.openMail);
 });
 
+$('#inbox-reader').addEventListener('input', (e) => {
+  const customEl = e.target.closest('[data-custom-notif]');
+  if (customEl) {
+    const notifId = customEl.dataset.customNotif;
+    const itemId = customEl.dataset.customItem;
+    const draft = getInboxDraft(notifId);
+    draft.items[itemId] = draft.items[itemId] || { suggestion: '', custom: '' };
+    draft.items[itemId].custom = customEl.value;
+    const card = customEl.closest('.decision-card');
+    if (card) {
+      card.classList.toggle('answered', Boolean(draft.items[itemId].suggestion || draft.items[itemId].custom.trim()));
+    }
+    syncDecisionFooterDom(notifId);
+    return;
+  }
+  const noteEl = e.target.closest('[data-note-notif]');
+  if (noteEl) {
+    const notifId = noteEl.dataset.noteNotif;
+    getInboxDraft(notifId).note = noteEl.value;
+    syncDecisionFooterDom(notifId);
+    return;
+  }
+  const qrEl = e.target.closest('[data-quick-reply-input]');
+  if (qrEl) {
+    getInboxDraft(qrEl.dataset.quickReplyInput).quickReply = qrEl.value;
+  }
+});
+
 $('#inbox-reader').addEventListener('click', async (e) => {
   if (e.target.closest('[data-reader-back]')) {
     selectedInboxId = null;
@@ -929,6 +1324,76 @@ $('#inbox-reader').addEventListener('click', async (e) => {
   if (readBtn) {
     await postJson('/api/notifications/read', { id: readBtn.dataset.readId });
     loadState();
+    return;
+  }
+  const suggestBtn = e.target.closest('[data-suggest-notif]');
+  if (suggestBtn) {
+    const notifId = suggestBtn.dataset.suggestNotif;
+    const itemId = suggestBtn.dataset.suggestItem;
+    const val = suggestBtn.dataset.suggestVal;
+    const draft = getInboxDraft(notifId);
+    draft.items[itemId] = draft.items[itemId] || { suggestion: '', custom: '' };
+    draft.items[itemId].suggestion = draft.items[itemId].suggestion === val ? '' : val;
+    const nextSel = draft.items[itemId].suggestion;
+    const card = suggestBtn.closest('.decision-card');
+    if (card) {
+      card.querySelectorAll('[data-suggest-item]').forEach((b) => {
+        b.ariaPressed = String(b.dataset.suggestVal === nextSel);
+      });
+      card.classList.toggle('answered', Boolean(nextSel || draft.items[itemId].custom.trim()));
+    }
+    syncDecisionFooterDom(notifId);
+    return;
+  }
+  const batchBtn = e.target.closest('[data-send-batch]');
+  if (batchBtn) {
+    const notifId = batchBtn.dataset.sendBatch;
+    const msg = (hubState.notifications || []).find((n) => n.id === notifId);
+    if (!msg) return;
+    const draft = getInboxDraft(notifId);
+    const answers = (msg.items || []).map((item) => {
+      const d = draft.items[item.id] || {};
+      return {
+        itemId: item.id,
+        title: item.title,
+        selectedSuggestion: d.suggestion || '',
+        customText: d.custom || '',
+      };
+    }).filter((a) => a.selectedSuggestion || a.customText);
+    batchBtn.disabled = true;
+    const res = await postJson('/api/notifications/reply', {
+      id: notifId,
+      answers,
+      note: draft.note || '',
+    });
+    if (!res.ok) {
+      syncDecisionFooterDom(notifId);
+      return showToast(`Failed: ${res.error || 'reply error'}`);
+    }
+    inboxDrafts.delete(notifId);
+    showToast(`Sent batch reply (${answers.length} item${answers.length === 1 ? '' : 's'})`);
+    loadState(true);
+    return;
+  }
+  const qrBtn = e.target.closest('[data-send-quick-reply]');
+  if (qrBtn) {
+    const notifId = qrBtn.dataset.sendQuickReply;
+    const draft = getInboxDraft(notifId);
+    const text = String(draft.quickReply || '').trim();
+    if (!text) return showToast('Enter a reply first');
+    qrBtn.disabled = true;
+    const res = await postJson('/api/agents/send', {
+      target: qrBtn.dataset.replyTarget,
+      from: 'user-ui',
+      kind: 'direct',
+      title: qrBtn.dataset.replyTitle || 'Reply from user',
+      message: text,
+    });
+    qrBtn.disabled = false;
+    if (!res.ok) return showToast(`Failed: ${res.delivery?.error || res.error}`);
+    draft.quickReply = '';
+    showToast(`Reply sent to @${res.target}`);
+    loadState(true);
   }
 });
 

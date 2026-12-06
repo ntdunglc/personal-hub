@@ -41,7 +41,7 @@ Open `http://127.0.0.1:3777` in a browser.
 - **Console & network cleanliness**: Zero console errors and zero `404` requests (standalone mode must **not** request `/preload.js`).
 - **Form cancellation**: Opening modals (`+ Register Agent`, `Create Schedule`, `Send Message`, `Emit Event`) and clicking `Cancel` or `✕` closes cleanly even when required fields are empty (`formnovalidate`).
 - **Agent registration & Quick-Switch**: Registering an agent updates the Quick-Switch table and Agents card list immediately.
-- **Email-style Inbox & Reader**: Sending an agent message or notification populates the two-pane Inbox list and Reader view cleanly.
+- **Email-style Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab; sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply works directly inside Reader, and operational events/schedules/spawns appear under **Logs & Events** (`?v=12`).
 - **Store / Runtime Inspector**: Store tab displays `Adapter: noop` alongside your temporary `Data Dir` and `IPC Socket`.
 - **Responsive layout**: Verify narrow sidebar/mobile layout (`~320px`) stacks cleanly without horizontal overflow, and desktop width (`>= 760px`) renders the side-by-side Inbox list + Reader split.
 
@@ -61,7 +61,7 @@ Beyond automated assertions, periodically audit real-world visual UX and multi-a
 ### Visual & UX Quality
 - **Scannability**: Agent status badges (`online`, `idle`, `busy`, `stale`, `offline`), `Gen N` handoff indicators, and schedule statuses are legible at a glance.
 - **Role clarity**: Team roles (`chief-of-staff` · `lead` · `worker`), reporting links, and `directReports` counts stand out clearly in Quick-Switch and agent cards.
-- **Inbox ergonomics**: Messages read like a clean email client (clear sender, `kind` badge, subject, snippet preview, timestamp, and crisp action buttons).
+- **Inbox ergonomics**: Inbox stays focused on human↔agent and agent↔agent communication (events/schedules cleanly separated into Logs & Events), renders Markdown crisply, preserves multi-item suggestion drafts across 8s background polls, and supports frictionless batch + inline replies.
 - **Theme spacing & contrast**: Text contrast, borders, focus rings, and padding hold up comfortably in both **dark** and **light** color schemes across standalone browsers and host Aux-Pane views.
 - **Responsive ergonomics & modal flow**: Clean transitions between `~320–390px` narrow panes and `1280px+` wide viewports; dialogs dismiss effortlessly with `Cancel`, `✕`, or `Esc`.
 

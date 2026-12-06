@@ -275,9 +275,12 @@ export function createHub({
       topic: entry.topic || '',
       from: entry.from || 'personal-hub',
       to: entry.to || 'user',
+      ...(entry.replyTo ? { replyTo: String(entry.replyTo).trim() } : {}),
       title: String(entry.title || 'Personal Hub'),
       subtitle: String(entry.subtitle || ''),
       message: String(entry.message || ''),
+      ...(Array.isArray(entry.items) && entry.items.length ? { items: entry.items } : {}),
+      ...(entry.userResponse !== undefined ? { userResponse: entry.userResponse } : {}),
       payload: entry.payload ?? null,
       delivery: entry.delivery ?? null,
       read: Boolean(entry.read),
@@ -626,6 +629,13 @@ export function createHub({
       const agents = Object.values(state.agents).map(enrichAgent);
       const activeSchedules = state.schedules.filter((s) => s.enabled).length;
       const unreadNotifications = state.notifications.filter((n) => !n.read).length;
+      const inboxItems = state.notifications.filter(
+        (n) => n.kind === 'user_notification' || n.kind === 'agent_message'
+      );
+      const unreadInbox = inboxItems.filter((n) => !n.read).length;
+      const needsReply = inboxItems.filter(
+        (n) => !n.read || (Array.isArray(n.items) && n.items.length > 0 && !n.userResponse)
+      ).length;
       return {
         ok: true,
         running: true,
@@ -643,6 +653,9 @@ export function createHub({
           activeSchedules,
           notifications: state.notifications.length,
           unreadNotifications,
+          inboxMessages: inboxItems.length,
+          unreadInbox,
+          needsReply,
         },
       };
     },
@@ -1078,10 +1091,31 @@ export function createHub({
     async notifyUser(params = {}) {
       const title = String(params.title || 'Personal Hub').trim();
       const subtitle = String(params.subtitle || '').trim();
-      const message = String(params.message || '').trim();
       const sound = params.sound === undefined ? 'Glass' : String(params.sound);
       const from = String(params.from || 'personal-hub').trim();
-      if (!message) return { ok: false, error: 'message is required' };
+      const rawItems = Array.isArray(params.items) ? params.items : [];
+      const items = rawItems
+        .filter((item) => item && typeof item === 'object')
+        .map((item, idx) => ({
+          id: slugify(item.id) || `item-${idx + 1}`,
+          title: String(item.title || `Item ${idx + 1}`).trim(),
+          body: String(item.body ?? item.markdown ?? '').trim(),
+          suggestions: normalizeList(item.suggestions).slice(0, 3),
+        }));
+
+      let message = String(params.message || '').trim();
+      if (!message && items.length > 0) {
+        message = `${items.length} item${items.length === 1 ? '' : 's'} awaiting your reply`;
+      }
+      if (!message) return { ok: false, error: 'message (or non-empty items) is required' };
+
+      let replyTo = String(params.replyTo || '').trim().replace(/^@+/, '');
+      if (!replyTo) {
+        const resolvedFrom = resolveAgentTarget(from);
+        if (resolvedFrom) {
+          replyTo = resolvedFrom.unregistered ? resolvedFrom.conversationId : resolvedFrom.name;
+        }
+      }
 
       const mac = params.macos === false
         ? { ok: true, skipped: true }
@@ -1092,14 +1126,91 @@ export function createHub({
         topic: params.topic || 'user.notify',
         from,
         to: 'user',
+        replyTo,
         title,
         subtitle,
         message,
+        items,
+        userResponse: null,
         delivery: { macos: mac },
         read: false,
       });
-      addLog(`User notification [${title}]: ${mac.ok ? 'sent' : 'failed (' + mac.error + ')'}`);
+      addLog(`User notification [${title}]: ${mac.ok ? 'sent' : 'failed (' + mac.error + ')'}${items.length ? ` (${items.length} item(s))` : ''}`);
       return { ok: true, macos: mac, notification: record };
+    },
+
+    async replyToNotification(params = {}) {
+      const id = String(params.id || '').trim();
+      if (!id) return { ok: false, error: 'Notification id is required' };
+      const notif = state.notifications.find((n) => n.id === id);
+      if (!notif) return { ok: false, error: `Notification "${id}" not found` };
+
+      const targetCandidate = String(params.target || notif.replyTo || notif.from || '').trim();
+      const targetObj = resolveAgentTarget(targetCandidate);
+      if (!targetObj) {
+        return { ok: false, error: `Cannot resolve reply target agent "${targetCandidate}"` };
+      }
+      const resolvedTarget = targetObj.unregistered ? targetObj.conversationId : targetObj.name;
+
+      const rawAnswers = Array.isArray(params.answers) ? params.answers : [];
+      const answers = rawAnswers
+        .filter((a) => a && typeof a === 'object')
+        .map((a, idx) => ({
+          itemId: String(a.itemId || `item-${idx + 1}`).trim(),
+          title: String(a.title || a.itemId || `Item ${idx + 1}`).trim(),
+          selectedSuggestion: String(a.selectedSuggestion || '').trim(),
+          customText: String(a.customText || '').trim(),
+        }))
+        .filter((a) => a.selectedSuggestion || a.customText);
+      const note = String(params.note || '').trim();
+
+      if (!answers.length && !note) {
+        return { ok: false, error: 'At least one answered item or note is required' };
+      }
+
+      const lines = [];
+      answers.forEach((a, i) => {
+        const replyValue = a.selectedSuggestion && a.customText
+          ? `${a.selectedSuggestion} — ${a.customText}`
+          : (a.selectedSuggestion || a.customText);
+        lines.push(`${i + 1}. **${a.title}** → ${replyValue}`);
+      });
+      if (note) {
+        if (lines.length) lines.push('');
+        lines.push(`**Note:** ${note}`);
+      }
+
+      const replyTitle = notif.title
+        ? (/^re:\s/i.test(notif.title) ? notif.title : `Re: ${notif.title}`)
+        : 'Re: Notification';
+
+      const sendRes = await ops.sendToAgent({
+        target: resolvedTarget,
+        from: 'user',
+        kind: 'direct',
+        title: replyTitle,
+        message: lines.join('\n'),
+      });
+
+      if (!sendRes.ok) {
+        return {
+          ok: false,
+          error: sendRes.delivery?.error || 'Failed to deliver reply to agent',
+          notification: notif,
+          delivery: sendRes,
+        };
+      }
+
+      notif.read = true;
+      notif.userResponse = {
+        repliedAt: Date.now(),
+        target: resolvedTarget,
+        answers,
+        note,
+        delivery: sendRes.delivery,
+      };
+      flushStateNow();
+      return { ok: true, notification: notif, delivery: sendRes };
     },
 
     async emitEvent(params = {}) {

@@ -945,15 +945,88 @@ try {
       assert.equal(uiHtmlRes.status, 200);
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
+      assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
+      assert.ok(uiHtml.includes('/styles.css?v=12') && uiHtml.includes('/app.js?v=12'));
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=10`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=12`);
       assert.equal(uiJsRes.status, 200);
-      assert.ok((await uiJsRes.text()).includes('renderAgents'));
+      const uiJsText = await uiJsRes.text();
+      assert.ok(uiJsText.includes('renderAgents') && uiJsText.includes('renderMarkdown'));
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=10`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=12`);
       assert.equal(uiCssRes.status, 200);
       assert.ok((await uiCssRes.text()).includes('--hub-bg'));
+
+      // Structured multi-item hub_notify_user (items-only fallback, <=3 suggestions clamp, replyTo default)
+      const notifyItemsRes = await noopMcp.callTool('hub_notify_user', {
+        title: 'Release Sign-Off',
+        from: 'claude-lead',
+        macos: false,
+        items: [
+          {
+            title: 'Deploy Target',
+            body: 'Choose environment for **v2.0**',
+            suggestions: ['Staging', 'Canary', 'Production', 'ShouldBeClamped'],
+          },
+          {
+            id: 'custom_check',
+            title: 'Smoke Suite',
+            markdown: 'Confirm `- npm test` status',
+            suggestions: ['Pass', 'Skip'],
+          },
+        ],
+      });
+      assert.equal(notifyItemsRes.data.ok, true);
+      const decisionNotif = notifyItemsRes.data.notification;
+      assert.equal(decisionNotif.replyTo, 'claude-lead');
+      assert.equal(decisionNotif.message, '2 items awaiting your reply');
+      assert.equal(decisionNotif.items.length, 2);
+      assert.equal(decisionNotif.items[0].id, 'item-1');
+      assert.deepEqual(decisionNotif.items[0].suggestions, ['Staging', 'Canary', 'Production']);
+      assert.equal(decisionNotif.items[1].id, 'custom_check');
+      assert.equal(decisionNotif.items[1].body, 'Confirm `- npm test` status');
+      assert.equal(decisionNotif.userResponse, null);
+
+      // Single-click batch reply via POST /api/notifications/reply
+      const batchReplyRes = await fetch(`${noopHttpUrl}/api/notifications/reply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: decisionNotif.id,
+          answers: [
+            { itemId: 'item-1', title: 'Deploy Target', selectedSuggestion: 'Staging' },
+            { itemId: 'custom_check', title: 'Smoke Suite', customText: 'Verified locally' },
+          ],
+          note: 'Ship to staging first.',
+        }),
+      });
+      assert.equal(batchReplyRes.status, 200);
+      const batchReply = await batchReplyRes.json();
+      assert.equal(batchReply.ok, true);
+      assert.equal(batchReply.notification.read, true);
+      assert.equal(batchReply.notification.userResponse.target, 'claude-lead');
+      assert.equal(batchReply.notification.userResponse.answers.length, 2);
+      assert.equal(batchReply.delivery.target, 'claude-lead');
+      assert.ok(batchReply.delivery.notification.message.includes('1. **Deploy Target** → Staging'));
+      assert.ok(batchReply.delivery.notification.message.includes('2. **Smoke Suite** → Verified locally'));
+      assert.ok(batchReply.delivery.notification.message.includes('**Note:** Ship to staging first.'));
+
+      // Unresolvable reply target returns crisp error
+      const unresNotif = await noopMcp.callTool('hub_notify_user', {
+        title: 'System Alert',
+        from: 'unregistered-source',
+        message: 'Read-only alert',
+        macos: false,
+      });
+      const badReplyRes = await fetch(`${noopHttpUrl}/api/notifications/reply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: unresNotif.data.notification.id, note: 'Reply attempt' }),
+      });
+      const badReply = await badReplyRes.json();
+      assert.equal(badReply.ok, false);
+      assert.match(badReply.error, /Cannot resolve/i);
 
       const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
       assert.equal(apiStateRes.status, 200);
@@ -961,6 +1034,8 @@ try {
       assert.equal(apiState.ok, true);
       assert.equal(apiState.adapter, 'noop');
       assert.ok(apiState.agents.some((a) => a.name === 'claude-lead'));
+      const savedDecision = apiState.notifications.find((n) => n.id === decisionNotif.id);
+      assert.equal(savedDecision.userResponse.note, 'Ship to staging first.');
     } finally {
       await noopMcp.close();
     }

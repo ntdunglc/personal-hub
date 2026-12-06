@@ -150,16 +150,33 @@ const TOOLS = [
   },
   {
     name: 'hub_notify_user',
-    description: 'Send a user notification (native macOS Notification Center banner on darwin) and log it in the Personal Hub Notification Inbox.',
+    description: 'Send a user notification (native macOS Notification Center banner on darwin) with optional Markdown body and structured multi-item decision cards (up to 3 suggestions per item) for one-click batch reply in Inbox.',
     inputSchema: {
       type: 'object',
-      required: ['message'],
       properties: {
         title: { type: 'string', description: 'Notification title (default: "Personal Hub").' },
         subtitle: { type: 'string', description: 'Optional subtitle.' },
-        message: { type: 'string', description: 'Notification body text.' },
-        sound: { type: 'string', description: 'System notification sound (Glass, Ping, Pop, Hero, Submarine, Tink, or "" for silent). Default: Glass.' },
+        message: { type: 'string', description: 'Notification body text or Markdown (optional when items are provided).' },
         from: { type: 'string', description: 'Sender agent name.' },
+        replyTo: { type: 'string', description: 'Target agent name or sessionId/conversationId to receive user batch replies (defaults to from when resolvable).' },
+        items: {
+          type: 'array',
+          description: 'Optional list of structured decision/prompt items for batch reply in Inbox (each supports up to 3 suggestion choices plus custom user input).',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Optional stable item slug (defaults to "item-1", etc.).' },
+              title: { type: 'string', description: 'Short item title.' },
+              body: { type: 'string', description: 'Optional Markdown details for this item (markdown alias also accepted).' },
+              suggestions: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Up to 3 quick-select suggestion labels for the user (clamped to max 3).',
+              },
+            },
+          },
+        },
+        sound: { type: 'string', description: 'System notification sound (Glass, Ping, Pop, Hero, Submarine, Tink, or "" for silent). Default: Glass.' },
         macos: { type: 'boolean', description: 'Whether to display a native OS banner on macOS (default: true).' },
       },
     },

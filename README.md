@@ -47,6 +47,7 @@ personal-hub/
   - `chief-of-staff` and `lead` agents automatically receive a lean persistent directory at `<DATA_DIR>/agents/<name>/` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`; strict No-Data Rule).
 - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across 3-phase confirmed session rotations (`kind: "handoff"`), atomically migrates schedules, and supports historical stretch queries (`kind: "query"`).
 - **Peer Learning & External Communications Gate**: Peers in any role share discoveries directly via `hub_send_to_agent` or `learning.*` events, while task completions report cleanly upward and all outbound/external write actions route through `chief-of-staff` for approval.
+- **Primary Rich Inbox & Logs Split (`ui/`)**: Inbox is the default communication view with XSS-safe Markdown rendering, multi-item decision cards (up to 3 suggestions + custom typed reply per item + single-click batch reply via `POST /api/notifications/reply`), inline quick-reply, and a dedicated **Logs & Events** tab for operational events, schedule runs, spawns, and daemon logs.
 
 ## MCP Tools (`personal_hub_mcp`)
 
@@ -59,7 +60,7 @@ personal-hub/
 | `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` |
 | `hub_discover_agents` | Search and filter registered agents with `directReports` & `effectiveStatus` |
 | `hub_send_to_agent` | Wake and message an agent (`direct`, `report`, `delegation`, `onboarding`, `handoff`, `query`) |
-| `hub_notify_user` | Send a native OS notification (macOS banner) and log to inbox |
+| `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
 | `hub_schedule_create` | Create a persistent `cron`, `once`, or `event` schedule |
 | `hub_schedule_list` | List all schedules with next run time and status |

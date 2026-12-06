@@ -82,7 +82,7 @@ On startup, onboarding, or after major state changes, register with
 - **All outbound/write external actions route through `chief-of-staff`**: Neither `lead` agents nor `worker` agents may directly push/publish to GitHub, open PRs, send emails, post externally, or write to third-party APIs.
 - **Approval flow**:
   1. The owning agent prepares the commit, draft, or payload locally (including PII checks for public artifacts) and sends an approval request to `chief-of-staff` via `hub_send_to_agent` (`kind: "report"`).
-  2. `chief-of-staff` checks `homeDir/rules.md` for any standing pre-authorization recorded by the user; otherwise, it escalates to the user for explicit approval before executing or authorizing the outbound action.
+  2. `chief-of-staff` checks `homeDir/rules.md` for any standing pre-authorization recorded by the user; otherwise, it escalates to the user — using `hub_notify_user` with Markdown `message` and structured `items` (`replyTo: "chief-of-staff"`, up to 3 suggested choices per item) when batch user decisions are needed — before executing or authorizing the outbound action.
 
 ---
 

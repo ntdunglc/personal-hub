@@ -21,6 +21,7 @@ export function getApiRouteTable(ops) {
     { method: 'POST', path: '/api/schedules/manage', handler: (d) => ops.manageSchedule(d) },
     { method: 'POST', path: '/api/notifications/send', handler: (d) => ops.notifyUser(d) },
     { method: 'POST', path: '/api/notifications/read', handler: (d) => ops.markNotificationsRead(d) },
+    { method: 'POST', path: '/api/notifications/reply', handler: (d) => ops.replyToNotification(d) },
     { method: 'POST', path: '/api/events/emit', handler: (d) => ops.emitEvent(d) },
   ];
 }

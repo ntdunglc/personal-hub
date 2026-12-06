@@ -44,10 +44,11 @@ Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_
   - `"new_conversation"` — spawns a fresh standalone session via the active runtime adapter
   - `"notify_user"` — sends a native user notification (e.g. macOS Notification Center banner on macOS) + Hub Inbox entry
 
-### 3. Notifications & Pub/Sub Events
-- Call `hub_notify_user` to send a native user notification (`title`, `subtitle`, `message`, `sound`) and log it in the Hub Inbox.
+### 3. Rich User Notifications, Decision Cards & Pub/Sub Events
+- Call `hub_notify_user` to send a native user notification (`title`, `subtitle`, `message` with Markdown support, `sound`) and log it in the primary **Inbox** (human↔agent and agent↔agent messages; operational events & schedules appear in **Logs & Events**):
+  - For structured multi-item approvals or questions, pass `replyTo` (agent name or `sessionId` to wake when replied to; defaults to `from` when resolvable) and `items` (`[{ id, title, body, suggestions }]`, up to **3 suggestions per item**). The user can toggle suggestions, enter custom replies per item, add an optional note, and send a **single-click batch Markdown reply** back to your session.
 - Call `hub_emit_event` with a dot-separated `topic` (e.g. `calendar.alert`, `ci.failed`) to broadcast to all subscribed agents, trigger matching event schedules, and optionally alert the user.
-- Call `hub_inbox` to read recent notifications, events, spawns, and agent-to-agent messages.
+- Call `hub_inbox` to read recent notifications, messages, and activity records.
 
 ## Bundled Skills
 

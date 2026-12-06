@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
-  <link rel="stylesheet" href="/styles.css?v=11">
+  <link rel="stylesheet" href="/styles.css?v=12">
 </head>
 <body>
   <header class="topbar">
@@ -24,21 +24,53 @@
   <div class="stats-bar" aria-label="Hub summary">
     <div class="stat"><strong id="stat-agents">0</strong><span id="stat-agents-sub">Agents</span></div>
     <div class="stat"><strong id="stat-schedules">0</strong><span id="stat-schedules-sub">Schedules</span></div>
-    <div class="stat"><strong id="stat-unread">0</strong><span id="stat-unread-sub">Unread</span></div>
+    <div class="stat"><strong id="stat-unread">0</strong><span id="stat-unread-sub">Inbox Unread</span></div>
   </div>
 
   <div class="tabs-shell">
     <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Personal Hub sections">
-      <button type="button" role="tab" id="tab-agents" aria-selected="true" focusgroupstart>Agents</button>
+      <button type="button" role="tab" id="tab-inbox" aria-selected="true" focusgroupstart>Inbox</button>
+      <button type="button" role="tab" id="tab-agents" aria-selected="false">Agents</button>
       <button type="button" role="tab" id="tab-schedules" aria-selected="false">Schedules</button>
-      <button type="button" role="tab" id="tab-inbox" aria-selected="false">Inbox &amp; Events</button>
-      <button type="button" role="tab" id="tab-logs" aria-selected="false">Logs</button>
+      <button type="button" role="tab" id="tab-logs" aria-selected="false">Logs &amp; Events</button>
       <button type="button" role="tab" id="tab-store" aria-selected="false">Store</button>
     </div>
 
     <div class="panels">
+      <!-- PRIMARY INBOX PANEL -->
+      <section role="tabpanel" aria-labelledby="tab-inbox" id="panel-inbox">
+        <div class="panel-body">
+          <div id="inbox-shell" class="inbox-shell" data-reading="false">
+            <div id="inbox-controls" class="inbox-controls stack">
+              <div class="panel-toolbar">
+                <input type="search" id="inbox-search" placeholder="Search sender, recipient, subject, or message…" aria-label="Search inbox">
+                <div class="btn-group">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-open-new-msg">✉ New Message</button>
+                  <button type="button" class="btn btn-sm" id="btn-open-notify">🔔 Notify Test</button>
+                  <button type="button" class="btn btn-sm" id="btn-mark-read">Mark all read</button>
+                </div>
+              </div>
+              <div class="inbox-bar">
+                <div class="filter-pills" id="inbox-filters" role="group" aria-label="Filter inbox messages">
+                  <button type="button" class="pill" data-ifilter="all" aria-pressed="true">All</button>
+                  <button type="button" class="pill" data-ifilter="needs_reply" aria-pressed="false">Needs Reply</button>
+                  <button type="button" class="pill" data-ifilter="unread" aria-pressed="false">Unread</button>
+                  <button type="button" class="pill" data-ifilter="direct_me" aria-pressed="false">Direct (Me)</button>
+                  <button type="button" class="pill" data-ifilter="agent_message" aria-pressed="false">Agent ↔ Agent</button>
+                </div>
+                <span class="muted" id="inbox-count">0 messages</span>
+              </div>
+            </div>
+            <div class="inbox-split">
+              <div id="inbox-list" class="mail-list"></div>
+              <div id="inbox-reader" class="mail-reader"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- AGENTS PANEL -->
-      <section role="tabpanel" aria-labelledby="tab-agents" id="panel-agents">
+      <section role="tabpanel" aria-labelledby="tab-agents" id="panel-agents" hidden="until-found">
         <div class="panel-body">
           <div class="panel-toolbar">
             <input type="search" id="agent-search" placeholder="Filter by name, type, role, capability, manager, workspace, tag, or ID…" aria-label="Filter agents">
@@ -75,47 +107,30 @@
         </div>
       </section>
 
-      <!-- NOTIFICATIONS & EVENTS PANEL -->
-      <section role="tabpanel" aria-labelledby="tab-inbox" id="panel-inbox" hidden="until-found">
-        <div class="panel-body">
-          <div id="inbox-shell" class="inbox-shell" data-reading="false">
-            <div id="inbox-controls" class="inbox-controls stack">
-              <div class="panel-toolbar">
-                <input type="search" id="inbox-search" placeholder="Search sender, recipient, subject, topic, or message…" aria-label="Search inbox">
-                <div class="btn-group">
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-open-notify">🔔 Notify Me</button>
-                  <button type="button" class="btn btn-sm" id="btn-open-event">⚡ Emit Event</button>
-                  <button type="button" class="btn btn-sm" id="btn-mark-read">Mark all read</button>
-                </div>
-              </div>
-              <div class="inbox-bar">
-                <div class="filter-pills" id="inbox-filters" role="group" aria-label="Filter notifications by kind">
-                  <button type="button" class="pill" data-ifilter="all" aria-pressed="true">All</button>
-                  <button type="button" class="pill" data-ifilter="unread" aria-pressed="false">Unread</button>
-                  <button type="button" class="pill" data-ifilter="user_notification" aria-pressed="false">macOS</button>
-                  <button type="button" class="pill" data-ifilter="agent_message" aria-pressed="false">Agent Msgs</button>
-                  <button type="button" class="pill" data-ifilter="event" aria-pressed="false">Events</button>
-                  <button type="button" class="pill" data-ifilter="schedule_run" aria-pressed="false">Schedules</button>
-                </div>
-                <span class="muted" id="inbox-count">0 messages</span>
-              </div>
-            </div>
-            <div class="inbox-split">
-              <div id="inbox-list" class="mail-list"></div>
-              <div id="inbox-reader" class="mail-reader"></div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- LOG PANEL -->
+      <!-- LOGS & EVENTS PANEL -->
       <section role="tabpanel" aria-labelledby="tab-logs" id="panel-logs" hidden="until-found">
         <div class="panel-body">
           <div class="panel-toolbar">
-            <input type="search" id="log-search" placeholder="Filter daemon activity log…" aria-label="Filter logs">
-            <span class="muted" id="log-count">0 lines</span>
+            <input type="search" id="log-search" placeholder="Search events, schedules, spawns, handoffs, or daemon logs…" aria-label="Search logs and events">
+            <div class="btn-group">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-open-event">⚡ Emit Event</button>
+            </div>
           </div>
-          <pre class="log-box" id="log-box">Loading logs…</pre>
+          <div class="inbox-bar">
+            <div class="filter-pills" id="activity-filters" role="group" aria-label="Filter logs and events">
+              <button type="button" class="pill" data-lfilter="all" aria-pressed="true">All Activity</button>
+              <button type="button" class="pill" data-lfilter="event" aria-pressed="false">Events</button>
+              <button type="button" class="pill" data-lfilter="schedule_run" aria-pressed="false">Schedules</button>
+              <button type="button" class="pill" data-lfilter="spawns_handoffs" aria-pressed="false">Spawns &amp; Handoffs</button>
+              <button type="button" class="pill" data-lfilter="daemon_log" aria-pressed="false">Daemon Log</button>
+            </div>
+            <span class="muted" id="log-count">0 entries</span>
+          </div>
+          <div id="activity-list" class="stack"></div>
+          <div id="daemon-log-wrap" class="stack">
+            <strong class="section-label">Daemon Log</strong>
+            <pre class="log-box" id="log-box">Loading logs…</pre>
+          </div>
         </div>
       </section>
 
@@ -377,6 +392,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=11"></script>
+  <script src="/app.js?v=12"></script>
 </body>
 </html>
