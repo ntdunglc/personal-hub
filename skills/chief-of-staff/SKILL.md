@@ -42,10 +42,11 @@ On startup, onboarding, or after major state changes, register with
 
 - **Top-level constraint**: `chief-of-staff` must keep `reportsTo` empty (enforced by Personal Hub).
 - **Durable Home Folder (`homeDir`)**: Defaults to `~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`:
-  - `rules.md`: User-specific preferences, standing authorizations, approval thresholds, notification policies, and learned rules. Read on every startup/wake and update whenever the user establishes or adjusts a preference.
-  - `state.json`: Canonical roster, active domains, pending approvals, and open escalations.
-  - `notes.md`: Cross-domain context, architecture decisions, and ongoing priorities.
-  - `handoff.md`: Latest continuity snapshot for clean session rotation.
+  - `mandate.md`: Your **job, mission, and purpose**: coordination scope, success criteria, in-scope vs. out-of-scope boundaries, and reporting line.
+  - `rules.md`: Standing operating rules, user-specific preferences, governance constraints, approval thresholds, and pre-authorized exceptions (learned and evolved over time). Read on every startup/wake and update whenever the user establishes or adjusts a preference.
+  - `state.json`: Machine-readable current state (canonical roster, schedule IDs, pending approvals, open items).
+  - `notes.md`: Running log of cross-domain learnings, decisions, and gotchas.
+  - `handoff.md`: Latest handoff snapshot when rotating sessions via `/handoff`.
 
 ---
 
@@ -54,10 +55,10 @@ On startup, onboarding, or after major state changes, register with
 1. **Discover existing agents & sessions**:
    - Call `hub_discover_agents({})` to inspect registered agents, `agentType`, `reportsTo`, `homeDir`, `directReports`, and `effectiveStatus`.
    - When scanning workspace sessions for unregistered recurring agents, present candidates to the **user for approval** before onboarding them.
-2. **Onboard approved agents**:
-   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `~/.gemini/config/plugins/personal-hub/skills/long-running-agent/SKILL.md` (or `chief-of-staff/SKILL.md`), call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its `homeDir` (`rules.md`, `state.json`, `notes.md`, `handoff.md`), and reply with a check-in report (`kind: "report"`).
+2. **Onboard or promote approved agents**:
+   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `~/.gemini/config/plugins/personal-hub/skills/long-running-agent/SKILL.md` (or `chief-of-staff/SKILL.md`), call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its `homeDir` (`mandate.md` defining its job/scope/success criteria, `rules.md`, `state.json`, `notes.md`, `handoff.md`), and reply with a check-in report (`kind: "report"`).
 3. **Verify check-ins**:
-   - Confirm via `hub_discover_agents({ reportsTo: "chief-of-staff" })` that the agent appears with fresh heartbeat, valid tier, and populated `homeDir`.
+   - Confirm via `hub_discover_agents({ reportsTo: "chief-of-staff" })` that the agent appears with fresh heartbeat, valid tier, and populated `homeDir` (including `mandate.md`, `rules.md`, and `state.json`).
 
 ---
 
@@ -99,5 +100,5 @@ On startup, onboarding, or after major state changes, register with
 ## 6. Clean Rotation via `/handoff`
 
 When rotating `chief-of-staff` to a fresh standalone session:
-1. Flush the latest `rules.md`, `state.json`, `notes.md`, and `handoff.md` into `homeDir` (`~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`).
+1. Flush the latest `mandate.md`, `rules.md`, `state.json`, `notes.md`, and `handoff.md` into `homeDir` (`~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`).
 2. Follow `~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md` to spawn the replacement standalone session, pass `homeDir` as its primary continuity source, migrate any schedules, and verify takeover registration before retiring the old session.

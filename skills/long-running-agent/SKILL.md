@@ -59,14 +59,15 @@ Guidelines:
 Every `chief-of-staff` and `long-running` agent maintains its persistent memory and operating files inside `~/.gemini/antigravity/personal-hub/agents/<agent-name>/` (returned as `homeDir` on registration/discovery). Unlike per-conversation brain/scratch folders, `homeDir` survives session rotations, restarts, and handoffs.
 
 Recommended layout inside `homeDir`:
-- **`rules.md`**: Standing instructions, **user-specific preferences, custom policies, approval thresholds, pre-authorized actions**, and learned lessons for this domain. (Keep skills universal; store user-specific preferences in `homeDir/rules.md` and update them continuously as the user gives feedback.)
-- **`state.json`**: Structured domain state (tracked items, cursors, timestamps, active worker conversation IDs, schedule IDs).
-- **`notes.md`**: Running research notes, decisions, and peer discoveries.
-- **`handoff.md`**: Latest continuity snapshot so a replacement session can resume immediately.
+- **`mandate.md`**: The agent's **job, mission, and purpose**: owned domain/deliverables, success criteria, in-scope vs. out-of-scope boundaries, and reporting line.
+- **`rules.md`**: Standing operating rules, **user-specific preferences, governance constraints, approval thresholds, pre-authorized exceptions**, and learned lessons for this domain. (Keep skills universal; store user-specific preferences in `homeDir/rules.md` and update them continuously as the user gives feedback.)
+- **`state.json`**: Machine-readable current state (schedule IDs, cursors, paths, open items, active worker conversation IDs).
+- **`notes.md`**: Running log of domain learnings, decisions, and gotchas.
+- **`handoff.md`**: Latest handoff snapshot when rotating sessions via `/handoff`.
 
 Operating discipline:
-1. **Read on startup or wake**: Read `rules.md`, `state.json`, and `handoff.md` (if present) before acting.
-2. **Update after every meaningful run or rule change**: Persist new preferences to `rules.md`, updated state to `state.json`, and session context to `notes.md` / `handoff.md` instead of leaving critical state only in chat history or brain scratch directories.
+1. **Read on startup or wake**: Read `mandate.md`, `rules.md`, `state.json`, and `handoff.md` (if present) before acting.
+2. **Initialize on onboarding & keep updated**: Write your `mandate.md` during onboarding (or whenever scope changes), and after every meaningful run or rule change persist new preferences/exceptions to `rules.md`, updated state to `state.json`, and learnings/context to `notes.md` / `handoff.md` instead of leaving critical state only in chat history or brain scratch directories.
 
 ---
 
