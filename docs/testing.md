@@ -1,0 +1,106 @@
+# Personal Hub Testing & Verification Guide
+
+This guide covers automated isolated verification, live standalone browser testing, UX and agent behavioral quality checks, isolated host sidecar testing, and safe live reload procedures.
+
+---
+
+## 1. Automated Isolated E2E Suite (`npm test`)
+
+Run the zero-dependency harness against a temporary `PERSONAL_HUB_DATA_DIR` (leaves live Hub state untouched):
+
+```bash
+npm test
+# or directly:
+node scripts/test-isolated.mjs
+```
+
+What `scripts/test-isolated.mjs` verifies:
+- **Syntax**: `node --check` across all 15 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **All 13 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, and `hub_inbox` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
+- **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
+- **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
+- **Registry, Lineage & Security**: 3-tier org hierarchy enforcement (`chief-of-staff` → `long-running` → `worker`), `homeDir` containment & legacy normalization, linked `handoffHistory` cutovers, offline state fallback, macOS 104-byte socket path guard, and programmatic zero-host-string portability assertions across `skills/` and `ui/`.
+
+---
+
+## 2. Live Standalone Browser UI Verification
+
+Launch a throwaway standalone daemon with an HTTP dashboard strictly bound to `127.0.0.1`:
+
+```bash
+rm -rf /tmp/personal-hub-standalone
+PERSONAL_HUB_DATA_DIR=/tmp/personal-hub-standalone PERSONAL_HUB_ADAPTER=noop node core/daemon.mjs --http-port=3777
+```
+
+Open `http://127.0.0.1:3777` in a browser.
+
+> [!IMPORTANT]
+> **macOS 104-Byte Unix Domain Socket Path Limit**: On macOS (`darwin`), `sockaddr_un.sun_path` is capped at **104 bytes** (103 usable characters for `hub.sock`). Always use a short path such as `/tmp/personal-hub-standalone` for `PERSONAL_HUB_DATA_DIR` during standalone test runs. `core/hub.mjs` fails fast with an actionable error if `hub.sock` reaches `>= 104` bytes on macOS.
+
+### Interactive Browser Checklist
+- **Console & network cleanliness**: Zero console errors and zero `404` requests (standalone mode must **not** request `/preload.js`).
+- **Form cancellation**: Opening modals (`+ Register Agent`, `Create Schedule`, `Send Message`, `Emit Event`) and clicking `Cancel` or `✕` closes cleanly even when required fields are empty (`formnovalidate`).
+- **Agent registration & Quick-Switch**: Registering an agent updates the Quick-Switch table and Agents card list immediately.
+- **Email-style Inbox & Reader**: Sending an agent message or notification populates the two-pane Inbox list and Reader view cleanly.
+- **Store / Runtime Inspector**: Store tab displays `Adapter: noop` alongside your temporary `Data Dir` and `IPC Socket`.
+- **Responsive layout**: Verify narrow sidebar/mobile layout (`~320px`) stacks cleanly without horizontal overflow, and desktop width (`>= 760px`) renders the side-by-side Inbox list + Reader split.
+
+### Clean Shutdown
+Stop the test daemon (`Ctrl+C`) and clean up the temporary state folder so zero processes or socket files remain:
+
+```bash
+rm -rf /tmp/personal-hub-standalone
+```
+
+---
+
+## 3. Quality & Behavioral Verification
+
+Beyond automated assertions, periodically audit real-world visual UX and multi-agent protocol quality:
+
+### Visual & UX Quality
+- **Scannability**: Agent status badges (`online`, `idle`, `busy`, `stale`, `offline`), `Gen N` handoff indicators, and schedule statuses are legible at a glance.
+- **Hierarchy clarity**: Reporting lines (`chief-of-staff` → `long-running` → `worker`) and `directReports` counts stand out clearly in Quick-Switch and agent cards.
+- **Inbox ergonomics**: Messages read like a clean email client (clear sender, `kind` badge, subject, snippet preview, timestamp, and crisp action buttons).
+- **Theme spacing & contrast**: Text contrast, borders, focus rings, and padding hold up comfortably in both **dark** and **light** color schemes across standalone browsers and host Aux-Pane views.
+- **Responsive ergonomics & modal flow**: Clean transitions between `~320–390px` narrow panes and `1280px+` wide viewports; dialogs dismiss effortlessly with `Cancel`, `✕`, or `Esc`.
+
+### Agent Behavior & Protocol Quality
+- **Skill portability**: Skills in `skills/` read unambiguously to a fresh session on any MCP host (Claude Code, Codex, Gemini CLI, OpenCode, or Antigravity) with zero host-specific assumptions.
+- **3-phase `/handoff` discipline**: Live rotations complete `[handoff-ack] READY` before cutover, preserve historical stretch queryability (`handoffHistory` + `kind: "query"`), migrate active schedules atomically, and leave **zero dangling processes, listening ports, temp locks, or orphaned schedules**.
+- **Upward reporting discipline**: Completion and blocker reports sent to `chief-of-staff` stay concise, executive-ready, and low-noise (while peer-to-peer learning messages stay collaborative).
+- **Lean `homeDir` hygiene**: Every persistent agent's `homeDir` adheres strictly to the canonical layout (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`) with zero datasets, media, caches, or bulky artifacts inside `homeDir`.
+- **External Communications Gate**: Read-only web/API research remains unrestricted, while outbound writes (git pushes, PRs, emails, external posts, third-party API mutations) prepare locally and route through `chief-of-staff` for user approval.
+
+---
+
+## 4. Isolated Antigravity Instance / Sidecar Testing
+
+- **Sidecar + MCP isolation**: Override `PERSONAL_HUB_DATA_DIR=/tmp/ph-agy-test` (keep it short!) when testing `plugins/antigravity/sidecars/hub/main.mjs` or `mcp/server.mjs` so live Hub state is untouched.
+- **Dedicated `language_server` environment (macOS)**:
+  ```bash
+  /Applications/Antigravity.app/Contents/Resources/bin/language_server \
+    -gemini_dir=/tmp/agy-test-gemini \
+    -app_data_dir=antigravity \
+    -config_dir=config \
+    -standalone=true \
+    -http_server_port=0 \
+    -https_server_port=0 \
+    -lsp_port=0
+  ```
+- **Profiles & plugin validation**: Use `agentapi new-conversation --profile=<profile>` for isolated sessions, and run `agy plugin validate --strict plugins/antigravity` when the CLI is available.
+
+---
+
+## 5. Test-Before-Reload & Pre-Push Checklist
+
+Always complete this sequence **in order** before reloading a live daemon or proposing a push:
+
+1. **Automated suite**: `npm test` prints `[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED`.
+2. **PII / secret / UUID hygiene**:
+   ```bash
+   grep -rnEi "(<local-username>|<home-prefix>|<personal-project-terms>|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})" . --exclude-dir=.git --exclude-dir=node_modules
+   ```
+   Confirm `ZERO_MATCHES` across code, docs, skills, UI, and tests (tests must generate IDs via `randomUUID()`).
+3. **Graceful live reload** (after committing or finalizing tested edits): send `{ "op": "reload" }` to `/rpc` over your live `hub.sock` so state flushes atomically and exits `0` for supervisor restart.
+4. **Post-boot verification**: Confirm `bootId` rotated on `/health` / `hub_status`, wait past the 3s initial scheduler tick, and verify `agents`, `activeSchedules`, and `unreadNotifications` show zero regressions.

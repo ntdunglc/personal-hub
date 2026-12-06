@@ -112,6 +112,8 @@ node scripts/test-isolated.mjs
 
 Always pass `npm test` and PII/portability checks before reloading the live Antigravity sidecar via `{ "op": "reload" }` over `~/.gemini/antigravity/personal-hub/hub.sock`.
 
+See **[docs/testing.md](docs/testing.md)** for full step-by-step guides covering live standalone browser UI verification, the macOS 104-byte Unix socket limit, quality/behavioral checklists, isolated `language_server` testing, and pre-push verification.
+
 ## Requirements
 
 - **Node.js** >= 18 (`node` / `agy-node`)

@@ -53,6 +53,9 @@ for (const file of ALL_JS_FILES) {
 }
 console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} JS/MJS files.`);
 
+const { createHub } = await import(pathToFileURL(CORE_HUB_MJS).href);
+const { createNoopAdapter } = await import(pathToFileURL(ADAPTER_NOOP_MJS).href);
+
 const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
 const sockPath = join(tmpDir, 'hub.sock');
 const stateFile = join(tmpDir, 'state.json');
@@ -1163,6 +1166,20 @@ if (op === 'spawn') {
   } finally {
     if (symSidecar.exitCode === null) symSidecar.kill('SIGTERM');
   }
+
+  // 22. macOS 104-byte Unix domain socket path limit guard in core/hub.mjs
+  const longDir = join(tmpDir, 'nested-' + 'x'.repeat(100));
+  const longHub = createHub({ dataDir: longDir, adapter: createNoopAdapter() });
+  const sockBytes = Buffer.byteLength(longHub.getSocketPath());
+  assert.ok(sockBytes >= 104, `Expected test socket path >= 104 bytes, got ${sockBytes}`);
+  if (process.platform === 'darwin') {
+    assert.throws(
+      () => longHub.startIpcServer(),
+      /104-byte.*sockaddr_un|PERSONAL_HUB_DATA_DIR/i,
+      'startIpcServer must reject >= 104-byte socket paths on macOS with an actionable error',
+    );
+  }
+  longHub.stop({ flush: false });
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
 } finally {

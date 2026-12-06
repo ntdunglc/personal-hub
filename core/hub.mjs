@@ -1350,6 +1350,12 @@ export function createHub({
 
   function startIpcServer() {
     if (ipcServerRef) return ipcServerRef;
+    const sockBytes = Buffer.byteLength(SOCK_PATH);
+    if (process.platform === 'darwin' && sockBytes >= 104) {
+      throw new Error(
+        `IPC Unix socket path is ${sockBytes} bytes, exceeding macOS's 104-byte sockaddr_un limit: "${SOCK_PATH}". Use a shorter PERSONAL_HUB_DATA_DIR (e.g. "/tmp/personal-hub-test").`
+      );
+    }
     try {
       if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH);
     } catch {}
