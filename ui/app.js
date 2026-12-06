@@ -610,13 +610,17 @@ function normParticipant(v) {
   return s;
 }
 
-function stripSubjectPrefixes(raw) {
+function cleanDisplaySubject(raw) {
   let s = String(raw || '').trim();
   const prefixRe = /^(?:(?:re|fwd?)\s*:\s*|\[(?:done|partial|blocked|delegation|onboarding|briefing|report)\]\s*)/i;
   while (prefixRe.test(s)) {
     s = s.replace(prefixRe, '').trim();
   }
-  return s.toLowerCase();
+  return s;
+}
+
+function stripSubjectPrefixes(raw) {
+  return cleanDisplaySubject(raw).toLowerCase();
 }
 
 function getThreadGroupingKey(m, referencedThreadIds) {
@@ -662,13 +666,16 @@ function groupInboxThreads(messages) {
     const hasAnyItems = list.some((m) => Array.isArray(m.items) && m.items.length > 0);
     const hasPendingItems = list.some(hasPendingDecision);
 
+    const rawTitle = first.title || latest.title || '(No subject)';
+    const canonicalTitle = list.length > 1 ? (cleanDisplaySubject(rawTitle) || rawTitle) : rawTitle;
+
     threads.push({
       key,
       threadId,
       messages: list,
       first,
       latest,
-      title: first.title || latest.title || '(No subject)',
+      title: canonicalTitle,
       participantsLabel: participants.join(' ↔ '),
       hasUnread: list.some((m) => !m.read),
       unreadCount: list.filter((m) => !m.read).length,

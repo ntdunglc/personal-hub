@@ -1060,6 +1060,27 @@ try {
       });
       assert.equal((await batchReadRes.json()).ok, true);
 
+      const missingId = randomUUID();
+      const rethreadRes = await fetch(`${noopHttpUrl}/api/notifications/rethread`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments: [
+            {
+              id: unreadKeep.data.notification.id,
+              threadId: unresNotif.data.notification.id,
+              inReplyTo: unresNotif.data.notification.id,
+            },
+            { id: missingId, threadId: unresNotif.data.notification.id },
+          ],
+        }),
+      });
+      assert.equal(rethreadRes.status, 200);
+      const rethreadData = await rethreadRes.json();
+      assert.equal(rethreadData.ok, true);
+      assert.equal(rethreadData.updated, 1);
+      assert.deepEqual(rethreadData.missing, [missingId]);
+
       const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
       assert.equal(apiStateRes.status, 200);
       const apiState = await apiStateRes.json();
@@ -1069,7 +1090,10 @@ try {
       const savedDecision = apiState.notifications.find((n) => n.id === decisionNotif.id);
       assert.equal(savedDecision.userResponse.note, 'Ship to staging first.');
       assert.equal(apiState.notifications.find((n) => n.id === unresNotif.data.notification.id).read, true);
-      assert.equal(apiState.notifications.find((n) => n.id === unreadKeep.data.notification.id).read, false);
+      const rethreadedItem = apiState.notifications.find((n) => n.id === unreadKeep.data.notification.id);
+      assert.equal(rethreadedItem.read, false);
+      assert.equal(rethreadedItem.threadId, unresNotif.data.notification.id);
+      assert.equal(rethreadedItem.inReplyTo, unresNotif.data.notification.id);
     } finally {
       await noopMcp.close();
     }

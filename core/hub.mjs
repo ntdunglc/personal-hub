@@ -1462,6 +1462,37 @@ export function createHub({
       return { ok: true };
     },
 
+    rethreadNotifications(params = {}) {
+      const assignments = Array.isArray(params.assignments) ? params.assignments : null;
+      if (!assignments) {
+        return { ok: false, error: 'assignments array is required' };
+      }
+      const byId = new Map(state.notifications.map((n) => [n.id, n]));
+      let updated = 0;
+      const missing = [];
+      for (const entry of assignments) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id = String(entry.id || '').trim();
+        const threadId = String(entry.threadId || '').trim();
+        if (!id || !threadId) continue;
+        const notif = byId.get(id);
+        if (!notif) {
+          missing.push(id);
+          continue;
+        }
+        notif.threadId = threadId;
+        if (entry.inReplyTo !== undefined) {
+          notif.inReplyTo = String(entry.inReplyTo || '').trim();
+        }
+        updated++;
+      }
+      if (updated > 0) {
+        addLog(`Rethreaded ${updated} notification(s)${missing.length ? ` (${missing.length} missing)` : ''}`);
+        flushStateNow();
+      }
+      return { ok: true, updated, missing };
+    },
+
     reload() {
       addLog('Graceful reload requested; flushing state and exiting for supervisor restart');
       flushStateNow();
