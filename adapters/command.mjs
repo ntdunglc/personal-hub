@@ -1,0 +1,202 @@
+// Generic command runtime adapter for non-Antigravity hosts (Claude Code, Codex, Gemini CLI, custom scripts).
+// Configured via PERSONAL_HUB_CMD_SPAWN, PERSONAL_HUB_CMD_SEND, and PERSONAL_HUB_CMD_META.
+// Arguments are tokenized safely in JS and invoked with execCommand (no /bin/sh), passing context
+// both in HUB_* environment variables and optional {{PLACEHOLDER}} argv tokens.
+
+import { execCommand } from './exec.mjs';
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+/** Parse a command spec (JSON argv array or whitespace/quote-tokenized string) without shell expansion. */
+function parseCommandTemplate(spec) {
+  const raw = String(spec || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('[')) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length) return arr.map((x) => String(x));
+    } catch {}
+  }
+
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escapeNext = false;
+  for (const ch of raw) {
+    if (escapeNext) {
+      cur += ch;
+      escapeNext = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escapeNext = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens.length ? tokens : null;
+}
+
+function substituteTokens(tokens, vars) {
+  return tokens.map((tok) =>
+    tok.replace(/\{\{([A-Z0-9_]+)\}\}/g, (full, key) =>
+      Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key] ?? '') : full
+    )
+  );
+}
+
+function extractSessionId(stdout, stderr) {
+  const trimmed = String(stdout || '').trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const id = parsed?.sessionId || parsed?.conversationId || parsed?.id;
+      if (id) return String(id).trim();
+    } catch {}
+  }
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  const uuidMatch = combined.match(UUID_RE);
+  if (uuidMatch) return uuidMatch[0];
+  if (trimmed && !/\s/.test(trimmed) && trimmed.length <= 128) return trimmed;
+  return null;
+}
+
+function parseJsonOrRaw(stdout) {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) return {};
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return { raw: trimmed };
+  }
+}
+
+/** Create a shell-free command adapter configured by PERSONAL_HUB_CMD_* environment variables. */
+export function createCommandAdapter({
+  spawnCmd = process.env.PERSONAL_HUB_CMD_SPAWN,
+  sendCmd = process.env.PERSONAL_HUB_CMD_SEND,
+  metaCmd = process.env.PERSONAL_HUB_CMD_META,
+  execFn = execCommand,
+} = {}) {
+  return {
+    name: 'command',
+
+    async spawnSession(prompt, { model = 'flash', title = '', profile = '' } = {}) {
+      const tpl = parseCommandTemplate(spawnCmd ?? process.env.PERSONAL_HUB_CMD_SPAWN);
+      if (!tpl) {
+        return {
+          ok: false,
+          sessionId: null,
+          conversationId: null,
+          error: 'Command adapter spawn is not configured (set PERSONAL_HUB_CMD_SPAWN)',
+        };
+      }
+      const vars = {
+        PROMPT: String(prompt ?? ''),
+        MODEL: String(model ?? ''),
+        TITLE: String(title ?? ''),
+        PROFILE: String(profile ?? ''),
+      };
+      const [file, ...rawArgs] = substituteTokens(tpl, vars);
+      const env = {
+        ...process.env,
+        HUB_OP: 'spawn',
+        HUB_PROMPT: vars.PROMPT,
+        HUB_MODEL: vars.MODEL,
+        HUB_TITLE: vars.TITLE,
+        HUB_PROFILE: vars.PROFILE,
+      };
+      const res = await execFn(file, rawArgs, { timeoutMs: 60000, env });
+      const sessionId = extractSessionId(res.stdout, res.stderr);
+      if (!res.ok) {
+        return {
+          ok: false,
+          sessionId,
+          conversationId: sessionId,
+          error: (res.stderr || res.stdout || res.error || 'Command spawn failed').trim(),
+        };
+      }
+      return {
+        ok: true,
+        sessionId,
+        conversationId: sessionId,
+        output: res.stdout.trim(),
+      };
+    },
+
+    async sendMessage(sessionId, message, { title = '' } = {}) {
+      const tpl = parseCommandTemplate(sendCmd ?? process.env.PERSONAL_HUB_CMD_SEND);
+      if (!tpl) {
+        return {
+          ok: false,
+          error: 'Command adapter send is not configured (set PERSONAL_HUB_CMD_SEND)',
+        };
+      }
+      const sid = String(sessionId ?? '');
+      const vars = {
+        SESSION_ID: sid,
+        CONVERSATION_ID: sid,
+        MESSAGE: String(message ?? ''),
+        TITLE: String(title ?? ''),
+      };
+      const [file, ...rawArgs] = substituteTokens(tpl, vars);
+      const env = {
+        ...process.env,
+        HUB_OP: 'send',
+        HUB_SESSION_ID: sid,
+        HUB_CONVERSATION_ID: sid,
+        HUB_MESSAGE: vars.MESSAGE,
+        HUB_TITLE: vars.TITLE,
+      };
+      const res = await execFn(file, rawArgs, { timeoutMs: 45000, env });
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: (res.stderr || res.stdout || res.error || 'Command send failed').trim(),
+        };
+      }
+      return { ok: true, result: parseJsonOrRaw(res.stdout) };
+    },
+
+    async getSessionMetadata(sessionId) {
+      const tpl = parseCommandTemplate(metaCmd ?? process.env.PERSONAL_HUB_CMD_META);
+      if (!tpl) {
+        return {
+          ok: false,
+          error: 'Command adapter metadata lookup is not configured (set PERSONAL_HUB_CMD_META)',
+        };
+      }
+      const sid = String(sessionId ?? '');
+      const vars = { SESSION_ID: sid, CONVERSATION_ID: sid };
+      const [file, ...rawArgs] = substituteTokens(tpl, vars);
+      const env = {
+        ...process.env,
+        HUB_OP: 'metadata',
+        HUB_SESSION_ID: sid,
+        HUB_CONVERSATION_ID: sid,
+      };
+      const res = await execFn(file, rawArgs, { timeoutMs: 20000, env });
+      if (!res.ok) {
+        return { ok: false, error: (res.stderr || res.stdout || res.error || 'Command metadata lookup failed').trim() };
+      }
+      return { ok: true, metadata: parseJsonOrRaw(res.stdout) };
+    },
+  };
+}

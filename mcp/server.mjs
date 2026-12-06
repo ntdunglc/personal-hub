@@ -1,16 +1,28 @@
 #!/usr/bin/env node
 // Zero-dependency MCP Server (stdio JSON-RPC 2.0) for Personal Hub.
-// Connects to the always-on Personal Hub sidecar over its owner-only Unix domain socket.
+// Connects to the always-on Personal Hub daemon over its owner-only Unix domain socket.
 
 import { request as httpRequest } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { matchTopic } from '../sidecars/hub/cron.mjs';
+import { matchTopic } from '../core/cron.mjs';
 
-const DATA_DIR =
-  process.env.PERSONAL_HUB_DATA_DIR ||
-  join(homedir(), '.gemini', 'antigravity', 'personal-hub');
+function resolveDataDir() {
+  if (process.env.PERSONAL_HUB_DATA_DIR) return process.env.PERSONAL_HUB_DATA_DIR;
+  const agyDir = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
+  if (
+    existsSync(join(agyDir, 'hub.sock')) ||
+    existsSync(join(agyDir, 'state.json')) ||
+    process.env.ANTIGRAVITY_CONVERSATION_ID ||
+    process.env.ANTIGRAVITY_AGENTAPI_EXE
+  ) {
+    return agyDir;
+  }
+  return join(homedir(), '.personal-hub');
+}
+
+const DATA_DIR = resolveDataDir();
 const SOCK_PATH = join(DATA_DIR, 'hub.sock');
 const STATE_FILE = join(DATA_DIR, 'state.json');
 
@@ -18,30 +30,31 @@ const TOOLS = [
   {
     name: 'hub_status',
     description:
-      'Check if the Personal Hub always-on sidecar is running, plus counts of registered long-running agents, persistent schedules, and unread notifications.',
+      'Check if the Personal Hub daemon is running, its active runtime adapter, plus counts of registered agents, persistent schedules, and unread notifications.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'hub_register_agent',
     description:
-      'Register or heartbeat an agent conversation (chief-of-staff, long-running, or worker) in Personal Hub so other agents and the user can discover its capabilities, reporting hierarchy, and message it.',
+      'Register or heartbeat an agent session (chief-of-staff, long-running, or worker) in Personal Hub so other agents and the user can discover its capabilities, reporting hierarchy, and message it.',
     inputSchema: {
       type: 'object',
       required: ['name'],
       properties: {
         name: { type: 'string', description: 'Short unique agent name (e.g. "chief-of-staff", "daily-digest", "ops-monitor").' },
-        conversationId: { type: 'string', description: 'Agent conversation UUID so others and schedules can wake it via send-message. Auto-populated from ANTIGRAVITY_CONVERSATION_ID if omitted.' },
+        sessionId: { type: 'string', description: 'Agent session ID (alias for conversationId). Auto-populated from host environment if omitted.' },
+        conversationId: { type: 'string', description: 'Agent session/conversation UUID so others and schedules can wake it. Auto-populated from host environment if omitted.' },
         agentType: { type: 'string', enum: ['chief-of-staff', 'long-running', 'worker'], description: 'Agent hierarchy/lifecycle type (default: "long-running"; preserved on heartbeat updates).' },
-        reportsTo: { type: 'string', description: 'Registered agent name or conversationId of this agent\'s manager (default: ""; preserved on heartbeat updates).' },
-        capabilities: { type: 'array', items: { type: 'string' }, description: 'Concrete tasks/skills other agents can delegate to this agent (e.g. ["code-review", "deploy", "research"]).' },
-        projectId: { type: 'string', description: 'Antigravity project UUID for project-scoped discovery. Auto-populated from ANTIGRAVITY_PROJECT_ID if omitted.' },
+        reportsTo: { type: 'string', description: 'Registered agent name or sessionId/conversationId of this agent\'s manager (default: ""; preserved on heartbeat updates).' },
+        capabilities: { type: 'array', items: { type: 'string' }, description: 'Concrete tasks/skills peers can delegate to this agent (e.g. ["code-review", "deploy", "research"]).' },
+        projectId: { type: 'string', description: 'Project identifier for project-scoped discovery. Auto-populated from host environment if omitted.' },
         discoverable: { type: 'boolean', description: 'Whether this agent appears in default peer discovery queries (default: true).' },
         role: { type: 'string', description: 'Short role label (e.g. "Chief of Staff", "Daily Digest", "PR Reviewer").' },
         description: { type: 'string', description: 'What this agent owns or can help peers with.' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Discovery tags (e.g. ["digest", "web", "monitor"]).' },
         subscriptions: { type: 'array', items: { type: 'string' }, description: 'Event topic patterns to wake up on (supports * wildcards, e.g. ["build.failed", "deploy.*"]).' },
         workspace: { type: 'string', description: 'Workspace directory path this agent operates in.' },
-        homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to ~/.gemini/antigravity/personal-hub/agents/<name> for chief-of-staff and long-running agents; empty for workers unless provided).' },
+        homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to <DATA_DIR>/agents/<name> for chief-of-staff and long-running agents; empty for workers unless provided).' },
         status: { type: 'string', enum: ['online', 'idle', 'busy', 'offline'], description: 'Current availability state (default: "online").' },
         ttlMinutes: { type: 'number', description: 'Minutes without heartbeat before marked stale (default: 120).' },
         metadata: { type: 'object', description: 'Optional structured JSON metadata object stored alongside the agent record.' },
@@ -49,12 +62,33 @@ const TOOLS = [
     },
   },
   {
+    name: 'hub_spawn_session',
+    description:
+      'Spawn a new standalone agent session via the active Personal Hub runtime adapter, optionally pre-registering it in the hub registry.',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        prompt: { type: 'string', description: 'Initial task brief or prompt for the new standalone session.' },
+        title: { type: 'string', description: 'Optional human-readable title for the spawned session.' },
+        model: { type: 'string', description: 'Optional model identifier/tier (default: "flash").' },
+        profile: { type: 'string', description: 'Optional runtime profile name.' },
+        from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
+        registerAs: {
+          type: 'object',
+          description: 'Optional registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }) to pre-register the spawned session immediately.',
+        },
+      },
+    },
+  },
+  {
     name: 'hub_unregister_agent',
-    description: 'Remove a registered agent from Personal Hub by name or conversationId.',
+    description: 'Remove a registered agent from Personal Hub by name, sessionId, or conversationId.',
     inputSchema: {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Registered agent name.' },
+        sessionId: { type: 'string', description: 'Registered agent sessionId (alias for conversationId).' },
         conversationId: { type: 'string', description: 'Registered agent conversationId.' },
       },
     },
@@ -67,43 +101,45 @@ const TOOLS = [
       type: 'object',
       properties: {
         agentType: { type: 'string', enum: ['chief-of-staff', 'long-running', 'worker'], description: 'Filter by exact agentType.' },
-        reportsTo: { type: 'string', description: 'Filter to agents reporting to this manager (matches manager name, slug, or conversationId).' },
+        reportsTo: { type: 'string', description: 'Filter to agents reporting to this manager (matches manager name, slug, sessionId, or conversationId).' },
         capability: { type: 'string', description: 'Filter by capability (case-insensitive substring or exact match in capabilities).' },
         workspace: { type: 'string', description: 'Filter by workspace directory path (exact or normalized match).' },
-        projectId: { type: 'string', description: 'Filter by exact Antigravity project UUID.' },
+        projectId: { type: 'string', description: 'Filter by exact project identifier.' },
         includeHidden: { type: 'boolean', description: 'Include agents where discoverable=false (default: false).' },
         tag: { type: 'string', description: 'Filter by exact tag.' },
         status: { type: 'string', description: 'Filter by effective status (online, idle, busy, stale, offline).' },
         subscription: { type: 'string', description: 'Filter to agents whose subscriptions match this topic.' },
-        query: { type: 'string', description: 'Free-text search across name, agentType, reportsTo, role, description, capabilities, tags, subscriptions, workspace, and projectId.' },
+        query: { type: 'string', description: 'Free-text search across name, agentType, reportsTo, role, description, capabilities, tags, subscriptions, workspace, projectId, and previousConversationId.' },
       },
     },
   },
   {
     name: 'hub_handoff_agent',
     description:
-      'Atomically cut over a registered agent to a new standalone conversationId, append the retiring stretch to handoffHistory (linked list), and migrate matching schedules.',
+      'Atomically cut over a registered agent to a new standalone session, append the retiring stretch to handoffHistory (linked list), and migrate matching schedules.',
     inputSchema: {
       type: 'object',
-      required: ['name', 'newConversationId'],
+      required: ['name'],
       properties: {
         name: { type: 'string', description: 'Registered agent slug being handed off.' },
-        newConversationId: { type: 'string', description: 'Replacement standalone session conversation UUID.' },
-        oldConversationId: { type: 'string', description: 'Optional expected current conversation UUID to guard against stale/raced cutovers.' },
-        reason: { type: 'string', description: 'Short handoff reason (e.g. "context-rotation", "subagent-migration", "manual").' },
+        newSessionId: { type: 'string', description: 'Replacement standalone session ID (alias for newConversationId).' },
+        newConversationId: { type: 'string', description: 'Replacement standalone session conversation/session ID.' },
+        oldSessionId: { type: 'string', description: 'Optional expected current session ID (alias for oldConversationId).' },
+        oldConversationId: { type: 'string', description: 'Optional expected current session/conversation ID to guard against stale/raced cutovers.' },
+        reason: { type: 'string', description: 'Short handoff reason (e.g. "context-rotation", "migration", "manual").' },
         summary: { type: 'string', description: 'Concise summary of what happened during the retiring stretch.' },
-        migrateSchedules: { type: 'boolean', description: 'Automatically update matching schedules to point to newConversationId (default: true).' },
+        migrateSchedules: { type: 'boolean', description: 'Automatically update matching schedules to point to the new session ID (default: true).' },
       },
     },
   },
   {
     name: 'hub_send_to_agent',
-    description: 'Send a message to wake up another registered agent by its friendly name or conversationId (delivers via agentapi send-message and logs in Hub).',
+    description: 'Send a message to wake up another registered agent by its friendly name, sessionId, or conversationId via the active runtime adapter and log it in Hub.',
     inputSchema: {
       type: 'object',
       required: ['target', 'message'],
       properties: {
-        target: { type: 'string', description: 'Target agent name (from hub_discover_agents) or conversation UUID.' },
+        target: { type: 'string', description: 'Target agent name (from hub_discover_agents), sessionId, or conversation UUID.' },
         message: { type: 'string', description: 'Message content / task handoff / report / notification.' },
         from: { type: 'string', description: 'Sender agent name.' },
         title: { type: 'string', description: 'Short message subject line.' },
@@ -114,7 +150,7 @@ const TOOLS = [
   },
   {
     name: 'hub_notify_user',
-    description: 'Send a native macOS Notification Center banner to the user and log it in the Personal Hub Notification Inbox.',
+    description: 'Send a user notification (native macOS Notification Center banner on darwin) and log it in the Personal Hub Notification Inbox.',
     inputSchema: {
       type: 'object',
       required: ['message'],
@@ -122,15 +158,15 @@ const TOOLS = [
         title: { type: 'string', description: 'Notification title (default: "Personal Hub").' },
         subtitle: { type: 'string', description: 'Optional subtitle.' },
         message: { type: 'string', description: 'Notification body text.' },
-        sound: { type: 'string', description: 'macOS system sound (Glass, Ping, Pop, Hero, Submarine, Tink, or "" for silent). Default: Glass.' },
+        sound: { type: 'string', description: 'System notification sound (Glass, Ping, Pop, Hero, Submarine, Tink, or "" for silent). Default: Glass.' },
         from: { type: 'string', description: 'Sender agent name.' },
-        macos: { type: 'boolean', description: 'Whether to display a native macOS banner (default: true).' },
+        macos: { type: 'boolean', description: 'Whether to display a native OS banner on macOS (default: true).' },
       },
     },
   },
   {
     name: 'hub_emit_event',
-    description: 'Publish a named event/notification topic. Automatically wakes all registered agents subscribed to matching topic patterns, fires matching event-triggered schedules, and optionally sends a macOS banner.',
+    description: 'Publish a named event/notification topic. Automatically wakes all registered agents subscribed to matching topic patterns, fires matching event-triggered schedules, and optionally notifies the user.',
     inputSchema: {
       type: 'object',
       required: ['topic'],
@@ -140,14 +176,14 @@ const TOOLS = [
         message: { type: 'string', description: 'Human-readable summary.' },
         from: { type: 'string', description: 'Publishing agent or source name.' },
         payload: { type: 'object', description: 'Optional structured JSON payload.' },
-        notifyUser: { type: 'boolean', description: 'Also send a native macOS notification banner to the user (default: false).' },
-        sound: { type: 'string', description: 'macOS sound when notifyUser is true.' },
+        notifyUser: { type: 'boolean', description: 'Also send a native user notification banner when supported (default: false).' },
+        sound: { type: 'string', description: 'System sound when notifyUser is true.' },
       },
     },
   },
   {
     name: 'hub_schedule_create',
-    description: 'Create a persistent schedule in Personal Hub that survives restarts & reboots. Supports cron expressions, one-shot ISO timestamps, or event-topic triggers; can wake an existing agent, spawn a new conversation, or notify the user.',
+    description: 'Create a persistent schedule in Personal Hub that survives restarts & reboots. Supports cron expressions, one-shot ISO timestamps, or event-topic triggers; can wake an existing agent, spawn a new session, or notify the user.',
     inputSchema: {
       type: 'object',
       required: ['name', 'triggerType', 'action', 'prompt'],
@@ -160,10 +196,11 @@ const TOOLS = [
         eventTopic: { type: 'string', description: 'Event topic pattern (required if triggerType="event", supports * wildcards).' },
         action: { type: 'string', enum: ['wake_agent', 'new_conversation', 'notify_user'], description: 'Action to execute when triggered.' },
         targetAgent: { type: 'string', description: 'Registered agent name to wake (for action="wake_agent").' },
-        conversationId: { type: 'string', description: 'Direct conversation UUID to wake (for action="wake_agent").' },
-        fallbackNewConversation: { type: 'boolean', description: 'If wake_agent fails, spawn a fresh conversation instead (default: true).' },
-        model: { type: 'string', description: 'Model tier/ID when spawning a new conversation (default: "flash").' },
-        title: { type: 'string', description: 'Title for the notification, message, or spawned conversation.' },
+        sessionId: { type: 'string', description: 'Direct session ID to wake (alias for conversationId).' },
+        conversationId: { type: 'string', description: 'Direct session/conversation UUID to wake (for action="wake_agent").' },
+        fallbackNewConversation: { type: 'boolean', description: 'If wake_agent fails, spawn a fresh session instead (default: true).' },
+        model: { type: 'string', description: 'Model tier/ID when spawning a new session (default: "flash").' },
+        title: { type: 'string', description: 'Title for the notification, message, or spawned session.' },
         prompt: { type: 'string', description: 'Prompt or notification body delivered when triggered.' },
         maxRuns: { type: 'number', description: 'Auto-disable after N runs (defaults to 1 for triggerType="once").' },
         catchUp: { type: 'boolean', description: 'For cron and one-shot schedules, fire once on next boot/wake if missed while asleep (coalesces multiple missed cron runs; default: true).' },
@@ -190,7 +227,7 @@ const TOOLS = [
   },
   {
     name: 'hub_inbox',
-    description: 'Read recent notifications, emitted events, schedule executions, and agent-to-agent messages from the Personal Hub inbox.',
+    description: 'Read recent notifications, emitted events, schedule executions, spawns, and agent-to-agent messages from the Personal Hub inbox.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -204,6 +241,7 @@ const TOOLS = [
 const TOOL_TO_OP = {
   hub_status: 'status',
   hub_register_agent: 'registerAgent',
+  hub_spawn_session: 'spawnSession',
   hub_handoff_agent: 'handoffAgent',
   hub_unregister_agent: 'unregisterAgent',
   hub_discover_agents: 'discoverAgents',
@@ -236,7 +274,7 @@ function callHubDaemon(op, params = {}) {
         res.on('end', () => {
           try {
             resolve(JSON.parse(data || '{}'));
-          } catch (e) {
+          } catch {
             reject(new Error(`Invalid JSON from hub daemon: ${data.slice(0, 200)}`));
           }
         });
@@ -306,6 +344,7 @@ function enrichOfflineAgents(agentsObj) {
     directReports.sort();
     return {
       ...a,
+      sessionId: a.conversationId || '',
       agentType: a.agentType || 'long-running',
       reportsTo: a.reportsTo || '',
       homeDir: a.homeDir || '',
@@ -329,7 +368,7 @@ function offlineFallback(toolName, args = {}) {
     try { snapshot = JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch {}
   }
   const hint =
-    'Personal Hub sidecar is not currently running. Enable the Personal Hub plugin/sidecar in Antigravity Customizations (customization://personal-hub) or Automations Dashboard (sidecar://dashboard).';
+    'Personal Hub daemon is not currently running. Start the standalone daemon (e.g. "node core/daemon.mjs") or enable the Personal Hub plugin/sidecar in your host.';
 
   if (toolName === 'hub_status') {
     return {
@@ -436,7 +475,6 @@ async function handleRequest(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
 
-  // Notifications have no id
   if (id === undefined || id === null) {
     return;
   }
@@ -449,7 +487,7 @@ async function handleRequest(msg) {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'personal_hub_mcp', version: '1.0.0' },
+          serverInfo: { name: 'personal_hub_mcp', version: '2.0.0' },
         },
       });
       return;
@@ -476,11 +514,13 @@ async function handleRequest(msg) {
       }
       const callArgs = { ...args };
       if (toolName === 'hub_register_agent') {
-        if (!String(callArgs.conversationId || '').trim() && process.env.ANTIGRAVITY_CONVERSATION_ID) {
-          callArgs.conversationId = process.env.ANTIGRAVITY_CONVERSATION_ID;
+        const envSessionId = process.env.PERSONAL_HUB_SESSION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID;
+        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || process.env.ANTIGRAVITY_PROJECT_ID;
+        if (!String(callArgs.conversationId || callArgs.sessionId || '').trim() && envSessionId) {
+          callArgs.conversationId = envSessionId;
         }
-        if (!String(callArgs.projectId || '').trim() && process.env.ANTIGRAVITY_PROJECT_ID) {
-          callArgs.projectId = process.env.ANTIGRAVITY_PROJECT_ID;
+        if (!String(callArgs.projectId || '').trim() && envProjectId) {
+          callArgs.projectId = envProjectId;
         }
       }
       let out;
@@ -499,17 +539,9 @@ async function handleRequest(msg) {
       });
       return;
     }
-    send({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    });
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
   } catch (err) {
-    send({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32603, message: String(err?.message || err) },
-    });
+    send({ jsonrpc: '2.0', id, error: { code: -32603, message: String(err?.message || err) } });
   }
 }
 
@@ -518,22 +550,17 @@ process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buffer += chunk;
   while (true) {
-    // Support Content-Length framing if used by any MCP client
-    const clMatch = buffer.match(/^Content-Length:\s*(\d+)\r?\n\r?\n/i);
-    if (clMatch) {
-      const len = Number(clMatch[1]);
-      const headerLen = clMatch[0].length;
-      if (Buffer.byteLength(buffer.slice(headerLen), 'utf8') < len) break;
-      const body = Buffer.from(buffer.slice(headerLen), 'utf8').subarray(0, len).toString('utf8');
-      buffer = Buffer.from(buffer.slice(headerLen), 'utf8').subarray(len).toString('utf8');
-      try { handleRequest(JSON.parse(body)); } catch {}
-      continue;
-    }
     const nl = buffer.indexOf('\n');
     if (nl === -1) break;
     const line = buffer.slice(0, nl).trim();
     buffer = buffer.slice(nl + 1);
     if (!line) continue;
-    try { handleRequest(JSON.parse(line)); } catch {}
+    try {
+      const msg = JSON.parse(line);
+      handleRequest(msg);
+    } catch {
+      // Ignore malformed lines
+    }
   }
 });
+process.stdin.resume();

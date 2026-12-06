@@ -1,12 +1,12 @@
 {
   "name": "personal-hub",
   "displayName": "Personal Hub",
-  "version": "1.0.0",
-  "description": "Always-on personal agent hub: persistent cron & event-triggered wake-ups, macOS & agent-to-agent notifications, and long-running agent registration & peer discovery.",
+  "version": "2.0.0",
+  "description": "Always-on runtime-agnostic personal agent hub with a thin Antigravity Aux-Pane sidecar: persistent cron & event wake-ups, macOS & agent-to-agent notifications, hub_spawn_session, linked hub_handoff_agent rotation, 3-tier agent registry, and 5 portable skills.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Register this conversation in Personal Hub and discover other active agents",
+    "Register this session in Personal Hub and discover other active agents",
     "Schedule a persistent cron wake-up in Personal Hub that survives restarts",
-    "Send a macOS notification and inspect the Personal Hub inbox"
+    "Spawn a standalone worker session with hub_spawn_session and inspect the Personal Hub inbox"
   ]
 }

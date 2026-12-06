@@ -13,16 +13,41 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CORE_CRON_MJS = join(ROOT, 'core', 'cron.mjs');
+const CORE_HUB_MJS = join(ROOT, 'core', 'hub.mjs');
+const DAEMON_MJS = join(ROOT, 'core', 'daemon.mjs');
+const ADAPTER_EXEC_MJS = join(ROOT, 'adapters', 'exec.mjs');
+const ADAPTER_AGY_MJS = join(ROOT, 'adapters', 'antigravity.mjs');
+const ADAPTER_CMD_MJS = join(ROOT, 'adapters', 'command.mjs');
+const ADAPTER_NOOP_MJS = join(ROOT, 'adapters', 'noop.mjs');
+const ADAPTER_INDEX_MJS = join(ROOT, 'adapters', 'index.mjs');
 const MAIN_MJS = join(ROOT, 'sidecars', 'hub', 'main.mjs');
 const APP_JS = join(ROOT, 'sidecars', 'hub', 'app.js');
 const CRON_MJS = join(ROOT, 'sidecars', 'hub', 'cron.mjs');
 const MCP_MJS = join(ROOT, 'mcp', 'server.mjs');
+const SELF_TEST_MJS = join(ROOT, 'scripts', 'test-isolated.mjs');
 
-// 1. Syntax verification
-for (const file of [MAIN_MJS, APP_JS, CRON_MJS, MCP_MJS]) {
+const ALL_JS_FILES = [
+  CORE_CRON_MJS,
+  CORE_HUB_MJS,
+  DAEMON_MJS,
+  ADAPTER_EXEC_MJS,
+  ADAPTER_AGY_MJS,
+  ADAPTER_CMD_MJS,
+  ADAPTER_NOOP_MJS,
+  ADAPTER_INDEX_MJS,
+  MAIN_MJS,
+  APP_JS,
+  CRON_MJS,
+  MCP_MJS,
+  SELF_TEST_MJS,
+];
+
+// 1. Syntax verification across core/, adapters/, mcp/, sidecars/hub/, scripts/
+for (const file of ALL_JS_FILES) {
   execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 }
-console.log('[test-isolated] Syntax check passed for all 4 JS/MJS files.');
+console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} JS/MJS files.`);
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
 const sockPath = join(tmpDir, 'hub.sock');
@@ -62,6 +87,7 @@ const mockAgentApi = join(tmpDir, 'mock-agentapi.mjs');
 writeFileSync(
   mockAgentApi,
   `#!${process.execPath}
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(agentApiLog)}, JSON.stringify(args) + '\\n');
@@ -69,17 +95,21 @@ if (existsSync(${JSON.stringify(failFlagPath)})) {
   process.stderr.write('Simulated transient agentapi failure\\n');
   process.exit(1);
 }
-process.stdout.write(JSON.stringify({ sendMessage: { ok: true, args } }));
+if (args.includes('new-conversation')) {
+  process.stdout.write(randomUUID() + '\\n');
+} else {
+  process.stdout.write(JSON.stringify({ sendMessage: { ok: true, args } }));
+}
 `
 );
 chmodSync(mockAgentApi, 0o755);
 
-function rpc(op, params = {}) {
+function rpcOnSocket(targetSock, op, params = {}) {
   return new Promise((resolvePromise, reject) => {
     const payload = JSON.stringify({ op, params });
     const req = httpRequest(
       {
-        socketPath: sockPath,
+        socketPath: targetSock,
         path: '/rpc',
         method: 'POST',
         headers: {
@@ -99,11 +129,15 @@ function rpc(op, params = {}) {
   });
 }
 
-function createMcpClient(envOverrides = {}) {
+function rpc(op, params = {}) {
+  return rpcOnSocket(sockPath, op, params);
+}
+
+function createMcpClient(envOverrides = {}, dataDirOverride = tmpDir) {
   const child = spawn(process.execPath, [MCP_MJS], {
     env: {
       ...process.env,
-      PERSONAL_HUB_DATA_DIR: tmpDir,
+      PERSONAL_HUB_DATA_DIR: dataDirOverride,
       ...envOverrides,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -203,16 +237,22 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 12, 'Expected 12 MCP tools');
+  assert.equal(tools.length, 13, 'Expected 13 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
+  assert.ok(regSchema?.properties?.sessionId, 'hub_register_agent schema must expose sessionId alias');
+  const spawnSchema = tools.find((t) => t.name === 'hub_spawn_session')?.inputSchema;
+  assert.ok(spawnSchema?.properties?.prompt, 'hub_spawn_session schema must exist');
+  assert.ok(spawnSchema?.properties?.registerAs, 'hub_spawn_session schema must expose registerAs');
   const handoffSchema = tools.find((t) => t.name === 'hub_handoff_agent')?.inputSchema;
   assert.ok(handoffSchema?.properties?.newConversationId, 'hub_handoff_agent schema must exist');
+  assert.ok(handoffSchema?.properties?.newSessionId, 'hub_handoff_agent schema must expose newSessionId alias');
 
   // 4. Verify clean defaultState via hub_status
   const st = await mcp.callTool('hub_status');
   assert.equal(st.data.ok, true);
+  assert.equal(st.data.adapter, 'antigravity');
   assert.equal(st.data.counts.schedules, 0, 'defaultState schedules must be empty');
   assert.equal(st.data.counts.agents, 0);
 
@@ -740,6 +780,23 @@ try {
   assert.equal(msgQueryPrev.data.kind, 'query');
   assert.equal(msgQueryPrev.data.topic, 'agent.query');
 
+  const spawnedAgy = await mcp.callTool('hub_spawn_session', {
+    prompt: 'Verify AGY adapter spawnSession via hub_spawn_session',
+    title: 'AGY Spawned Worker',
+    model: 'flash',
+    from: 'chief-of-staff',
+    registerAs: {
+      name: 'agy-spawned-worker',
+      agentType: 'worker',
+      reportsTo: 'ops-lead',
+      role: 'Spawned Worker',
+    },
+  });
+  assert.equal(spawnedAgy.data.ok, true);
+  assert.equal(spawnedAgy.data.adapter, 'antigravity');
+  assert.ok(spawnedAgy.data.sessionId);
+  assert.equal(spawnedAgy.data.registeredAgent?.name, 'agy-spawned-worker');
+
   // 17. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
   const exitPromise = new Promise((resolvePromise) => {
     sidecar.once('exit', (code) => resolvePromise(code));
@@ -768,6 +825,233 @@ try {
   assert.ok(offDiscover.data.agents[0].previousConversationId);
 
   await mcp.close();
+  mcp = null;
+
+  // 18. Standalone core/daemon.mjs E2E (zero sidecar_sdk) with NOOP adapter & generic sessionId aliases
+  const noopDir = join(tmpDir, 'standalone-noop');
+  const noopSock = join(noopDir, 'hub.sock');
+  const noopDaemon = spawn(process.execPath, [DAEMON_MJS, `--data-dir=${noopDir}`, '--adapter=noop'], {
+    env: {
+      ...process.env,
+      PERSONAL_HUB_DATA_DIR: noopDir,
+      PERSONAL_HUB_ADAPTER: 'noop',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    for (let i = 0; i < 60 && !existsSync(noopSock); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(existsSync(noopSock), 'Standalone noop daemon hub.sock did not appear');
+
+    const genericSessId = randomUUID();
+    const genericProjId = randomUUID();
+    const noopMcp = createMcpClient(
+      { PERSONAL_HUB_SESSION_ID: genericSessId, PERSONAL_HUB_PROJECT_ID: genericProjId },
+      noopDir,
+    );
+    try {
+      const noopStatus = await noopMcp.callTool('hub_status');
+      assert.equal(noopStatus.data.ok, true);
+      assert.equal(noopStatus.data.adapter, 'noop');
+
+      const regGeneric = await noopMcp.callTool('hub_register_agent', {
+        name: 'claude-lead',
+        agentType: 'long-running',
+        role: 'Generic Domain Lead',
+      });
+      assert.equal(regGeneric.data.ok, true);
+      assert.equal(regGeneric.data.agent.sessionId, genericSessId);
+      assert.equal(regGeneric.data.agent.conversationId, genericSessId);
+      assert.equal(regGeneric.data.agent.projectId, genericProjId);
+
+      const spawnedNoop = await noopMcp.callTool('hub_spawn_session', {
+        prompt: 'Verify noop session spawning and pre-registration',
+        title: 'Noop Worker',
+        from: 'claude-lead',
+        registerAs: {
+          name: 'noop-worker',
+          agentType: 'worker',
+          reportsTo: 'claude-lead',
+          role: 'Noop Worker',
+        },
+      });
+      assert.equal(spawnedNoop.data.ok, true);
+      assert.equal(spawnedNoop.data.adapter, 'noop');
+      assert.ok(spawnedNoop.data.sessionId);
+      assert.equal(spawnedNoop.data.registeredAgent?.name, 'noop-worker');
+      assert.equal(spawnedNoop.data.registeredAgent?.reportsTo, 'claude-lead');
+
+      const noopInbox = await noopMcp.callTool('hub_inbox', { limit: 10 });
+      assert.ok(noopInbox.data.items.some((n) => n.kind === 'agent_spawn' && n.topic === 'agent.spawn'));
+
+      const rotatedNoopId = randomUUID();
+      const handoffAlias = await noopMcp.callTool('hub_handoff_agent', {
+        name: 'claude-lead',
+        oldSessionId: genericSessId,
+        newSessionId: rotatedNoopId,
+        reason: 'sessionId-alias-check',
+        summary: 'Validated sessionId aliases end-to-end.',
+      });
+      assert.equal(handoffAlias.data.ok, true);
+      assert.equal(handoffAlias.data.sessionId, rotatedNoopId);
+      assert.equal(handoffAlias.data.agent.generation, 2);
+    } finally {
+      await noopMcp.close();
+    }
+  } finally {
+    if (noopDaemon.exitCode === null) noopDaemon.kill('SIGTERM');
+  }
+
+  // 19. Standalone core/daemon.mjs E2E with COMMAND adapter: shell-injection safety, spawnSession, catchUp & retry
+  const cmdDir = join(tmpDir, 'standalone-cmd');
+  const cmdSock = join(cmdDir, 'hub.sock');
+  const cmdLog = join(tmpDir, 'cmd-calls.jsonl');
+  const cmdFailFlag = join(tmpDir, 'cmd-fail.flag');
+  const pwnedProbe = join(tmpDir, 'should-not-exist-pwned');
+  const cmdScript = join(tmpDir, 'mock-cmd-runner.mjs');
+  writeFileSync(
+    cmdScript,
+    `#!${process.execPath}
+import { appendFileSync, existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+const op = process.env.HUB_OP;
+appendFileSync(${JSON.stringify(cmdLog)}, JSON.stringify({
+  op,
+  argv: process.argv.slice(2),
+  sessionId: process.env.HUB_SESSION_ID || '',
+  title: process.env.HUB_TITLE || '',
+  model: process.env.HUB_MODEL || '',
+  prompt: process.env.HUB_PROMPT || '',
+  message: process.env.HUB_MESSAGE || '',
+}) + '\\n');
+if (existsSync(${JSON.stringify(cmdFailFlag)})) {
+  process.stderr.write('Simulated transient command adapter failure\\n');
+  process.exit(1);
+}
+if (op === 'spawn') {
+  const sid = randomUUID();
+  process.stdout.write(JSON.stringify({ sessionId: sid }));
+} else if (op === 'metadata') {
+  process.stdout.write(JSON.stringify({ ok: true, adapter: 'command', sessionId: process.env.HUB_SESSION_ID }));
+} else {
+  process.stdout.write(JSON.stringify({ delivered: true, sessionId: process.env.HUB_SESSION_ID }));
+}
+`,
+  );
+  chmodSync(cmdScript, 0o755);
+
+  const cmdDaemon = spawn(process.execPath, [DAEMON_MJS, `--data-dir=${cmdDir}`, '--adapter=command'], {
+    env: {
+      ...process.env,
+      PERSONAL_HUB_DATA_DIR: cmdDir,
+      PERSONAL_HUB_ADAPTER: 'command',
+      PERSONAL_HUB_CMD_SPAWN: JSON.stringify([cmdScript, 'spawn', '{{TITLE}}', '{{MODEL}}']),
+      PERSONAL_HUB_CMD_SEND: JSON.stringify([cmdScript, 'send', '{{SESSION_ID}}']),
+      PERSONAL_HUB_CMD_META: JSON.stringify([cmdScript, 'meta', '{{SESSION_ID}}']),
+      PERSONAL_HUB_RETRY_DELAYS_MS: '0,0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    for (let i = 0; i < 60 && !existsSync(cmdSock); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(existsSync(cmdSock), 'Standalone command daemon hub.sock did not appear');
+
+    const cmdMcp = createMcpClient({}, cmdDir);
+    try {
+      const cmdStatus = await cmdMcp.callTool('hub_status');
+      assert.equal(cmdStatus.data.ok, true);
+      assert.equal(cmdStatus.data.adapter, 'command');
+
+      // Shell metacharacters inside prompt must NOT be interpreted by /bin/sh
+      const trickyPrompt = `$(touch ${pwnedProbe}) && \`echo pwned\`; echo 'safe'`;
+      const cmdSpawn = await cmdMcp.callTool('hub_spawn_session', {
+        prompt: trickyPrompt,
+        title: 'Cmd Worker $(uname)',
+        model: 'sonnet',
+        from: 'test-runner',
+        registerAs: {
+          name: 'cmd-worker',
+          agentType: 'worker',
+          role: 'Command Adapter Worker',
+        },
+      });
+      assert.equal(cmdSpawn.data.ok, true);
+      assert.equal(cmdSpawn.data.adapter, 'command');
+      assert.ok(cmdSpawn.data.sessionId);
+      assert.ok(!existsSync(pwnedProbe), 'Shell injection must never occur in command adapter');
+
+      const cmdMeta = await rpcOnSocket(cmdSock, 'inspectAgentMetadata', { sessionId: cmdSpawn.data.sessionId });
+      assert.equal(cmdMeta.ok, true);
+      assert.equal(cmdMeta.metadata.adapter, 'command');
+
+      // Create due one-shot catchUp schedule + cron schedule and exercise wake-retry on command adapter
+      const cmdOnce = await cmdMcp.callTool('hub_schedule_create', {
+        name: 'Command Adapter CatchUp Once',
+        triggerType: 'once',
+        runAt: new Date(Date.now() - 60000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'cmd-worker',
+        prompt: 'Verify standalone catch-up and retry.',
+        fallbackNewConversation: false,
+      });
+      assert.equal(cmdOnce.data.ok, true);
+
+      const cmdCron = await cmdMcp.callTool('hub_schedule_create', {
+        name: 'Command Adapter Cron',
+        triggerType: 'cron',
+        cron: '* * * * *',
+        action: 'wake_agent',
+        targetAgent: 'cmd-worker',
+        prompt: 'Verify standalone cron trigger.',
+        fallbackNewConversation: false,
+      });
+      assert.equal(cmdCron.data.ok, true);
+
+      writeFileSync(cmdFailFlag, 'fail-once');
+      await rpcOnSocket(cmdSock, 'tick');
+      let cmdList = await cmdMcp.callTool('hub_schedule_list');
+      let cmdSched = cmdList.data.schedules.find((s) => s.id === cmdOnce.data.schedule.id);
+      let cmdCronSched = cmdList.data.schedules.find((s) => s.id === cmdCron.data.schedule.id);
+      assert.equal(cmdSched.lastStatus, 'retrying');
+      assert.equal(cmdSched.retryCount, 1);
+      assert.equal(cmdCronSched.lastStatus, 'retrying');
+      assert.equal(cmdCronSched.retryCount, 1);
+
+      rmSync(cmdFailFlag, { force: true });
+      await new Promise((r) => setTimeout(r, 20));
+      await rpcOnSocket(cmdSock, 'tick');
+      cmdList = await cmdMcp.callTool('hub_schedule_list');
+      cmdSched = cmdList.data.schedules.find((s) => s.id === cmdOnce.data.schedule.id);
+      cmdCronSched = cmdList.data.schedules.find((s) => s.id === cmdCron.data.schedule.id);
+      assert.equal(cmdSched.lastStatus, 'ok');
+      assert.equal(cmdSched.runCount, 1);
+      assert.equal(cmdCronSched.lastStatus, 'ok');
+      assert.equal(cmdCronSched.runCount, 1);
+
+      const recordedLines = readFileSync(cmdLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      const spawnRec = recordedLines.find((r) => r.op === 'spawn');
+      assert.equal(spawnRec.prompt, trickyPrompt);
+      assert.deepEqual(spawnRec.argv, ['spawn', 'Cmd Worker $(uname)', 'sonnet']);
+    } finally {
+      await cmdMcp.close();
+    }
+  } finally {
+    if (cmdDaemon.exitCode === null) cmdDaemon.kill('SIGTERM');
+  }
+
+  // 20. Skill portability check: zero host-specific references across all 5 skills
+  const forbiddenSkillRe = /(antigravity|AGY|agentapi|sidecar:\/\/|invoke_subagent|GEMINI\.md|ANTIGRAVITY_|personal-hub_personal_hub_mcp|user_information|brain\/)/i;
+  for (const skillName of ['personal-hub', 'chief-of-staff', 'long-running-agent', 'agent-home', 'handoff']) {
+    const skillPath = join(ROOT, 'skills', skillName, 'SKILL.md');
+    const content = readFileSync(skillPath, 'utf8');
+    const match = content.match(forbiddenSkillRe);
+    assert.equal(match, null, `Skill ${skillName}/SKILL.md contains host-specific string: ${match?.[0]}`);
+  }
+  console.log('[test-isolated] Portability verified for all 5 skills.');
+
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
 } finally {
   if (mcp) await mcp.close().catch(() => {});

@@ -10,9 +10,10 @@ description: >-
 
 # Session Handoff (`/handoff`)
 
-Use this runbook to transfer ownership from the current session (`oldConversationId`)
-to a **new standalone session** (`newConversationId`) with **zero lost state**,
-**zero dangling processes/locks**, and **confirmed readiness before cutover**.
+Use this runbook to transfer ownership from the current session (`oldSessionId`
+/ `oldConversationId`) to a **new standalone session** (`newSessionId` /
+`newConversationId`) with **zero lost state**, **zero dangling
+processes/locks**, and **confirmed readiness before cutover**.
 
 ---
 
@@ -21,41 +22,43 @@ to a **new standalone session** (`newConversationId`) with **zero lost state**,
 Before cutting over, audit **every owned resource** so nothing is left dangling:
 
 1. **Identity, Reporting Chain & `homeDir`**:
-   - Capture current `conversationId` (from `<user_information>` or `$ANTIGRAVITY_CONVERSATION_ID`).
-   - Check registered Hub entry (`hub_discover_agents`), including `name`, `agentType`, `reportsTo`, `homeDir`, `generation`, and `previousConversationId`.
-   - If this session has a `homeDir`, follow **`agent-home`** (`~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`) to flush `mandate.md`, `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` (keeping all data/outputs in workspace project directories).
+   - Capture your current session ID (`sessionId` / `conversationId` from your host context or `$PERSONAL_HUB_SESSION_ID`).
+   - Check your registered Hub entry (`hub_discover_agents`), including `name`, `agentType`, `reportsTo`, `homeDir`, `generation`, and `previousConversationId`.
+   - If this session has a `homeDir`, follow **`agent-home`** (`../agent-home/SKILL.md`) to flush `mandate.md`, `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`, and `handoff.md` (keeping all data/outputs in workspace project directories).
 2. **Running Processes, Servers, Watchers, Ports & Locks**:
    - Inventory every background process, daemon, dev server, file watcher, listening port, and temp lock/file owned by this session.
    - Record PIDs, ports, commands, and cleanup commands in `handoff.md`, and decide per item:
      - **Stop cleanly before cutover** (default for ephemeral watchers, dev servers, and background workers so the new session starts fresh with no port/lock conflicts), **or**
      - **Explicitly transfer ownership** (for persistent host-managed services).
 3. **Personal Hub Schedules**:
-   - Call `hub_schedule_list` and list all schedules matching `conversationId` or `targetAgent` (note: `hub_handoff_agent` migrates these atomically in Phase 3).
+   - Call `hub_schedule_list` and list all schedules matching `sessionId` / `conversationId` or `targetAgent` (note: `hub_handoff_agent` migrates these atomically in Phase 3).
 4. **Active Workers / Open Delegations**:
-   - Note any in-flight worker tasks in `handoff.md`; once the slug rebinds in Phase 3, future `hub_send_to_agent` reports to `<agent-name>` route automatically to `newConversationId`.
+   - Note any in-flight worker tasks in `handoff.md`; once the slug rebinds in Phase 3, future `hub_send_to_agent` reports to `<agent-name>` route automatically to the new session.
 5. **Spawn Replacement Standalone Session**:
-   - Launch via `agentapi new-conversation` (never `invoke_subagent`) and capture the returned `newConversationId`:
+   - Always launch a standalone session via **`hub_spawn_session`** rather than ephemeral in-turn subagents, and capture the returned `sessionId` (`newSessionId` / `newConversationId`):
 
-```bash
-agentapi new-conversation \
-  --model=flash \
-  --title="<Clear Session Title>" \
-  "<Structured Handoff Brief — see template below>"
+```json
+{
+  "prompt": "<Structured Handoff Brief — see template below>",
+  "title": "<Clear Session Title>",
+  "model": "flash",
+  "from": "<agent-name>"
+}
 ```
 
 ### Handoff Brief Template
 
 ```markdown
-[Session Handoff from <agent-name-or-id> (<old-conversation-id>)]
+[Session Handoff from <agent-name-or-id> (<old-session-id>)]
 
 You are taking over as the standalone session for: **<Role / Domain Name>**.
-Read `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md` (and `long-running-agent/SKILL.md` or `chief-of-staff/SKILL.md` if applicable).
+Read the `agent-home` skill (and `long-running-agent` or `chief-of-staff` if applicable).
 
 ## 1. Identity & Chain of Command
-- Retiring session ID (`oldConversationId`): `<old-conversation-id>`
+- Retiring session ID (`oldSessionId`): `<old-session-id>`
 - Registered Hub name: `<agent-name>` (type: `<chief-of-staff | long-running | worker>`)
 - Durable Home Folder (`homeDir`): `<homeDir path>` (or `"None"` for stateless workers)
-- Reports to: `<manager-name>` (`<manager-conversation-id>`)
+- Reports to: `<manager-name>` (`<manager-session-id>`)
 - Workspace: `<workspace-path>`
 
 ## 2. Owned Resources & Processes
@@ -70,7 +73,7 @@ Read `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md` (and `lo
 2. Verify access to workspace paths, required CLI tools/scripts, and any port/process assumptions.
 3. **Do NOT call `hub_register_agent` or start conflicting servers yet** — wait for `[handoff-complete]` from the old session.
 4. Reply directly to the retiring session via `hub_send_to_agent`:
-   - `target`: `"<old-conversation-id>"`
+   - `target`: `"<old-session-id>"`
    - `from`: `"<agent-name>-incoming"`
    - `kind`: `"handoff"`
    - `title`: `"[handoff-ack] READY"` (or `"[handoff-ack] BLOCKED"` with exact blockers)
@@ -81,7 +84,7 @@ Read `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md` (and `lo
 
 ## Phase 2 — Readiness Verification & Takeover ACK (New → Old)
 
-- Wait for the new session (`newConversationId`) to reply via `hub_send_to_agent` (`kind: "handoff"`, `title: "[handoff-ack] READY"`).
+- Wait for the new session (`newSessionId`) to reply via `hub_send_to_agent` (`kind: "handoff"`, `title: "[handoff-ack] READY"`).
 - **Abort rule**: If the new session reports `[handoff-ack] BLOCKED` or fails to confirm readiness:
   - The old session **retains ownership**.
   - Do **NOT** call `hub_handoff_agent`.
@@ -92,7 +95,7 @@ Read `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md` (and `lo
 
 ## Phase 3 — Atomic Cutover, Resource Cleanup & Archival Standby (Old Session)
 
-Once `[handoff-ack] READY` is received from `newConversationId`:
+Once `[handoff-ack] READY` is received from the incoming session:
 
 1. **Zero-Dangling-Resource Cleanup**:
    - Stop every ephemeral background process, dev server, file watcher, and temp lock owned by the old session, and verify no dangling processes or bound ports remain.
@@ -102,8 +105,8 @@ Once `[handoff-ack] READY` is received from `newConversationId`:
 ```json
 {
   "name": "<agent-name>",
-  "oldConversationId": "<old-conversation-id>",
-  "newConversationId": "<new-conversation-id>",
+  "oldSessionId": "<old-session-id>",
+  "newSessionId": "<new-session-id>",
   "reason": "context-rotation",
   "summary": "<1-2 sentence summary of work completed in this stretch>",
   "migrateSchedules": true
@@ -111,9 +114,8 @@ Once `[handoff-ack] READY` is received from `newConversationId`:
 ```
 
 3. **Notify New Session & Report Upward**:
-   - Send `[handoff-complete]` (`kind: "handoff"`) to `newConversationId` via `hub_send_to_agent` confirming cutover is live, schedules migrated, and ephemeral ports/processes cleared so it may call `hub_register_agent` (`status: "online"`) and resume work/services.
-   - Report the completed handoff upward to your manager (`reportsTo`, e.g. `chief-of-staff`) via `hub_send_to_agent` (`kind: "report"`), including `oldConversationId → newConversationId`, new `generation`, migrated schedules, and cleanup confirmation.
-   - Include `[Personal Hub](sidecar://personal-hub/hub/)` when reporting to the user.
+   - Send `[handoff-complete]` (`kind: "handoff"`) to `newSessionId` via `hub_send_to_agent` confirming cutover is live, schedules migrated, and ephemeral ports/processes cleared so it may call `hub_register_agent` (`status: "online"`) and resume work/services.
+   - Report the completed handoff upward to your manager (`reportsTo`, e.g. `chief-of-staff`) via `hub_send_to_agent` (`kind: "report"`), including `oldSessionId → newSessionId`, new `generation`, migrated schedules, and cleanup confirmation.
 4. **Enter Read-Only Archival Standby**:
    - Take **no new tasks** in the old session.
    - Remain available on standby to answer read-only historical `kind: "query"` messages from successor sessions.
@@ -124,10 +126,10 @@ Once `[handoff-ack] READY` is received from `newConversationId`:
 
 Every handoff is recorded in Personal Hub as an ordered linked list (`previousConversationId` + `handoffHistory` array of `{ generation, conversationId, startedAt, handedOffAt, handedOffTo, reason, summary }`):
 
-1. Inspect your agent's history via `hub_discover_agents({ query: "<your-agent-name>" })` (or check `previousConversationId` / `handoffHistory` in the Personal Hub UI).
+1. Inspect your agent's history via `hub_discover_agents({ query: "<your-agent-name>" })` (or check `previousConversationId` / `handoffHistory` in your Hub UI).
 2. To ask an earlier stretch for nuance, rationale, or debugging context not captured in `notes.md`:
    - Call `hub_send_to_agent` with:
-     - `target`: `"<historical-conversation-id>"`
+     - `target`: `"<historical-session-id>"`
      - `from`: `"<your-agent-name>"`
      - `kind`: `"query"`
      - `title`: `"Query Gen <N>: <short topic>"`

@@ -11,8 +11,9 @@ description: >-
 
 The **Chief of Staff** (`chief-of-staff`) is the single top-tier coordinator
 across your workspace sessions and domains. It sits at the top of a **3-tier
-maximum hierarchy** (`chief-of-staff` → `long-running` → `worker`) and
-coordinates **standalone sessions** via Personal Hub (never `invoke_subagent`).
+maximum hierarchy** (`chief-of-staff` → `long-running` → `worker`) and always
+launches **standalone sessions** via `hub_spawn_session` rather than ephemeral
+in-turn subagents.
 
 Keep this skill focused on universal workflows. **User-specific preferences,
 custom policies, approval thresholds, and pre-authorized actions belong in your
@@ -29,7 +30,7 @@ On startup, onboarding, or after major state changes, register with
 ```json
 {
   "name": "chief-of-staff",
-  "conversationId": "<your-conversation-uuid>",
+  "sessionId": "<your-session-id>",
   "agentType": "chief-of-staff",
   "role": "Chief of Staff",
   "description": "Top-level coordinator managing long-running domain leads, standalone workers, external approvals, and team health.",
@@ -41,7 +42,7 @@ On startup, onboarding, or after major state changes, register with
 ```
 
 - **Top-level constraint**: `chief-of-staff` must keep `reportsTo` empty (enforced by Personal Hub).
-- **Durable Home Folder (`homeDir`)**: Defaults to `~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`. Follow the **`agent-home`** skill ([SKILL.md](../agent-home/SKILL.md) / `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`) for the canonical lean layout (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`), tier rules (including recurring-worker opt-in vs. folderless one-off workers), and the strict No-Data Rule. Read `mandate.md`, `rules.md`, and `state.json` on every startup/wake.
+- **Durable Home Folder (`homeDir`)**: Auto-populated as `homeDir` on registration (`<DATA_DIR>/agents/chief-of-staff/`, e.g. `~/.personal-hub/agents/chief-of-staff/` or your host's configured `PERSONAL_HUB_DATA_DIR`). Follow the **`agent-home`** skill (`../agent-home/SKILL.md`) for the canonical lean layout (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`), tier rules (including recurring-worker opt-in vs. folderless one-off workers), and the strict No-Data Rule. Read `mandate.md`, `rules.md`, and `state.json` on every startup/wake.
 
 ---
 
@@ -51,7 +52,7 @@ On startup, onboarding, or after major state changes, register with
    - Call `hub_discover_agents({})` to inspect registered agents, `agentType`, `reportsTo`, `homeDir`, `directReports`, and `effectiveStatus`.
    - When scanning workspace sessions for unregistered recurring agents, present candidates to the **user for approval** before onboarding them.
 2. **Onboard or promote approved agents**:
-   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `~/.gemini/config/plugins/personal-hub/skills/long-running-agent/SKILL.md` (or `chief-of-staff/SKILL.md`) and `~/.gemini/config/plugins/personal-hub/skills/agent-home/SKILL.md`, call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its lean `homeDir` per `agent-home` (auto-defaulted for `long-running`; opt-in `homeDir` for recurring `worker`s), and reply with a check-in report (`kind: "report"`).
+   - Message the session via `hub_send_to_agent` (`kind: "onboarding"`) instructing it to read `long-running-agent` (`../long-running-agent/SKILL.md` or `../chief-of-staff/SKILL.md`) and `agent-home` (`../agent-home/SKILL.md`), call `hub_register_agent` with `reportsTo: "chief-of-staff"`, set up its lean `homeDir` per `agent-home` (auto-defaulted for `long-running`; opt-in `homeDir` for recurring `worker`s), and reply with a check-in report (`kind: "report"`).
 3. **Verify check-ins**:
    - Confirm via `hub_discover_agents({ reportsTo: "chief-of-staff" })` that the agent appears with fresh heartbeat, valid tier, and populated `homeDir` per `agent-home`.
 
@@ -62,7 +63,7 @@ On startup, onboarding, or after major state changes, register with
 - **Enforce 3-tier cap**: `chief-of-staff` → `long-running` → `worker`.
   - Domain leads (`long-running`) report to `chief-of-staff` and only delegate concrete tasks to `worker` sessions.
   - `worker` sessions report to a `long-running` agent or `chief-of-staff` and never spawn child agents.
-- **Standalone sessions only**: Spawn new `long-running` or `worker` sessions via `agentapi new-conversation` (never `invoke_subagent`), or reuse existing sessions via `hub_send_to_agent` (`kind: "delegation"`).
+- **Standalone sessions only**: Always launch standalone sessions via **`hub_spawn_session`** rather than ephemeral in-turn subagents, or reuse existing sessions via `hub_send_to_agent` (`kind: "delegation"`).
 - **5-Part Task Brief** for every delegation:
   1. **Objective** (deliverable & definition of done)
   2. **Scope & Files** (owned paths and boundaries)
@@ -87,8 +88,8 @@ On startup, onboarding, or after major state changes, register with
 
 ## 5. Test-Before-Reload Governance
 
-- Any maintainer modifying Personal Hub (`sidecars/hub/*`, `mcp/*`, `skills/*`) **must pass isolated tests first** (`node scripts/test-isolated.mjs` against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII audit) before reloading the live sidecar daemon.
-- Never approve or trigger a live sidecar reload on untested edits.
+- Any maintainer modifying Personal Hub (`core/*`, `adapters/*`, `mcp/*`, `skills/*`, or host wrappers) **must pass isolated tests first** (`node scripts/test-isolated.mjs` against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII/portability audit) before reloading the live Personal Hub daemon.
+- Never approve or trigger a live daemon reload on untested edits.
 
 ---
 
@@ -96,5 +97,5 @@ On startup, onboarding, or after major state changes, register with
 
 - **Proactive self-rotation**: When a `chief-of-staff` session grows very long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` to rotate cleanly to a fresh standalone session.
 - **Rotation steps**:
-  1. Flush canonical `homeDir` files per `agent-home` (`~/.gemini/antigravity/personal-hub/agents/chief-of-staff/`) including `handoff.md`.
-  2. Follow `~/.gemini/config/plugins/personal-hub/skills/handoff/SKILL.md` to run the 3-phase confirmed takeover (`[handoff-ack] READY` → stop ephemeral resources → atomic `hub_handoff_agent` cutover appending to `handoffHistory` → `[handoff-complete]` → archival standby for `kind: "query"` lookups).
+  1. Flush canonical `homeDir` files per `agent-home` (your registered `<homeDir>/` including `handoff.md`).
+  2. Follow `../handoff/SKILL.md` to run the 3-phase confirmed takeover (`[handoff-ack] READY` → stop ephemeral resources → atomic `hub_handoff_agent` cutover appending to `handoffHistory` → `[handoff-complete]` → archival standby for `kind: "query"` lookups).

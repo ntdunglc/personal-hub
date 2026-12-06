@@ -1,0 +1,54 @@
+// In-memory / no-op runtime adapter for headless MCP hosts or registry/notification-only deployments.
+
+import { randomUUID } from 'node:crypto';
+
+const MAX_RECORDED_CALLS = 500;
+
+/** Create an in-memory no-op adapter recording all session calls safely. */
+export function createNoopAdapter() {
+  const calls = [];
+  const pushCall = (entry) => {
+    calls.push(entry);
+    if (calls.length > MAX_RECORDED_CALLS) calls.shift();
+  };
+
+  return {
+    name: 'noop',
+    calls,
+
+    async spawnSession(prompt, { model = 'flash', title = '', profile = '' } = {}) {
+      const sessionId = randomUUID();
+      pushCall({ op: 'spawnSession', sessionId, prompt, model, title, profile, at: Date.now() });
+      return {
+        ok: true,
+        noop: true,
+        sessionId,
+        conversationId: sessionId,
+        output: `noop:${sessionId}`,
+      };
+    },
+
+    async sendMessage(sessionId, message, { title = '' } = {}) {
+      const sid = String(sessionId || '');
+      pushCall({ op: 'sendMessage', sessionId: sid, message, title, at: Date.now() });
+      return {
+        ok: true,
+        noop: true,
+        result: { recorded: true, sessionId: sid, callsCount: calls.length },
+      };
+    },
+
+    async getSessionMetadata(sessionId) {
+      const sid = String(sessionId || '');
+      pushCall({ op: 'getSessionMetadata', sessionId: sid, at: Date.now() });
+      return {
+        ok: true,
+        noop: true,
+        metadata: {
+          sessionId: sid,
+          recordedCalls: calls.filter((c) => c.sessionId === sid).length,
+        },
+      };
+    },
+  };
+}

@@ -11,11 +11,13 @@ description: >-
 
 A **Durable Agent Home Folder** (`homeDir`) gives persistent agents a single
 canonical home across restarts, context compaction, and `/handoff` rotations.
-Unlike per-conversation brain/scratch folders, `homeDir` persists independently
-of any single conversation UUID.
+Unlike per-conversation ephemeral scratch folders, `homeDir` persists
+independently of any single session ID.
 
-- **Canonical path**: `~/.gemini/antigravity/personal-hub/agents/<agent-name>/`
-  (stored and returned as `homeDir` on `hub_register_agent` and `hub_discover_agents`).
+- **Canonical path**: `<DATA_DIR>/agents/<agent-name>/` — automatically populated
+  and returned as `homeDir` by `hub_register_agent` and `hub_discover_agents`
+  (for example `~/.personal-hub/agents/<agent-name>/`, or your host's configured
+  `PERSONAL_HUB_DATA_DIR`).
 
 ---
 
@@ -34,7 +36,7 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
   evolved over time as the user gives feedback).
 - **`state.json`**: Lightweight machine-readable runtime state and path
   pointers (schedule IDs, cursors, workspace project paths, open items, active
-  worker conversation IDs).
+  worker session IDs).
 - **`notes.md`** *(or a `docs/` subfolder when notes grow into multiple structured
   documents)*: Running log of domain learnings, decisions, architectural notes,
   and gotchas.
@@ -49,8 +51,8 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 
 | Agent Tier (`agentType`) | `homeDir` Behavior | Required / Recommended Files |
 | :--- | :--- | :--- |
-| **`chief-of-staff`** | Auto-defaulted to `.../agents/chief-of-staff/` | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
-| **`long-running`** | Auto-defaulted to `.../agents/<name>/` (unless custom `homeDir` passed) | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
+| **`chief-of-staff`** | Auto-defaulted to `<DATA_DIR>/agents/chief-of-staff/` | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
+| **`long-running`** | Auto-defaulted to `<DATA_DIR>/agents/<name>/` (unless custom `homeDir` passed) | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
 | **Recurring / domain `worker`** | Optional opt-in (pass `homeDir` explicitly on `hub_register_agent`) | Lightweight layout: `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`. No `mandate.md` required until promoted to `long-running` |
 | **One-off `worker`** | Folderless (`homeDir: ""`) | None — self-contained in task brief |
 
@@ -60,7 +62,7 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 
 **Never store data inside `homeDir`.**
 - Do **not** put datasets, downloaded media, generated HTML/PDF/image outputs,
-  build caches, or bulky artifacts inside `~/.gemini/antigravity/personal-hub/agents/<name>/`.
+  build caches, or bulky artifacts inside `<DATA_DIR>/agents/<name>/`.
 - Store all actual data, repos, and deliverables in the workspace project
   directory, and keep only lightweight path pointers in `state.json`.
 
@@ -77,4 +79,4 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
    key discoveries into `notes.md` (or `docs/`).
 4. **Flush before `/handoff`**: Ensure `homeDir` holds the latest canonical
    state and `handoff.md` snapshot before spawning a replacement session, so no
-   fragile brain/scratch copying is needed.
+   fragile ephemeral folder copying is needed.
