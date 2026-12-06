@@ -156,12 +156,21 @@ export function hasAgentApiAvailable() {
 /** Create the Antigravity runtime adapter. */
 export function createAntigravityAdapter({
   execFn = execCommand,
+  fetchFn = globalThis.fetch,
+  lsAddress,
+  csrfToken,
   quotaSnapshotPath,
   quotaStaleAfterMs,
   canRefreshQuota,
   refreshQuotaFn,
 } = {}) {
   let inFlightRefresh = null;
+
+  const resolveConversationServiceConfig = () => {
+    const addr = String(lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? '').trim();
+    const token = String(csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
+    return { addr, token };
+  };
 
   const isRefreshAvailable = () => {
     if (typeof canRefreshQuota === 'boolean') return canRefreshQuota;
@@ -173,6 +182,64 @@ export function createAntigravityAdapter({
 
   return {
     name: 'antigravity',
+
+    canArchiveSession() {
+      const { addr, token } = resolveConversationServiceConfig();
+      return Boolean(addr && token && typeof fetchFn === 'function');
+    },
+
+    async archiveSession(sessionId, { archived = true } = {}) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return { ok: false, error: 'sessionId is required' };
+      const { addr, token } = resolveConversationServiceConfig();
+      if (!addr || !token) {
+        return {
+          ok: false,
+          unsupported: true,
+          error: 'Session archiving requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in the sidecar environment',
+        };
+      }
+      if (typeof fetchFn !== 'function') {
+        return { ok: false, unsupported: true, error: 'global fetch is unavailable in this Node runtime' };
+      }
+      const base = /^https?:\/\//i.test(addr) ? addr.replace(/\/+$/, '') : `http://${addr.replace(/\/+$/, '')}`;
+      const url = `${base}/product.v1.ConversationService/UpdateConversation`;
+      try {
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': token,
+          },
+          body: JSON.stringify({
+            conversationId: sid,
+            annotations: { archived: Boolean(archived) },
+          }),
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15000) : undefined,
+        });
+        const text = await res.text();
+        let parsed = null;
+        if (text.trim()) {
+          try { parsed = JSON.parse(text); } catch {}
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: parsed?.message || parsed?.error || text.trim() || `ConversationService/UpdateConversation failed (HTTP ${res.status})`,
+          };
+        }
+        return {
+          ok: true,
+          sessionId: sid,
+          conversationId: sid,
+          archived: Boolean(archived),
+          conversation: parsed?.conversation || parsed || null,
+        };
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    },
 
     async spawnSession(prompt, { model = 'flash', title, profile } = {}) {
       const { file, prefix } = getAgentApiInvoker();

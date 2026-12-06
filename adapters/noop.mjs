@@ -55,5 +55,22 @@ export function createNoopAdapter() {
     getQuota() {
       return unsupportedQuota({ source: 'noop', canRefresh: false });
     },
+
+    canArchiveSession() {
+      return true;
+    },
+
+    async archiveSession(sessionId, { archived = true } = {}) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return { ok: false, error: 'sessionId is required' };
+      pushCall({ op: 'archiveSession', sessionId: sid, archived: Boolean(archived), at: Date.now() });
+      return {
+        ok: true,
+        noop: true,
+        sessionId: sid,
+        conversationId: sid,
+        archived: Boolean(archived),
+      };
+    },
   };
 }

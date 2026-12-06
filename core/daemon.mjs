@@ -50,6 +50,7 @@ Environment variables:
   PERSONAL_HUB_CMD_SEND    Command template for command adapter sendMessage
   PERSONAL_HUB_CMD_META    Command template for command adapter getSessionMetadata
   PERSONAL_HUB_CMD_QUOTA   Command template for command adapter refreshQuota
+  PERSONAL_HUB_CMD_ARCHIVE Command template for command adapter archiveSession
 `
   );
 }

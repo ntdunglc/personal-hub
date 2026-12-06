@@ -447,6 +447,7 @@ function renderAgents() {
     );
     const hasMeta = a.metadata && Object.keys(a.metadata).length > 0;
     const gen = Number(a.generation) || 1;
+    const canArchive = Boolean(hubState.capabilities?.archiveSession);
     const history = Array.isArray(a.handoffHistory) ? [...a.handoffHistory].reverse() : [];
     const chainHtml = history.length ? `
       <div class="handoff-chain">
@@ -463,6 +464,7 @@ function renderAgents() {
               <span class="handoff-actions">
                 <button type="button" class="btn btn-xs" data-open-conv="${esc(h.conversationId)}" title="Open Gen ${esc(h.generation)} conversation">↗ Open</button>
                 <button type="button" class="btn btn-xs btn-primary" data-wake="${esc(h.conversationId)}" data-wake-title="Query Gen ${esc(h.generation)} (@${esc(a.name)})" data-wake-kind="query" title="Query Gen ${esc(h.generation)} stretch">✉ Query</button>
+                ${canArchive ? `<button type="button" class="btn btn-xs" data-archive-session="${esc(h.conversationId)}" title="Archive Gen ${esc(h.generation)} session">📦</button>` : ''}
               </span>
             </div>`;
         }).join('')}
@@ -517,6 +519,7 @@ function renderAgents() {
           <button type="button" class="btn btn-sm" data-heartbeat="${esc(a.name)}">♥ Heartbeat</button>
           <button type="button" class="btn btn-sm" data-edit-agent="${esc(a.name)}">✎ Edit</button>
           <button type="button" class="btn btn-sm" data-meta-agent="${esc(a.name)}">ℹ Live Meta</button>
+          ${canArchive ? `<button type="button" class="btn btn-sm" data-archive-agent="${esc(a.name)}" title="Archive this session">📦 Archive</button>` : ''}
           <button type="button" class="btn btn-sm btn-danger" data-unreg="${esc(a.name)}">Remove</button>
         </div>
       </article>`;
@@ -1469,7 +1472,13 @@ async function openInboxThread(threadKey) {
 function renderLogs() {
   const q = logQuery.trim().toLowerCase();
   const isSpawnOrHandoff = (n) =>
-    n.kind === 'agent_spawn' || n.kind === 'handoff' || n.topic === 'agent.handoff' || n.topic === 'agent.spawn';
+    n.kind === 'agent_spawn' ||
+    n.kind === 'handoff' ||
+    n.kind === 'agent_archive' ||
+    n.topic === 'agent.handoff' ||
+    n.topic === 'agent.spawn' ||
+    n.topic === 'agent.archived' ||
+    n.topic === 'agent.unarchived';
 
   const activities = activityFilter === 'daemon_log'
     ? []
@@ -1765,6 +1774,36 @@ $('#panel-agents').addEventListener('click', async (e) => {
     } catch (err) {
       $('#metadata-json').textContent = `Error: ${err?.message || err}`;
       showToast(`Failed: ${err?.message || err}`);
+    }
+    return;
+  }
+  const archAgent = e.target.closest('[data-archive-agent]');
+  if (archAgent) {
+    const name = archAgent.dataset.archiveAgent;
+    archAgent.disabled = true;
+    try {
+      const res = await postJson('/api/sessions/archive', { target: name, archived: true, from: 'user-ui' });
+      showToast(res.ok ? `Archived @${name} session` : `Failed: ${res.error || 'archive error'}`);
+      loadState();
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    } finally {
+      archAgent.disabled = false;
+    }
+    return;
+  }
+  const archSess = e.target.closest('[data-archive-session]');
+  if (archSess) {
+    const sid = archSess.dataset.archiveSession;
+    archSess.disabled = true;
+    try {
+      const res = await postJson('/api/sessions/archive', { sessionId: sid, archived: true, from: 'user-ui' });
+      showToast(res.ok ? `Archived session ${sid.slice(0, 8)}…` : `Failed: ${res.error || 'archive error'}`);
+      loadState();
+    } catch (err) {
+      showToast(`Failed: ${err?.message || err}`);
+    } finally {
+      archSess.disabled = false;
     }
     return;
   }

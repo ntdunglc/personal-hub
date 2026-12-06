@@ -689,6 +689,14 @@ export function createHub({
   let initialTickTimerRef = null;
   let cleanupRegistered = false;
 
+  function getCapabilities() {
+    const archiveSession =
+      typeof activeAdapter.canArchiveSession === 'function'
+        ? Boolean(activeAdapter.canArchiveSession())
+        : typeof activeAdapter.archiveSession === 'function';
+    return { archiveSession };
+  }
+
   const ops = {
     status() {
       const agents = Object.values(state.agents).map(enrichAgent);
@@ -705,6 +713,7 @@ export function createHub({
         ok: true,
         running: true,
         adapter: activeAdapter.name,
+        capabilities: getCapabilities(),
         bootId: BOOT_ID,
         pid: process.pid,
         startedAt: STARTED_AT,
@@ -1123,14 +1132,102 @@ export function createHub({
       };
     },
 
-    unregisterAgent(params = {}) {
+    async archiveSession(params = {}) {
+      const rawTarget = String(params.target || params.name || params.sessionId || params.conversationId || '').trim();
+      if (!rawTarget) {
+        return { ok: false, statusCode: 400, error: 'target, sessionId, or conversationId is required' };
+      }
+      const resolved = resolveAgentTarget(rawTarget);
+      const sessionId = String(resolved?.conversationId || rawTarget).trim();
+      const agentName = resolved && !resolved.unregistered ? resolved.name : '';
+      const archived = parseBool(params.archived, true);
+      const unregister = parseBool(params.unregister, false);
+      const from = String(params.from || 'personal-hub').trim();
+
+      if (typeof activeAdapter.archiveSession !== 'function') {
+        return {
+          ok: false,
+          unsupported: true,
+          error: `Adapter "${activeAdapter.name}" does not support session archiving`,
+        };
+      }
+
+      const res = await activeAdapter.archiveSession(sessionId, { archived });
+      let unregistered = '';
+      if (res?.ok && unregister && agentName && state.agents[agentName]) {
+        delete state.agents[agentName];
+        unregistered = agentName;
+      }
+
+      const verb = archived ? 'Archived' : 'Unarchived';
+      pushNotification({
+        kind: 'agent_archive',
+        topic: archived ? 'agent.archived' : 'agent.unarchived',
+        from,
+        to: agentName || sessionId,
+        title: `${verb} ${agentName ? `@${agentName}` : sessionId.slice(0, 8) + '…'}`,
+        subtitle: `${activeAdapter.name}${unregistered ? ' · unregistered' : ''}`,
+        message: res?.ok
+          ? `${verb} session ${sessionId}${unregistered ? ` and unregistered @${unregistered}` : ''}.`
+          : `Failed: ${res?.error || 'archive failed'}`,
+        payload: {
+          adapter: activeAdapter.name,
+          sessionId,
+          archived,
+          ...(agentName ? { agent: agentName } : {}),
+          ...(unregistered ? { unregistered } : {}),
+        },
+        delivery: res,
+        read: true,
+      });
+
+      addLog(
+        `Session ${archived ? 'archive' : 'unarchive'} [${activeAdapter.name}] ${agentName || sessionId.slice(0, 8) + '…'}: ${
+          res?.ok ? 'OK' : `FAILED (${res?.error || 'error'})`
+        }${unregistered ? ` [unregistered:${unregistered}]` : ''}`
+      );
+      if (unregistered) saveState();
+
+      return {
+        ok: Boolean(res?.ok),
+        sessionId,
+        conversationId: sessionId,
+        archived,
+        adapter: activeAdapter.name,
+        ...(agentName ? { agent: agentName } : {}),
+        ...(unregistered ? { unregistered } : {}),
+        ...(res?.noop ? { noop: true } : {}),
+        ...(res?.unsupported ? { unsupported: true } : {}),
+        ...(res?.error ? { error: res.error } : {}),
+      };
+    },
+
+    async unregisterAgent(params = {}) {
       const target = String(params.name || params.conversationId || params.sessionId || '').trim();
       if (!target) return { ok: false, error: 'name or conversationId/sessionId is required' };
       const found = resolveAgentTarget(target);
       if (!found || found.unregistered) return { ok: false, error: `Agent "${target}" not found` };
+      const sessionId = String(found.conversationId || '').trim();
       delete state.agents[found.name];
       saveState();
       addLog(`Agent unregistered: "${found.name}"`);
+
+      if (parseBool(params.archive, false) && sessionId) {
+        const archRes = await ops.archiveSession({
+          sessionId,
+          archived: true,
+          unregister: false,
+          from: params.from || 'personal-hub',
+        });
+        return {
+          ok: true,
+          removed: found.name,
+          sessionId,
+          archived: Boolean(archRes.ok),
+          archiveResult: archRes,
+          ...(archRes.ok ? {} : { archiveError: archRes.error }),
+        };
+      }
       return { ok: true, removed: found.name };
     },
 

@@ -96,12 +96,59 @@ export function createCommandAdapter({
   sendCmd = process.env.PERSONAL_HUB_CMD_SEND,
   metaCmd = process.env.PERSONAL_HUB_CMD_META,
   quotaCmd = process.env.PERSONAL_HUB_CMD_QUOTA,
+  archiveCmd = process.env.PERSONAL_HUB_CMD_ARCHIVE,
   execFn = execCommand,
 } = {}) {
   const hasQuotaCmd = () => Boolean(parseCommandTemplate(quotaCmd ?? process.env.PERSONAL_HUB_CMD_QUOTA));
+  const hasArchiveCmd = () => Boolean(parseCommandTemplate(archiveCmd ?? process.env.PERSONAL_HUB_CMD_ARCHIVE));
 
   return {
     name: 'command',
+
+    canArchiveSession() {
+      return hasArchiveCmd();
+    },
+
+    async archiveSession(sessionId, { archived = true } = {}) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return { ok: false, error: 'sessionId is required' };
+      const tpl = parseCommandTemplate(archiveCmd ?? process.env.PERSONAL_HUB_CMD_ARCHIVE);
+      if (!tpl) {
+        return {
+          ok: false,
+          unsupported: true,
+          error: 'Command adapter archive is not configured (set PERSONAL_HUB_CMD_ARCHIVE)',
+        };
+      }
+      const archivedStr = Boolean(archived) ? 'true' : 'false';
+      const vars = {
+        SESSION_ID: sid,
+        CONVERSATION_ID: sid,
+        ARCHIVED: archivedStr,
+      };
+      const [file, ...rawArgs] = substituteTokens(tpl, vars);
+      const env = {
+        ...process.env,
+        HUB_OP: 'archive',
+        HUB_SESSION_ID: sid,
+        HUB_CONVERSATION_ID: sid,
+        HUB_ARCHIVED: archivedStr,
+      };
+      const res = await execFn(file, rawArgs, { timeoutMs: 30000, env });
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: (res.stderr || res.stdout || res.error || 'Command archive failed').trim(),
+        };
+      }
+      return {
+        ok: true,
+        sessionId: sid,
+        conversationId: sid,
+        archived: Boolean(archived),
+        result: parseJsonOrRaw(res.stdout),
+      };
+    },
 
     async spawnSession(prompt, { model = 'flash', title = '', profile = '' } = {}) {
       const tpl = parseCommandTemplate(spawnCmd ?? process.env.PERSONAL_HUB_CMD_SPAWN);

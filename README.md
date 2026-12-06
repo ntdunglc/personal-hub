@@ -20,7 +20,7 @@ personal-hub/
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
-│   └── server.mjs             # Zero-dependency 13-tool stdio JSON-RPC 2.0 MCP server
+│   └── server.mjs             # Zero-dependency 14-tool stdio JSON-RPC 2.0 MCP server
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
@@ -123,6 +123,7 @@ Set `PERSONAL_HUB_ADAPTER=command` (or `--adapter command`) with shell-free comm
 | `PERSONAL_HUB_CMD_SEND` | Send/wake an existing session | `HUB_OP=send`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID`, `HUB_MESSAGE`, `HUB_TITLE` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}`, `{{MESSAGE}}`, `{{TITLE}}` |
 | `PERSONAL_HUB_CMD_META` | Optional session metadata lookup | `HUB_OP=metadata`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}` |
 | `PERSONAL_HUB_CMD_QUOTA` | Optional quota refresh hook | `HUB_OP=quota`, `HUB_DATA_DIR` | `{{DATA_DIR}}` |
+| `PERSONAL_HUB_CMD_ARCHIVE` | Optional session archive/unarchive hook | `HUB_OP=archive`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID`, `HUB_ARCHIVED` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}`, `{{ARCHIVED}}` |
 
 - **`spawn` stdout contract**: To populate `sessionId` (and support `registerAs`), print one of:
   1. JSON containing `sessionId`, `conversationId`, or `id` — e.g. `{"sessionId":"abc-123"}`
@@ -189,7 +190,7 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, exposes the 13 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, exposes the 14 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 

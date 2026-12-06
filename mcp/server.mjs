@@ -192,13 +192,29 @@ const TOOLS = [
   },
   {
     name: 'hub_unregister_agent',
-    description: 'Remove a registered agent from Personal Hub by name, sessionId, or conversationId.',
+    description: 'Remove a registered agent from Personal Hub by name, sessionId, or conversationId (optionally archiving its session via the active runtime adapter).',
     inputSchema: {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Registered agent name.' },
         sessionId: { type: 'string', description: 'Registered agent sessionId (alias for conversationId).' },
         conversationId: { type: 'string', description: 'Registered agent conversationId.' },
+        archive: { type: 'boolean', description: 'Also archive the agent session via the active runtime adapter if supported (default: false).' },
+      },
+    },
+  },
+  {
+    name: 'hub_archive_session',
+    description: 'Archive (or unarchive) an agent session via the active Personal Hub runtime adapter, optionally unregistering the agent from Hub in the same call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Registered agent name, sessionId, or conversationId to archive.' },
+        sessionId: { type: 'string', description: 'Explicit sessionId to archive (alias for conversationId).' },
+        conversationId: { type: 'string', description: 'Explicit conversationId to archive.' },
+        archived: { type: 'boolean', description: 'true to archive, false to unarchive (default: true).' },
+        unregister: { type: 'boolean', description: 'Also unregister the matching agent from Personal Hub when archive succeeds (default: false).' },
+        from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
       },
     },
   },
@@ -374,6 +390,7 @@ const TOOL_TO_OP = {
   hub_spawn_session: 'spawnSession',
   hub_handoff_agent: 'handoffAgent',
   hub_unregister_agent: 'unregisterAgent',
+  hub_archive_session: 'archiveSession',
   hub_discover_agents: 'discoverAgents',
   hub_send_to_agent: 'sendToAgent',
   hub_notify_user: 'notifyUser',

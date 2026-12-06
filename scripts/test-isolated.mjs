@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -266,7 +266,7 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 13, 'Expected 13 MCP tools');
+  assert.equal(tools.length, 14, 'Expected 14 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
@@ -277,6 +277,10 @@ try {
   const handoffSchema = tools.find((t) => t.name === 'hub_handoff_agent')?.inputSchema;
   assert.ok(handoffSchema?.properties?.newConversationId, 'hub_handoff_agent schema must exist');
   assert.ok(handoffSchema?.properties?.newSessionId, 'hub_handoff_agent schema must expose newSessionId alias');
+  const unregSchema = tools.find((t) => t.name === 'hub_unregister_agent')?.inputSchema;
+  assert.ok(unregSchema?.properties?.archive, 'hub_unregister_agent schema must expose optional archive boolean');
+  const archiveSchema = tools.find((t) => t.name === 'hub_archive_session')?.inputSchema;
+  assert.ok(archiveSchema?.properties?.target && archiveSchema?.properties?.archived && archiveSchema?.properties?.unregister, 'hub_archive_session schema must exist');
 
   // 4. Verify clean defaultState via hub_status
   const st = await mcp.callTool('hub_status');
@@ -881,6 +885,70 @@ try {
     });
     const resBare = await agyBareAdapter.spawnSession('bare');
     assert.equal(resBare.sessionId, bareUuidId);
+
+    // Direct unit regression tests for archiveSession in adapters/antigravity.mjs (unsupported without env + mock ConversationService)
+    const agyNoEnvAdapter = createAntigravityAdapter({ lsAddress: '', csrfToken: '' });
+    assert.equal(agyNoEnvAdapter.canArchiveSession(), false);
+    const noEnvArch = await agyNoEnvAdapter.archiveSession(realNewId);
+    assert.equal(noEnvArch.ok, false);
+    assert.equal(noEnvArch.unsupported, true);
+
+    const receivedCalls = [];
+    const mockCsServer = createHttpServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        receivedCalls.push({
+          method: req.method,
+          url: req.url,
+          contentType: req.headers['content-type'],
+          connectProtocol: req.headers['connect-protocol-version'],
+          csrfToken: req.headers['x-antigravity-csrf-token'],
+          body: JSON.parse(body || '{}'),
+        });
+        const parsed = JSON.parse(body || '{}');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id: parsed.conversationId,
+            annotations: parsed.annotations,
+          },
+        }));
+      });
+    });
+    await new Promise((r) => mockCsServer.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = mockCsServer.address();
+      const testToken = `csrf-${randomUUID()}`;
+      const agyArchiveAdapter = createAntigravityAdapter({
+        lsAddress: `127.0.0.1:${port}`,
+        csrfToken: testToken,
+      });
+      assert.equal(agyArchiveAdapter.canArchiveSession(), true);
+      const archOk = await agyArchiveAdapter.archiveSession(realNewId, { archived: true });
+      assert.equal(archOk.ok, true);
+      assert.equal(archOk.sessionId, realNewId);
+      assert.equal(archOk.archived, true);
+      assert.equal(receivedCalls.length, 1);
+      assert.equal(receivedCalls[0].method, 'POST');
+      assert.equal(receivedCalls[0].url, '/product.v1.ConversationService/UpdateConversation');
+      assert.equal(receivedCalls[0].connectProtocol, '1');
+      assert.equal(receivedCalls[0].csrfToken, testToken);
+      assert.deepEqual(receivedCalls[0].body, {
+        conversationId: realNewId,
+        annotations: { archived: true },
+      });
+
+      const unarchOk = await agyArchiveAdapter.archiveSession(realNewId, { archived: false });
+      assert.equal(unarchOk.ok, true);
+      assert.equal(unarchOk.archived, false);
+      assert.deepEqual(receivedCalls[1].body, {
+        conversationId: realNewId,
+        annotations: { archived: false },
+      });
+    } finally {
+      await new Promise((r) => mockCsServer.close(r));
+    }
   }
 
   // 17. Graceful reload op: flushes state, unlinks hub.sock, and exits cleanly (code 0)
@@ -999,7 +1067,8 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=22') && uiHtml.includes('/app.js?v=22'));
+      assert.ok(uiHtml.includes('/styles.css?v=23') && uiHtml.includes('/app.js?v=23'));
+      assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
         assert.ok(
@@ -1025,7 +1094,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=22`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=23`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1037,13 +1106,14 @@ try {
           uiJsText.includes('coalesceThreadMessages') &&
           uiJsText.includes('formatParticipantsLabel') &&
           uiJsText.includes('data-quick-reply-target') &&
+          uiJsText.includes('data-archive-agent') &&
           uiJsText.includes('showPopover()') &&
           uiJsText.includes('hidePopover()')
       );
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=22`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=23`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1749,7 +1819,44 @@ try {
       const apiState = await apiStateRes.json();
       assert.equal(apiState.ok, true);
       assert.equal(apiState.adapter, 'noop');
+      assert.equal(apiState.capabilities?.archiveSession, true, 'noop adapter must report capabilities.archiveSession=true');
       assert.equal(apiState.quota.supported, false);
+
+      // POST /api/sessions/archive (archive + unregister) and hub_unregister_agent({ archive: true }) on noop adapter
+      {
+        const archHttpRes = await fetch(`${noopHttpUrl}/api/sessions/archive`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'shorthand-worker', archived: true, unregister: true }),
+        });
+        assert.equal(archHttpRes.status, 200);
+        const archHttpJson = await archHttpRes.json();
+        assert.equal(archHttpJson.ok, true);
+        assert.equal(archHttpJson.noop, true);
+        assert.equal(archHttpJson.archived, true);
+        assert.equal(archHttpJson.unregistered, 'shorthand-worker');
+
+        const rawArchId = randomUUID();
+        const unarchHttpRes = await fetch(`${noopHttpUrl}/api/sessions/archive`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: rawArchId, archived: false }),
+        });
+        assert.equal(unarchHttpRes.status, 200);
+        const unarchHttpJson = await unarchHttpRes.json();
+        assert.equal(unarchHttpJson.ok, true);
+        assert.equal(unarchHttpJson.sessionId, rawArchId);
+        assert.equal(unarchHttpJson.archived, false);
+
+        const unregWithArchive = await noopMcp.callTool('hub_unregister_agent', {
+          name: 'noop-worker',
+          archive: true,
+        });
+        assert.equal(unregWithArchive.data.ok, true);
+        assert.equal(unregWithArchive.data.removed, 'noop-worker');
+        assert.equal(unregWithArchive.data.archived, true);
+        assert.equal(unregWithArchive.data.archiveResult?.ok, true);
+      }
       assert.ok(apiState.agents.some((a) => a.name === 'claude-lead'));
       const savedDecision = apiState.notifications.find((n) => n.id === decisionNotif.id);
       assert.equal(savedDecision.userResponse.note, 'Ship to staging first.');
@@ -1896,6 +2003,7 @@ appendFileSync(${JSON.stringify(cmdLog)}, JSON.stringify({
   op,
   argv: process.argv.slice(2),
   sessionId: process.env.HUB_SESSION_ID || '',
+  archived: process.env.HUB_ARCHIVED || '',
   title: process.env.HUB_TITLE || '',
   model: process.env.HUB_MODEL || '',
   prompt: process.env.HUB_PROMPT || '',
@@ -1917,6 +2025,8 @@ if (op === 'spawn') {
     planTier: 'Command Test Plan',
     quota: { 'gemini-5h': { remaining_fraction: 0.85 } },
   }));
+} else if (op === 'archive') {
+  process.stdout.write(JSON.stringify({ archived: process.env.HUB_ARCHIVED === 'true', sessionId: process.env.HUB_SESSION_ID }));
 } else if (op === 'metadata') {
   process.stdout.write(JSON.stringify({ ok: true, adapter: 'command', sessionId: process.env.HUB_SESSION_ID }));
 } else {
@@ -1935,6 +2045,7 @@ if (op === 'spawn') {
       PERSONAL_HUB_CMD_SEND: JSON.stringify([cmdScript, 'send', '{{SESSION_ID}}']),
       PERSONAL_HUB_CMD_META: JSON.stringify([cmdScript, 'meta', '{{SESSION_ID}}']),
       PERSONAL_HUB_CMD_QUOTA: JSON.stringify([cmdScript, 'quota', '{{DATA_DIR}}']),
+      PERSONAL_HUB_CMD_ARCHIVE: JSON.stringify([cmdScript, 'archive', '{{SESSION_ID}}', '{{ARCHIVED}}']),
       PERSONAL_HUB_RETRY_DELAYS_MS: '0,0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -2079,12 +2190,33 @@ if (op === 'spawn') {
       assert.equal(cmdThreadSend.data.ok, true);
       assert.equal(cmdThreadSend.data.threadId, cmdThreadId);
 
+      // Command adapter archiveSession via hub_archive_session + unconfigured command adapter unit check
+      assert.equal(cmdStatus.data.capabilities?.archiveSession, true, 'command adapter with PERSONAL_HUB_CMD_ARCHIVE must report capabilities.archiveSession=true');
+      const cmdArchiveRes = await cmdMcp.callTool('hub_archive_session', {
+        target: 'cmd-worker',
+        archived: true,
+        from: 'test-runner',
+      });
+      assert.equal(cmdArchiveRes.data.ok, true);
+      assert.equal(cmdArchiveRes.data.sessionId, cmdSpawn.data.sessionId);
+      assert.equal(cmdArchiveRes.data.archived, true);
+
+      const uncfgCmdAdapter = createCommandAdapter({ archiveCmd: '' });
+      assert.equal(uncfgCmdAdapter.canArchiveSession(), false);
+      const uncfgArchRes = await uncfgCmdAdapter.archiveSession(cmdSpawn.data.sessionId);
+      assert.equal(uncfgArchRes.ok, false);
+      assert.equal(uncfgArchRes.unsupported, true);
+
       const recordedLines = readFileSync(cmdLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
       const spawnRec = recordedLines.find((r) => r.op === 'spawn' && r.title === 'Cmd Worker $(uname)');
       assert.equal(spawnRec.prompt, trickyPrompt);
       assert.deepEqual(spawnRec.argv, ['spawn', 'Cmd Worker $(uname)', 'sonnet']);
       const threadSendRec = recordedLines.find((r) => r.op === 'send' && r.message.includes('Threaded command reply'));
       assert.ok(threadSendRec?.message.includes(`Thread: ${cmdThreadId}`), 'Delivered envelope must include Thread: header');
+      const archiveRec = recordedLines.find((r) => r.op === 'archive' && r.sessionId === cmdSpawn.data.sessionId);
+      assert.ok(archiveRec, 'Command archive call must be recorded');
+      assert.equal(archiveRec.archived, 'true');
+      assert.deepEqual(archiveRec.argv, ['archive', cmdSpawn.data.sessionId, 'true']);
     } finally {
       await cmdMcp.close();
     }

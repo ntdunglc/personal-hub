@@ -59,6 +59,7 @@ export function getApiRouteTable(ops) {
     { method: 'POST', path: '/api/quota/refresh', handler: () => ops.refreshQuota() },
     { method: 'POST', path: '/api/agents/register', handler: (d) => ops.registerAgent(d) },
     { method: 'POST', path: '/api/agents/spawn', handler: (d) => ops.spawnSession(d) },
+    { method: 'POST', path: '/api/sessions/archive', handler: (d) => ops.archiveSession(d) },
     { method: 'POST', path: '/api/agents/handoff', handler: (d) => ops.handoffAgent(d) },
     { method: 'POST', path: '/api/agents/unregister', handler: (d) => ops.unregisterAgent(d) },
     { method: 'POST', path: '/api/agents/send', handler: (d) => ops.sendToAgent(d) },
