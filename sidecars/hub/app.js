@@ -11,7 +11,9 @@ let agentQuery = '';
 let agentFilter = 'all';
 let scheduleQuery = '';
 let scheduleFilter = 'all';
+let inboxQuery = '';
 let inboxFilter = 'all';
+let selectedInboxId = null;
 let logQuery = '';
 
 // Remember which <details> sections the user expanded across background polls
@@ -385,44 +387,204 @@ function renderSchedules() {
   }).join('');
 }
 
-function renderInbox() {
-  const list = (hubState.notifications || []).filter((n) => {
-    if (inboxFilter === 'unread') return !n.read;
-    if (inboxFilter !== 'all') return n.kind === inboxFilter;
+function formatInboxShortTime(ms) {
+  if (!ms) return '—';
+  const diff = Date.now() - ms;
+  if (diff >= 0 && diff < 60 * 60 * 1000) return ago(ms);
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return String(ms);
+  const now = new Date();
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function getFilteredInbox() {
+  const q = inboxQuery.trim().toLowerCase();
+  return (hubState.notifications || []).filter((n) => {
+    if (inboxFilter === 'unread' && n.read) return false;
+    if (inboxFilter !== 'all' && inboxFilter !== 'unread' && n.kind !== inboxFilter) return false;
+    if (q) {
+      const hay = [
+        n.from,
+        n.to,
+        n.title,
+        n.subtitle,
+        n.topic,
+        n.kind,
+        n.messageKind,
+        n.message,
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
+}
+
+function resolveReplyTarget(n) {
+  const raw = String(n?.from || '').trim().replace(/^@+/, '');
+  if (!raw) return null;
+  const low = raw.toLowerCase();
+  const match = (hubState.agents || []).find(
+    (a) =>
+      a.name?.toLowerCase() === low ||
+      a.displayName?.toLowerCase() === low ||
+      a.conversationId?.toLowerCase() === low
+  );
+  if (match) return match.name;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
+    return raw;
+  }
+  return null;
+}
+
+function openWakeMessageModal(target, title = '') {
+  const form = $('#form-message');
+  form.reset();
+  form.elements.target.value = target;
+  if (title) form.elements.title.value = title;
+  $('#msg-target-label').textContent = `Delivering via agentapi send-message to @${target}`;
+  $('#dlg-message').showModal();
+  if (title) form.elements.message.focus();
+}
+
+function renderInboxReader(msg, filteredList) {
+  const controls = $('#inbox-controls');
+  const listEl = $('#inbox-list');
+  const readerEl = $('#inbox-reader');
+
+  controls.hidden = true;
+  listEl.hidden = true;
+  readerEl.hidden = false;
+
+  const navList = filteredList.some((x) => x.id === msg.id)
+    ? filteredList
+    : (hubState.notifications || []);
+  const idx = navList.findIndex((x) => x.id === msg.id);
+  const prevMsg = idx > 0 ? navList[idx - 1] : null;
+  const nextMsg = idx >= 0 && idx < navList.length - 1 ? navList[idx + 1] : null;
+
+  const replyTarget = resolveReplyTarget(msg);
+  const replyTitle = msg.title
+    ? (/^re:\s/i.test(msg.title) ? msg.title : `Re: ${msg.title}`)
+    : '';
+  const hasExtra = Boolean(msg.payload || msg.delivery);
+  const badgeText = msg.messageKind ? `${msg.kind}:${msg.messageKind}` : (msg.topic || msg.kind);
+
+  readerEl.innerHTML = `
+    <div class="reader-toolbar">
+      <div class="reader-nav">
+        <button type="button" class="btn btn-sm" data-reader-back>← Back to Inbox</button>
+        <button type="button" class="btn btn-sm" data-reader-nav="${esc(prevMsg?.id || '')}" ${prevMsg ? '' : 'disabled'} title="Previous message">↑</button>
+        <button type="button" class="btn btn-sm" data-reader-nav="${esc(nextMsg?.id || '')}" ${nextMsg ? '' : 'disabled'} title="Next message">↓</button>
+      </div>
+      <div class="btn-group">
+        ${replyTarget ? `<button type="button" class="btn btn-sm btn-primary" data-reader-reply="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">↩ Reply</button>` : ''}
+        ${!msg.read ? `<button type="button" class="btn btn-sm" data-read-id="${esc(msg.id)}">✓ Mark Read</button>` : ''}
+      </div>
+    </div>
+    <article class="reader-card">
+      <div class="reader-header">
+        <div class="reader-subject-row">
+          <h3 class="reader-subject">${esc(msg.title || '(No subject)')}</h3>
+          <span class="badge accent badge-xs">${esc(badgeText)}</span>
+        </div>
+        <dl class="reader-meta">
+          <dt>From</dt><dd class="mono">${esc(msg.from || '—')}</dd>
+          <dt>To</dt><dd class="mono">${esc(msg.to || '—')}</dd>
+          <dt>Date</dt><dd>${esc(fmtTime(msg.createdAt))} <span class="muted">(${ago(msg.createdAt)})</span></dd>
+          ${msg.topic ? `<dt>Topic</dt><dd class="mono">${esc(msg.topic)}</dd>` : ''}
+        </dl>
+      </div>
+      <div class="reader-body">${esc(msg.message || msg.subtitle || '(Empty message)')}</div>
+      ${hasExtra ? `
+        <div class="reader-footer">
+          <details class="details-inline" data-details-key="notif:${esc(msg.id)}" ${openDetailsKeys.has(`notif:${msg.id}`) ? 'open' : ''}>
+            <summary>Delivery Receipt &amp; Raw Payload</summary>
+            <div class="details-body">
+              <dl class="kv-grid">
+                <dt>ID</dt><dd class="mono">${esc(msg.id)}</dd>
+                <dt>Kind / Read</dt><dd class="mono">${esc(msg.kind)} / ${String(!!msg.read)}</dd>
+              </dl>
+              ${msg.payload ? `<pre class="prompt-pre">${esc(JSON.stringify(msg.payload, null, 2))}</pre>` : ''}
+              ${msg.delivery ? `<pre class="prompt-pre">${esc(JSON.stringify(msg.delivery, null, 2))}</pre>` : ''}
+            </div>
+          </details>
+        </div>` : ''}
+    </article>`;
+}
+
+function renderInbox() {
+  const list = getFilteredInbox();
+  const unreadInView = list.filter((n) => !n.read).length;
+  $('#inbox-count').textContent = unreadInView
+    ? `${list.length} (${unreadInView} unread)`
+    : `${list.length} ${list.length === 1 ? 'message' : 'messages'}`;
+
+  if (selectedInboxId) {
+    const activeMsg = (hubState.notifications || []).find((n) => n.id === selectedInboxId);
+    if (activeMsg) {
+      renderInboxReader(activeMsg, list);
+      return;
+    }
+    selectedInboxId = null;
+  }
+
+  $('#inbox-controls').hidden = false;
+  $('#inbox-list').hidden = false;
+  $('#inbox-reader').hidden = true;
+  $('#inbox-reader').innerHTML = '';
+
   if (!list.length) {
     $('#inbox-list').innerHTML = `<div class="empty">No notifications or events match this filter.</div>`;
     return;
   }
+
   $('#inbox-list').innerHTML = list.map((n) => {
-    const hasExtra = Boolean(n.payload || n.delivery);
+    const snippet = String(n.message || n.subtitle || '').replace(/\s+/g, ' ').trim();
+    const badgeLabel = n.messageKind || n.topic || n.kind;
     return `
-      <article class="card ${n.read ? '' : 'unread'}">
-        <div class="card-row">
-          <div>
-            <h3 class="card-title">${esc(n.title)}</h3>
-            <p class="muted">${esc(n.from)} → ${esc(n.to)} · ${ago(n.createdAt)} (${esc(fmtTime(n.createdAt))})</p>
-          </div>
-          <span class="badge accent">${esc(n.topic || n.kind)}</span>
+      <button type="button" class="mail-row ${n.read ? '' : 'unread'}" data-open-mail="${esc(n.id)}">
+        <div class="mail-row-top">
+          <span class="mail-route mono">
+            ${n.read ? '' : '<span class="mail-unread-dot" aria-label="Unread"></span>'}
+            <span>${esc(n.from || 'system')} → ${esc(n.to || 'user')}</span>
+          </span>
+          <span class="mail-time">${esc(formatInboxShortTime(n.createdAt))}</span>
         </div>
-        ${n.subtitle ? `<p class="muted">${esc(n.subtitle)}</p>` : ''}
-        ${n.message ? `<p style="margin:0;white-space:pre-wrap;">${esc(n.message)}</p>` : ''}
-        ${hasExtra ? `
-          <details class="details-inline" data-details-key="notif:${esc(n.id)}" ${openDetailsKeys.has(`notif:${n.id}`) ? 'open' : ''}>
-            <summary>Delivery Receipt &amp; Payload (${esc(n.kind)})</summary>
-            <div class="details-body">
-              <dl class="kv-grid">
-                <dt>ID</dt><dd class="mono">${esc(n.id)}</dd>
-                <dt>Kind / Read</dt><dd class="mono">${esc(n.kind)} / ${String(!!n.read)}</dd>
-              </dl>
-              ${n.payload ? `<pre class="prompt-pre">${esc(JSON.stringify(n.payload, null, 2))}</pre>` : ''}
-              ${n.delivery ? `<pre class="prompt-pre">${esc(JSON.stringify(n.delivery, null, 2))}</pre>` : ''}
-            </div>
-          </details>` : ''}
-        ${!n.read ? `<div class="card-actions"><button type="button" class="btn btn-sm" data-read-id="${esc(n.id)}">✓ Mark Read</button></div>` : ''}
-      </article>`;
+        <div class="mail-row-bottom">
+          <span class="mail-subject-line">
+            <span class="mail-subject">${esc(n.title || '(No subject)')}</span>
+            ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
+          </span>
+          <span class="badge badge-xs">${esc(badgeLabel)}</span>
+        </div>
+      </button>`;
   }).join('');
+}
+
+async function openInboxMessage(id) {
+  if (!id) return;
+  selectedInboxId = id;
+  const msg = (hubState.notifications || []).find((n) => n.id === id);
+  const wasUnread = Boolean(msg && !msg.read);
+  if (wasUnread) {
+    msg.read = true;
+    if (hubState.counts && typeof hubState.counts.unreadNotifications === 'number') {
+      hubState.counts.unreadNotifications = Math.max(0, hubState.counts.unreadNotifications - 1);
+      $('#stat-unread').textContent = `${hubState.counts.unreadNotifications}/${hubState.counts.notifications ?? hubState.notifications.length}`;
+    }
+  }
+  renderInbox();
+  if (wasUnread) {
+    await postJson('/api/notifications/read', { id });
+    loadState();
+  }
 }
 
 function renderLogs() {
@@ -479,6 +641,7 @@ async function loadState(force = false) {
 $('#btn-refresh').addEventListener('click', () => loadState(true));
 $('#agent-search').addEventListener('input', (e) => { agentQuery = e.target.value; renderAgents(); });
 $('#schedule-search').addEventListener('input', (e) => { scheduleQuery = e.target.value; renderSchedules(); });
+$('#inbox-search').addEventListener('input', (e) => { inboxQuery = e.target.value; renderInbox(); });
 $('#log-search').addEventListener('input', (e) => { logQuery = e.target.value; renderLogs(); });
 
 $('#agent-filters').addEventListener('click', (e) => {
@@ -566,11 +729,7 @@ $('#submit-register').addEventListener('click', async () => {
 $('#panel-agents').addEventListener('click', async (e) => {
   const wake = e.target.closest('[data-wake]');
   if (wake) {
-    const name = wake.dataset.wake;
-    $('#form-message').reset();
-    $('#form-message [name="target"]').value = name;
-    $('#msg-target-label').textContent = `Delivering via agentapi send-message to @${name}`;
-    $('#dlg-message').showModal();
+    openWakeMessageModal(wake.dataset.wake);
     return;
   }
   const open = e.target.closest('[data-open-conv]');
@@ -699,11 +858,32 @@ $('#submit-event').addEventListener('click', async () => {
   loadState();
 });
 
-$('#inbox-list').addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-read-id]');
-  if (!btn) return;
-  await postJson('/api/notifications/read', { id: btn.dataset.readId });
-  loadState();
+$('#inbox-list').addEventListener('click', (e) => {
+  const row = e.target.closest('[data-open-mail]');
+  if (row) openInboxMessage(row.dataset.openMail);
+});
+
+$('#inbox-reader').addEventListener('click', async (e) => {
+  if (e.target.closest('[data-reader-back]')) {
+    selectedInboxId = null;
+    renderInbox();
+    return;
+  }
+  const nav = e.target.closest('[data-reader-nav]');
+  if (nav && nav.dataset.readerNav) {
+    await openInboxMessage(nav.dataset.readerNav);
+    return;
+  }
+  const reply = e.target.closest('[data-reader-reply]');
+  if (reply) {
+    openWakeMessageModal(reply.dataset.readerReply, reply.dataset.replyTitle || '');
+    return;
+  }
+  const readBtn = e.target.closest('[data-read-id]');
+  if (readBtn) {
+    await postJson('/api/notifications/read', { id: readBtn.dataset.readId });
+    loadState();
+  }
 });
 
 $('#btn-mark-read').addEventListener('click', async () => {

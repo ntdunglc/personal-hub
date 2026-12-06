@@ -567,3 +567,191 @@ dialog::backdrop {
   font-size: 0.68rem;
   white-space: nowrap;
 }
+
+/* ===== INBOX EMAIL APP UI ===== */
+.inbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.mail-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hub-border);
+  border-radius: 10px;
+  background: var(--hub-surface);
+  overflow: hidden;
+}
+.mail-list:has(> .empty) {
+  border: 0;
+  background: transparent;
+}
+.mail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  inline-size: 100%;
+  text-align: start;
+  padding: 0.62rem 0.78rem;
+  border: 0;
+  border-block-end: 1px solid var(--hub-border);
+  background: transparent;
+  color: var(--hub-text);
+  font: inherit;
+  cursor: pointer;
+}
+.mail-row:last-child { border-block-end: 0; }
+.mail-row:hover {
+  background: color-mix(in srgb, var(--hub-elev) 62%, transparent);
+}
+.mail-row:focus-visible {
+  outline: 2px solid var(--hub-accent);
+  outline-offset: -2px;
+}
+.mail-row.unread {
+  background: color-mix(in srgb, var(--hub-accent) 7%, var(--hub-surface));
+}
+.mail-row.unread:hover {
+  background: color-mix(in srgb, var(--hub-accent) 12%, var(--hub-surface));
+}
+.mail-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+.mail-route {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--hub-muted-fg);
+}
+.mail-row.unread .mail-route {
+  color: var(--hub-text);
+  font-weight: 600;
+}
+.mail-unread-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--hub-accent);
+  flex-shrink: 0;
+}
+.mail-time {
+  flex-shrink: 0;
+  font-size: 0.71rem;
+  color: var(--hub-muted-fg);
+  white-space: nowrap;
+}
+.mail-row-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+.mail-subject-line {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  min-inline-size: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.mail-subject {
+  font-size: 0.81rem;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+  max-inline-size: 62%;
+}
+.mail-row.unread .mail-subject {
+  font-weight: 700;
+  color: var(--hub-text);
+}
+.mail-snippet {
+  font-size: 0.75rem;
+  color: var(--hub-muted-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+.mail-reader {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.reader-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding-block-end: 0.55rem;
+  border-block-end: 1px solid var(--hub-border);
+}
+.reader-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.reader-card {
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.reader-header {
+  padding: 0.85rem 0.95rem;
+  border-block-end: 1px solid var(--hub-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.reader-subject-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.reader-subject {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  line-height: 1.3;
+  word-break: break-word;
+  color: var(--hub-text);
+}
+.reader-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.18rem 0.65rem;
+  margin: 0;
+  font-size: 0.75rem;
+}
+.reader-meta dt { color: var(--hub-muted-fg); font-weight: 600; }
+.reader-meta dd { margin: 0; color: var(--hub-text); word-break: break-word; }
+.reader-body {
+  padding: 0.95rem;
+  font-size: 0.83rem;
+  line-height: 1.62;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--hub-text);
+}
+.reader-footer {
+  padding: 0.65rem 0.95rem;
+  border-block-start: 1px solid var(--hub-border);
+  background: var(--hub-elev);
+}
