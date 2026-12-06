@@ -192,13 +192,16 @@ function renderQuickSwitchTable(list) {
     return `
       <tr>
         <td>
-          <button type="button" class="agent-link-btn mono" data-open-conv="${esc(a.conversationId)}" title="Switch to @${esc(a.name)} (${esc(a.effectiveStatus)})">
-            <span class="dot-sm ${stClass}" aria-hidden="true"></span>
-            <span>@${esc(a.name)}</span>
-          </button>
+          <div class="qs-agent-cell">
+            <button type="button" class="agent-link-btn mono" data-open-conv="${esc(a.conversationId)}" title="Switch to @${esc(a.name)} (${esc(a.effectiveStatus)})">
+              <span class="dot-sm ${stClass}" aria-hidden="true"></span>
+              <span>@${esc(a.name)}</span>
+            </button>
+            ${a.reportsTo ? `<span class="qs-sub-mgr mono">↑ @${esc(a.reportsTo)}</span>` : ''}
+          </div>
         </td>
         <td><span class="badge badge-xs ${typeMeta.cls}">${typeMeta.shortLabel}</span></td>
-        <td class="mono muted">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</td>
+        <td class="mono muted col-reports-to">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</td>
         <td>
           <span class="qs-actions">
             <button type="button" class="btn btn-xs" data-open-conv="${esc(a.conversationId)}" title="Open @${esc(a.name)} chat">↗ Open</button>
@@ -214,13 +217,13 @@ function renderQuickSwitchTable(list) {
       <span>Quick Switch</span>
       <span>${sorted.length} ${sorted.length === 1 ? 'agent' : 'agents'}</span>
     </div>
-    <div class="table-scroll">
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Quick switch agents">
       <table class="quick-table" aria-label="Quick switch agents">
         <thead>
           <tr>
             <th>Agent</th>
             <th>Tier</th>
-            <th>Reports To</th>
+            <th class="col-reports-to">Reports To</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -454,14 +457,7 @@ function openWakeMessageModal(target, title = '') {
 }
 
 function renderInboxReader(msg, filteredList) {
-  const controls = $('#inbox-controls');
-  const listEl = $('#inbox-list');
   const readerEl = $('#inbox-reader');
-
-  controls.hidden = true;
-  listEl.hidden = true;
-  readerEl.hidden = false;
-
   const navList = filteredList.some((x) => x.id === msg.id)
     ? filteredList
     : (hubState.notifications || []);
@@ -519,53 +515,67 @@ function renderInboxReader(msg, filteredList) {
     </article>`;
 }
 
+let lastReaderIdRendered = null;
 function renderInbox() {
+  const listEl = $('#inbox-list');
+  const readerEl = $('#inbox-reader');
+  const shellEl = $('#inbox-shell');
+  const listScroll = listEl.scrollTop;
+  const readerScroll = readerEl.scrollTop;
+
   const list = getFilteredInbox();
   const unreadInView = list.filter((n) => !n.read).length;
   $('#inbox-count').textContent = unreadInView
     ? `${list.length} (${unreadInView} unread)`
     : `${list.length} ${list.length === 1 ? 'message' : 'messages'}`;
 
-  if (selectedInboxId) {
-    const activeMsg = (hubState.notifications || []).find((n) => n.id === selectedInboxId);
-    if (activeMsg) {
-      renderInboxReader(activeMsg, list);
-      return;
-    }
-    selectedInboxId = null;
-  }
+  const activeMsg = selectedInboxId
+    ? (hubState.notifications || []).find((n) => n.id === selectedInboxId) || null
+    : null;
+  if (!activeMsg) selectedInboxId = null;
 
-  $('#inbox-controls').hidden = false;
-  $('#inbox-list').hidden = false;
-  $('#inbox-reader').hidden = true;
-  $('#inbox-reader').innerHTML = '';
+  shellEl.dataset.reading = activeMsg ? 'true' : 'false';
 
   if (!list.length) {
-    $('#inbox-list').innerHTML = `<div class="empty">No notifications or events match this filter.</div>`;
-    return;
+    listEl.innerHTML = `<div class="empty">No notifications or events match this filter.</div>`;
+  } else {
+    listEl.innerHTML = list.map((n) => {
+      const snippet = String(n.message || n.subtitle || '').replace(/\s+/g, ' ').trim();
+      const badgeLabel = n.messageKind || n.topic || n.kind;
+      const isSelected = Boolean(activeMsg && n.id === activeMsg.id);
+      return `
+        <button type="button" class="mail-row ${n.read ? '' : 'unread'} ${isSelected ? 'selected' : ''}" data-open-mail="${esc(n.id)}" ${isSelected ? 'aria-current="true"' : ''}>
+          <div class="mail-row-top">
+            <span class="mail-route mono">
+              ${n.read ? '' : '<span class="mail-unread-dot" aria-label="Unread"></span>'}
+              <span>${esc(n.from || 'system')} → ${esc(n.to || 'user')}</span>
+            </span>
+            <span class="mail-time">${esc(formatInboxShortTime(n.createdAt))}</span>
+          </div>
+          <div class="mail-row-bottom">
+            <span class="mail-subject-line">
+              <span class="mail-subject">${esc(n.title || '(No subject)')}</span>
+              ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
+            </span>
+            <span class="badge badge-xs">${esc(badgeLabel)}</span>
+          </div>
+        </button>`;
+    }).join('');
   }
+  listEl.scrollTop = listScroll;
 
-  $('#inbox-list').innerHTML = list.map((n) => {
-    const snippet = String(n.message || n.subtitle || '').replace(/\s+/g, ' ').trim();
-    const badgeLabel = n.messageKind || n.topic || n.kind;
-    return `
-      <button type="button" class="mail-row ${n.read ? '' : 'unread'}" data-open-mail="${esc(n.id)}">
-        <div class="mail-row-top">
-          <span class="mail-route mono">
-            ${n.read ? '' : '<span class="mail-unread-dot" aria-label="Unread"></span>'}
-            <span>${esc(n.from || 'system')} → ${esc(n.to || 'user')}</span>
-          </span>
-          <span class="mail-time">${esc(formatInboxShortTime(n.createdAt))}</span>
-        </div>
-        <div class="mail-row-bottom">
-          <span class="mail-subject-line">
-            <span class="mail-subject">${esc(n.title || '(No subject)')}</span>
-            ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
-          </span>
-          <span class="badge badge-xs">${esc(badgeLabel)}</span>
-        </div>
-      </button>`;
-  }).join('');
+  if (activeMsg) {
+    renderInboxReader(activeMsg, list);
+    readerEl.scrollTop = lastReaderIdRendered === activeMsg.id ? readerScroll : 0;
+    lastReaderIdRendered = activeMsg.id;
+  } else {
+    lastReaderIdRendered = null;
+    readerEl.innerHTML = `
+      <div class="reader-empty">
+        <strong>Select a message to read</strong>
+        <span class="muted">Click any item in the inbox to inspect its full message, metadata, or reply.</span>
+      </div>`;
+  }
 }
 
 async function openInboxMessage(id) {

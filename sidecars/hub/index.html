@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=7">
+  <link rel="stylesheet" href="/styles.css?v=8">
 </head>
 <body>
   <header class="topbar">
@@ -79,29 +79,33 @@
       <!-- NOTIFICATIONS & EVENTS PANEL -->
       <section role="tabpanel" aria-labelledby="tab-inbox" id="panel-inbox" hidden="until-found">
         <div class="panel-body">
-          <div id="inbox-controls" class="stack">
-            <div class="panel-toolbar">
-              <input type="search" id="inbox-search" placeholder="Search sender, recipient, subject, topic, or message…" aria-label="Search inbox">
-              <div class="btn-group">
-                <button type="button" class="btn btn-primary btn-sm" id="btn-open-notify">🔔 Notify Me</button>
-                <button type="button" class="btn btn-sm" id="btn-open-event">⚡ Emit Event</button>
-                <button type="button" class="btn btn-sm" id="btn-mark-read">Mark all read</button>
+          <div id="inbox-shell" class="inbox-shell" data-reading="false">
+            <div id="inbox-controls" class="inbox-controls stack">
+              <div class="panel-toolbar">
+                <input type="search" id="inbox-search" placeholder="Search sender, recipient, subject, topic, or message…" aria-label="Search inbox">
+                <div class="btn-group">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-open-notify">🔔 Notify Me</button>
+                  <button type="button" class="btn btn-sm" id="btn-open-event">⚡ Emit Event</button>
+                  <button type="button" class="btn btn-sm" id="btn-mark-read">Mark all read</button>
+                </div>
+              </div>
+              <div class="inbox-bar">
+                <div class="filter-pills" id="inbox-filters" role="group" aria-label="Filter notifications by kind">
+                  <button type="button" class="pill" data-ifilter="all" aria-pressed="true">All</button>
+                  <button type="button" class="pill" data-ifilter="unread" aria-pressed="false">Unread</button>
+                  <button type="button" class="pill" data-ifilter="user_notification" aria-pressed="false">macOS</button>
+                  <button type="button" class="pill" data-ifilter="agent_message" aria-pressed="false">Agent Msgs</button>
+                  <button type="button" class="pill" data-ifilter="event" aria-pressed="false">Events</button>
+                  <button type="button" class="pill" data-ifilter="schedule_run" aria-pressed="false">Schedules</button>
+                </div>
+                <span class="muted" id="inbox-count">0 messages</span>
               </div>
             </div>
-            <div class="inbox-bar">
-              <div class="filter-pills" id="inbox-filters" role="group" aria-label="Filter notifications by kind">
-                <button type="button" class="pill" data-ifilter="all" aria-pressed="true">All</button>
-                <button type="button" class="pill" data-ifilter="unread" aria-pressed="false">Unread</button>
-                <button type="button" class="pill" data-ifilter="user_notification" aria-pressed="false">macOS</button>
-                <button type="button" class="pill" data-ifilter="agent_message" aria-pressed="false">Agent Msgs</button>
-                <button type="button" class="pill" data-ifilter="event" aria-pressed="false">Events</button>
-                <button type="button" class="pill" data-ifilter="schedule_run" aria-pressed="false">Schedules</button>
-              </div>
-              <span class="muted" id="inbox-count">0 messages</span>
+            <div class="inbox-split">
+              <div id="inbox-list" class="mail-list"></div>
+              <div id="inbox-reader" class="mail-reader"></div>
             </div>
           </div>
-          <div id="inbox-list" class="mail-list"></div>
-          <div id="inbox-reader" class="mail-reader" hidden></div>
         </div>
       </section>
 
@@ -373,6 +377,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/app.js?v=7"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>
