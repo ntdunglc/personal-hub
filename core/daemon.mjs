@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Standalone runtime-agnostic Personal Hub daemon (zero sidecar_sdk dependency).
-// Suitable for Claude Code, Codex, Gemini CLI, OpenCode, or headless hosts.
+// Suitable for Claude Code, Codex, Gemini CLI, OpenCode, or headless/localhost dashboard hosts.
 
 import { createServer as createHttpServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createAdapter } from '../adapters/index.mjs';
+import { createHttpHandler } from './http.mjs';
 import { createHub } from './hub.mjs';
 
 function parseArgs(argv) {
@@ -14,16 +15,24 @@ function parseArgs(argv) {
     if (arg.startsWith('--data-dir=')) opts.dataDir = arg.slice('--data-dir='.length);
     else if (arg.startsWith('--adapter=')) opts.adapter = arg.slice('--adapter='.length);
     else if (arg.startsWith('--timezone=')) opts.timezone = arg.slice('--timezone='.length);
-    else if (arg.startsWith('--http-port=')) {
-      const n = Number(arg.slice('--http-port='.length));
-      if (Number.isInteger(n) && n >= 0 && n <= 65535) opts.httpPort = n;
-    }
+    else if (arg.startsWith('--http-port=')) opts.httpPortRaw = arg.slice('--http-port='.length);
   }
   return opts;
 }
 
+function parseHttpPort(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`Invalid HTTP port "${s}" (expected integer 0..65535)`);
+  }
+  return n;
+}
+
 const args = parseArgs(process.argv.slice(2));
 const dataDir = args.dataDir || process.env.PERSONAL_HUB_DATA_DIR || join(homedir(), '.personal-hub');
+const httpPort = parseHttpPort(args.httpPortRaw ?? process.env.PERSONAL_HUB_HTTP_PORT);
 const adapter = createAdapter(args.adapter);
 
 let httpServer = null;
@@ -41,12 +50,20 @@ const hub = createHub({
 hub.startIpcServer();
 hub.startScheduler({ initialDelayMs: 3000 });
 
-if (args.httpPort !== undefined) {
-  httpServer = createHttpServer((req, res) => hub.handleRpcRequest(req, res));
-  httpServer.listen(args.httpPort, '127.0.0.1', () => {
+if (httpPort !== null) {
+  const handler = createHttpHandler(hub);
+  httpServer = createHttpServer((req, res) => {
+    Promise.resolve(handler(req, res)).catch((err) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+    });
+  });
+  httpServer.listen(httpPort, '127.0.0.1', () => {
     const addr = httpServer.address();
-    const port = typeof addr === 'object' && addr ? addr.port : args.httpPort;
-    hub.addLog(`Standalone HTTP RPC listening at http://127.0.0.1:${port}`);
+    const port = typeof addr === 'object' && addr ? addr.port : httpPort;
+    hub.addLog(`Standalone Web UI & HTTP API listening at http://127.0.0.1:${port}`);
   });
 }
 

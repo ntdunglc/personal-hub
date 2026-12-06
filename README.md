@@ -6,10 +6,12 @@ An always-on, runtime-agnostic personal agent hub structured as a clean multi-ho
 
 ```text
 personal-hub/
-├── core/                      # 100% runtime-agnostic Hub engine, cron parser, standalone daemon
+├── core/                      # 100% runtime-agnostic Hub engine, cron parser, HTTP UI/API, daemon
 │   ├── hub.mjs                # createHub() engine, registry, scheduler, IPC, ops.spawnSession
 │   ├── cron.mjs               # Zero-dependency 5-field cron & wildcard topic matcher
-│   └── daemon.mjs             # Standalone Node.js daemon (zero sidecar_sdk dependency)
+│   ├── http.mjs               # Shared REST API route table & UI loader (for daemon & host wrappers)
+│   └── daemon.mjs             # Standalone Node.js daemon (optional --http-port localhost Web UI)
+├── ui/                        # Shared host-agnostic Web UI (index.html, app.js, styles.css)
 ├── adapters/                  # Pluggable runtime adapters
 │   ├── antigravity.mjs        # Antigravity CLI adapter (new-conversation, send-message, metadata)
 │   ├── command.mjs            # Shell-free PERSONAL_HUB_CMD_* adapter (Claude Code, Codex, Gemini CLI, etc.)
@@ -32,7 +34,7 @@ personal-hub/
 │       ├── rules/AGENTS.md    # Always-on Antigravity rules (plain markdown)
 │       ├── assets/logo.svg
 │       ├── skills -> ../../skills
-│       └── sidecars/hub/      # SidecarApp wrapper + Aux-Pane Web UI (index.html, app.js, styles.css)
+│       └── sidecars/hub/      # Thin SidecarApp wrapper serving ../../../../ui/ + /preload.js
 └── scripts/
     └── test-isolated.mjs      # Zero-dependency isolated E2E, symlink, & portability test harness
 ```
@@ -79,6 +81,10 @@ PERSONAL_HUB_ADAPTER=command \
 PERSONAL_HUB_CMD_SPAWN='["/path/to/spawn-session.sh", "{{TITLE}}", "{{MODEL}}"]' \
 PERSONAL_HUB_CMD_SEND='["/path/to/send-message.sh", "{{SESSION_ID}}"]' \
 node core/daemon.mjs --data-dir="$HOME/.personal-hub"
+
+# Enable the localhost Web UI & REST API dashboard (strictly bound to 127.0.0.1):
+node core/daemon.mjs --adapter=noop --http-port=3777
+# Open http://127.0.0.1:3777 (or set PERSONAL_HUB_HTTP_PORT=3777)
 ```
 
 Then point your MCP host at `node /path/to/personal-hub/mcp/server.mjs` and copy or symlink `skills/*` into your agent's skills folder. Commands invoked by `adapters/command.mjs` receive context via `HUB_SESSION_ID`, `HUB_TITLE`, `HUB_MODEL`, `HUB_PROMPT`, and `HUB_MESSAGE` env vars and safe `execFile` argv placeholders (`{{SESSION_ID}}`, `{{PROMPT}}`, `{{MESSAGE}}`, `{{TITLE}}`, `{{MODEL}}`, `{{PROFILE}}`) — never passed through `/bin/sh`.
@@ -96,7 +102,7 @@ When enabled in Antigravity (`customization://personal-hub`), the encapsulated p
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 14 JS/MJS files, `core/daemon.mjs` with `noop` & `command` adapters, `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin dir, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, `offlineFallback`, and zero host-specific strings across `skills/`):
+Run the zero-dependency isolated test suite (verifies all 15 JS/MJS files, `core/daemon.mjs` localhost HTTP dashboard & `noop`/`command` adapters, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test

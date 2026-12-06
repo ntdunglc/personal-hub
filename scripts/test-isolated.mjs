@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_CRON_MJS = join(ROOT, 'core', 'cron.mjs');
 const CORE_HUB_MJS = join(ROOT, 'core', 'hub.mjs');
+const CORE_HTTP_MJS = join(ROOT, 'core', 'http.mjs');
 const DAEMON_MJS = join(ROOT, 'core', 'daemon.mjs');
 const ADAPTER_EXEC_MJS = join(ROOT, 'adapters', 'exec.mjs');
 const ADAPTER_AGY_MJS = join(ROOT, 'adapters', 'antigravity.mjs');
@@ -22,7 +23,7 @@ const ADAPTER_CMD_MJS = join(ROOT, 'adapters', 'command.mjs');
 const ADAPTER_NOOP_MJS = join(ROOT, 'adapters', 'noop.mjs');
 const ADAPTER_INDEX_MJS = join(ROOT, 'adapters', 'index.mjs');
 const MAIN_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'main.mjs');
-const APP_JS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'app.js');
+const APP_JS = join(ROOT, 'ui', 'app.js');
 const CRON_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'cron.mjs');
 const AGY_MCP_MJS = join(ROOT, 'plugins', 'antigravity', 'mcp', 'server.mjs');
 const MCP_MJS = join(ROOT, 'mcp', 'server.mjs');
@@ -31,6 +32,7 @@ const SELF_TEST_MJS = join(ROOT, 'scripts', 'test-isolated.mjs');
 const ALL_JS_FILES = [
   CORE_CRON_MJS,
   CORE_HUB_MJS,
+  CORE_HTTP_MJS,
   DAEMON_MJS,
   ADAPTER_EXEC_MJS,
   ADAPTER_AGY_MJS,
@@ -73,8 +75,26 @@ registerHooks({
         shortCircuit: true,
         format: 'module',
         source: \`
+          import { writeFileSync } from 'node:fs';
           export class Response { constructor(body, opts = {}) { this.body = body; this.opts = opts; } }
-          export class SidecarApp { page() {} api() {} async run() {} }
+          export class SidecarApp {
+            constructor() { this.pages = {}; this.apis = []; }
+            page(path, fn) { this.pages[path] = fn; }
+            api(path, fn, method = 'GET') { this.apis.push({ path, fn, method }); }
+            async run() {
+              const out = process.env.MOCK_UI_SNAPSHOT_FILE;
+              if (out) {
+                const cssEntry = this.apis.find((a) => a.path === '/styles.css');
+                const cssRes = cssEntry ? await cssEntry.fn() : null;
+                writeFileSync(out, JSON.stringify({
+                  indexHtml: this.pages['/'] ? await this.pages['/']() : '',
+                  appJs: this.pages['/app.js'] ? await this.pages['/app.js']() : '',
+                  stylesCss: cssRes?.body || '',
+                  apiRoutes: this.apis.map((a) => a.method + ' ' + a.path),
+                }));
+              }
+            }
+          }
         \`,
       };
     }
@@ -829,16 +849,22 @@ try {
   await mcp.close();
   mcp = null;
 
-  // 18. Standalone core/daemon.mjs E2E (zero sidecar_sdk) with NOOP adapter & generic sessionId aliases
+  // 18. Standalone core/daemon.mjs E2E (zero sidecar_sdk) with NOOP adapter, localhost HTTP UI & sessionId aliases
   const noopDir = join(tmpDir, 'standalone-noop');
   const noopSock = join(noopDir, 'hub.sock');
-  const noopDaemon = spawn(process.execPath, [DAEMON_MJS, `--data-dir=${noopDir}`, '--adapter=noop'], {
+  const noopDaemon = spawn(process.execPath, [DAEMON_MJS, `--data-dir=${noopDir}`, '--adapter=noop', '--http-port=0'], {
     env: {
       ...process.env,
       PERSONAL_HUB_DATA_DIR: noopDir,
       PERSONAL_HUB_ADAPTER: 'noop',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let noopHttpUrl = null;
+  noopDaemon.stdout.setEncoding('utf8');
+  noopDaemon.stdout.on('data', (chunk) => {
+    const m = chunk.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+    if (m) noopHttpUrl = m[0];
   });
   try {
     for (let i = 0; i < 60 && !existsSync(noopSock); i++) {
@@ -898,6 +924,32 @@ try {
       assert.equal(handoffAlias.data.ok, true);
       assert.equal(handoffAlias.data.sessionId, rotatedNoopId);
       assert.equal(handoffAlias.data.agent.generation, 2);
+
+      // Verify standalone HTTP Web UI & REST API (bound strictly to 127.0.0.1, zero preload.js)
+      for (let i = 0; i < 40 && !noopHttpUrl; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(noopHttpUrl, 'Standalone daemon did not advertise 127.0.0.1 HTTP URL');
+      const uiHtmlRes = await fetch(`${noopHttpUrl}/`);
+      assert.equal(uiHtmlRes.status, 200);
+      const uiHtml = await uiHtmlRes.text();
+      assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
+      assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
+
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=10`);
+      assert.equal(uiJsRes.status, 200);
+      assert.ok((await uiJsRes.text()).includes('renderAgents'));
+
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=10`);
+      assert.equal(uiCssRes.status, 200);
+      assert.ok((await uiCssRes.text()).includes('--hub-bg'));
+
+      const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
+      assert.equal(apiStateRes.status, 200);
+      const apiState = await apiStateRes.json();
+      assert.equal(apiState.ok, true);
+      assert.equal(apiState.adapter, 'noop');
+      assert.ok(apiState.agents.some((a) => a.name === 'claude-lead'));
     } finally {
       await noopMcp.close();
     }
@@ -1044,7 +1096,7 @@ if (op === 'spawn') {
     if (cmdDaemon.exitCode === null) cmdDaemon.kill('SIGTERM');
   }
 
-  // 20. Skill portability check: zero host-specific references across all 5 skills
+  // 20. Portability checks: zero host-specific strings across skills/ and ui/
   const forbiddenSkillRe = /(antigravity|AGY|agentapi|sidecar:\/\/|invoke_subagent|GEMINI\.md|ANTIGRAVITY_|personal-hub_personal_hub_mcp|user_information|brain\/)/i;
   for (const skillName of ['personal-hub', 'chief-of-staff', 'long-running-agent', 'agent-home', 'handoff']) {
     const skillPath = join(ROOT, 'skills', skillName, 'SKILL.md');
@@ -1052,9 +1104,16 @@ if (op === 'spawn') {
     const match = content.match(forbiddenSkillRe);
     assert.equal(match, null, `Skill ${skillName}/SKILL.md contains host-specific string: ${match?.[0]}`);
   }
-  console.log('[test-isolated] Portability verified for all 5 skills.');
+  const forbiddenUiRe = /(antigravity|agentapi|preload\.js|\.gemini)/i;
+  for (const uiFile of ['index.html', 'app.js', 'styles.css']) {
+    const uiPath = join(ROOT, 'ui', uiFile);
+    const content = readFileSync(uiPath, 'utf8');
+    const match = content.match(forbiddenUiRe);
+    assert.equal(match, null, `UI file ui/${uiFile} contains host-specific string: ${match?.[0]}`);
+  }
+  console.log('[test-isolated] Portability verified for all 5 skills and 3 shared UI files.');
 
-  // 21. Symlinked plugins/antigravity invocation test (sidecar main.mjs, MCP shim, and skills symlink)
+  // 21. Symlinked plugins/antigravity invocation test (sidecar main.mjs with /preload.js injection, MCP shim, skills symlink)
   const linkedPluginDir = join(tmpDir, 'linked-agy-plugin');
   symlinkSync(join(ROOT, 'plugins', 'antigravity'), linkedPluginDir, 'dir');
   for (const skillName of ['personal-hub', 'chief-of-staff', 'long-running-agent', 'agent-home', 'handoff']) {
@@ -1064,6 +1123,7 @@ if (op === 'spawn') {
 
   const symDataDir = join(tmpDir, 'sym-agy-data');
   const symSock = join(symDataDir, 'hub.sock');
+  const agyUiSnapshot = join(tmpDir, 'agy-ui-snapshot.json');
   const symSidecar = spawn(
     process.execPath,
     ['--import', pathToFileURL(mockSdkLoader).href, join(linkedPluginDir, 'sidecars', 'hub', 'main.mjs')],
@@ -1072,15 +1132,25 @@ if (op === 'spawn') {
         ...process.env,
         PERSONAL_HUB_DATA_DIR: symDataDir,
         ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
+        MOCK_UI_SNAPSHOT_FILE: agyUiSnapshot,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     }
   );
   try {
-    for (let i = 0; i < 60 && !existsSync(symSock); i++) {
+    for (let i = 0; i < 60 && (!existsSync(symSock) || !existsSync(agyUiSnapshot)); i++) {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(existsSync(symSock), 'Symlinked AGY sidecar hub.sock did not appear');
+    assert.ok(existsSync(agyUiSnapshot), 'AGY sidecar UI snapshot did not appear');
+
+    const uiSnap = JSON.parse(readFileSync(agyUiSnapshot, 'utf8'));
+    assert.ok(uiSnap.indexHtml.includes('<script src="/preload.js"></script>\n</head>'), 'AGY wrapper must inject /preload.js before </head>');
+    assert.ok(uiSnap.appJs.includes('renderAgents'), 'AGY wrapper must serve shared app.js');
+    assert.ok(uiSnap.stylesCss.includes('--hub-bg'), 'AGY wrapper must serve shared styles.css');
+    assert.ok(uiSnap.apiRoutes.includes('GET /api/state'));
+    assert.ok(uiSnap.apiRoutes.includes('POST /api/agents/spawn'));
+
     const symMcp = createMcpClient({}, symDataDir, join(linkedPluginDir, 'mcp', 'server.mjs'));
     try {
       const symStatus = await symMcp.callTool('hub_status');

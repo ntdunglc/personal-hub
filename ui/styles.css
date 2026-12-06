@@ -65,7 +65,7 @@
     --hub-err: light-dark(var(--hub-err-light), var(--hub-err-dark));
   }
 
-  /* Bind cleanly to Antigravity host theme tokens without colliding with preload.js inline vars */
+  /* Bind cleanly to host theme tokens when injected, falling back to standalone light/dark vars */
   --hub-bg: var(--background, var(--hub-bg-fallback));
   --hub-surface: var(--card, var(--background, var(--hub-surface-fallback)));
   --hub-elev: var(--secondary, var(--muted, var(--hub-elev-fallback)));

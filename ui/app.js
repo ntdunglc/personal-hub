@@ -139,7 +139,7 @@ function render() {
   $('#hub-dot').className = `status-dot ${hubState.running ? 'online' : 'offline'}`;
   $('#hub-subtitle').textContent = hubState.running
     ? `Always-on · ${hubState.timezone || 'local'} · uptime ${Math.floor((hubState.uptimeSec || 0) / 60)}m`
-    : 'Sidecar offline';
+    : 'Hub offline';
   $('#stat-agents').textContent = `${c.onlineAgents ?? 0}/${c.agents ?? hubState.agents.length}`;
   $('#stat-agents-sub').textContent = 'Agents Online';
   $('#stat-schedules').textContent = `${c.activeSchedules ?? 0}/${c.schedules ?? hubState.schedules.length}`;
@@ -482,7 +482,7 @@ function openWakeMessageModal(target, title = '', kind = 'direct') {
   if (form.elements.kind) form.elements.kind.value = kind || 'direct';
   if (title) form.elements.title.value = title;
   const labelTarget = /^[0-9a-f]{8}-/i.test(target) ? `${target.slice(0, 8)}…` : `@${target}`;
-  $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via agentapi send-message to ${labelTarget}`;
+  $('#msg-target-label').textContent = `Delivering (${kind || 'direct'}) via Personal Hub (${hubState.adapter || 'adapter'}) to ${labelTarget}`;
   $('#dlg-message').showModal();
   if (title) form.elements.message.focus();
 }
@@ -638,6 +638,7 @@ function renderLogs() {
 function renderStore() {
   $('#runtime-kv').innerHTML = `
     <dt>Status</dt><dd class="mono">${hubState.running ? 'running' : 'offline'}</dd>
+    <dt>Adapter</dt><dd class="mono">${esc(hubState.adapter || '—')}</dd>
     <dt>Boot ID</dt><dd class="mono">${esc(hubState.bootId || '—')}</dd>
     <dt>Started At</dt><dd>${esc(fmtTime(hubState.startedAt))} (uptime ${hubState.uptimeSec ?? 0}s)</dd>
     <dt>Timezone</dt><dd class="mono">${esc(hubState.timezone || '—')}</dd>
@@ -665,7 +666,7 @@ async function loadState(force = false) {
     $('#hub-dot').className = `status-dot ${hubState.running ? 'online' : 'offline'}`;
     $('#hub-subtitle').textContent = hubState.running
       ? `Always-on · ${hubState.timezone || 'local'} · uptime ${Math.floor((hubState.uptimeSec || 0) / 60)}m`
-      : 'Sidecar offline';
+      : 'Hub offline';
     if (force || sig !== lastRenderedSig) {
       lastRenderedSig = sig;
       render();
@@ -797,7 +798,7 @@ $('#panel-agents').addEventListener('click', async (e) => {
   }
   const meta = e.target.closest('[data-meta-agent]');
   if (meta) {
-    $('#metadata-json').textContent = 'Fetching via agentapi get-conversation-metadata…';
+    $('#metadata-json').textContent = `Fetching via Personal Hub (${hubState.adapter || 'adapter'})…`;
     $('#dlg-metadata').showModal();
     const res = await postJson('/api/agents/metadata', { target: meta.dataset.metaAgent });
     $('#metadata-json').textContent = JSON.stringify(res, null, 2);
