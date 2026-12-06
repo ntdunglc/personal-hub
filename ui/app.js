@@ -612,7 +612,7 @@ function normParticipant(v) {
 
 function cleanDisplaySubject(raw) {
   let s = String(raw || '').trim();
-  const prefixRe = /^(?:(?:re|fwd?)\s*:\s*|\[(?:done|partial|blocked|delegation|onboarding|briefing|report)\]\s*)/i;
+  const prefixRe = /^(?:(?:re|fwd?)\s*:\s*|\[(?:briefing|policy|role-update|naming-update|delegation|onboarding|done|partial|blocked|report)\]\s*)/i;
   while (prefixRe.test(s)) {
     s = s.replace(prefixRe, '').trim();
   }
@@ -629,6 +629,96 @@ function getThreadGroupingKey(m, referencedThreadIds) {
   const pair = [normParticipant(m.from), normParticipant(m.to)].sort().join('|');
   const normSubj = stripSubjectPrefixes(m.title) || '__untitled__';
   return `subj:${pair}::${normSubj}`;
+}
+
+function formatParticipantsLabel(list) {
+  const allParticipants = [];
+  const seen = new Set();
+  const senders = new Set();
+  for (const m of list) {
+    const nf = normParticipant(m.from);
+    if (nf && !seen.has(nf)) {
+      seen.add(nf);
+      allParticipants.push(nf);
+    }
+    if (nf) senders.add(nf);
+    const nt = normParticipant(m.to);
+    if (nt && !seen.has(nt)) {
+      seen.add(nt);
+      allParticipants.push(nt);
+    }
+  }
+  const primary = normParticipant(list[0]?.from);
+  const others = allParticipants.filter((p) => p !== primary);
+  let label;
+  if (others.length > 1) {
+    label = `${primary} ${senders.size > 1 ? '↔' : '→'} ${others.length} agents`;
+  } else if (others.length === 1) {
+    label = `${primary} ↔ ${others[0]}`;
+  } else {
+    label = primary;
+  }
+  return { label, title: allParticipants.join(', ') };
+}
+
+function collectThreadReplyTargets(list) {
+  const senderTargets = [];
+  const seenSenders = new Set();
+  const allTargets = [];
+  const seenAll = new Set();
+
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    for (const cand of [m?.replyTo, m?.from]) {
+      const resolved = resolveAgentRef(cand);
+      if (resolved) {
+        const key = resolved.toLowerCase();
+        if (!seenSenders.has(key)) {
+          seenSenders.add(key);
+          senderTargets.push(resolved);
+        }
+        if (!seenAll.has(key)) {
+          seenAll.add(key);
+          allTargets.push(resolved);
+        }
+      }
+    }
+  }
+
+  for (const m of list) {
+    const resolved = resolveAgentRef(m?.to);
+    if (resolved) {
+      const key = resolved.toLowerCase();
+      if (!seenAll.has(key)) {
+        seenAll.add(key);
+        allTargets.push(resolved);
+      }
+    }
+  }
+
+  const defaultTarget = senderTargets[0] ||
+    allTargets.find((t) => t.toLowerCase() === 'chief-of-staff') ||
+    allTargets[0] ||
+    null;
+
+  return { defaultTarget, allTargets };
+}
+
+function findParentMessageIdForTarget(list, targetName) {
+  const low = String(targetName || '').trim().toLowerCase();
+  if (low) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (
+        resolveAgentRef(m.replyTo)?.toLowerCase() === low ||
+        resolveAgentRef(m.from)?.toLowerCase() === low ||
+        resolveAgentRef(m.to)?.toLowerCase() === low
+      ) {
+        return m.id;
+      }
+    }
+  }
+  return list[list.length - 1]?.id || '';
 }
 
 function groupInboxThreads(messages) {
@@ -649,15 +739,11 @@ function groupInboxThreads(messages) {
     list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     const first = list[0];
     const latest = list[list.length - 1];
-    const participants = [...new Set([normParticipant(first.from), normParticipant(first.to)])];
+    const { label: participantsLabel, title: participantsTitle } = formatParticipantsLabel(list);
     const explicitThreadId = list.find((m) => m.threadId)?.threadId || '';
     const threadId = explicitThreadId || first.id;
 
-    let replyTarget = null;
-    for (let i = list.length - 1; i >= 0; i--) {
-      replyTarget = resolveReplyTarget(list[i]);
-      if (replyTarget) break;
-    }
+    const { defaultTarget: replyTarget, allTargets: replyTargets } = collectThreadReplyTargets(list);
 
     const pendingItemCount = list.reduce(
       (sum, m) => sum + (hasPendingDecision(m) ? m.items.length : 0),
@@ -667,7 +753,7 @@ function groupInboxThreads(messages) {
     const hasPendingItems = list.some(hasPendingDecision);
 
     const rawTitle = first.title || latest.title || '(No subject)';
-    const canonicalTitle = list.length > 1 ? (cleanDisplaySubject(rawTitle) || rawTitle) : rawTitle;
+    const canonicalTitle = cleanDisplaySubject(rawTitle) || rawTitle;
 
     threads.push({
       key,
@@ -676,7 +762,8 @@ function groupInboxThreads(messages) {
       first,
       latest,
       title: canonicalTitle,
-      participantsLabel: participants.join(' ↔ '),
+      participantsLabel,
+      participantsTitle,
       hasUnread: list.some((m) => !m.read),
       unreadCount: list.filter((m) => !m.read).length,
       needsReply: list.some(isNeedsReply),
@@ -685,6 +772,7 @@ function groupInboxThreads(messages) {
       pendingItemCount,
       allAnswered: hasAnyItems && !hasPendingItems,
       replyTarget,
+      replyTargets,
       updatedAt: latest.createdAt || first.createdAt || 0,
     });
   }
@@ -719,22 +807,27 @@ function getFilteredThreads() {
   });
 }
 
+function resolveAgentRef(cand) {
+  const raw = String(cand || '').trim().replace(/^@+/, '');
+  if (!raw || isHumanActor(raw)) return null;
+  const low = raw.toLowerCase();
+  const match = (hubState.agents || []).find(
+    (a) =>
+      a.name?.toLowerCase() === low ||
+      a.displayName?.toLowerCase() === low ||
+      a.conversationId?.toLowerCase() === low
+  );
+  if (match) return match.name;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
+    return raw;
+  }
+  return null;
+}
+
 function resolveReplyTarget(n) {
-  const candidates = [n?.replyTo, isHumanActor(n?.from) ? n?.to : n?.from];
-  for (const cand of candidates) {
-    const raw = String(cand || '').trim().replace(/^@+/, '');
-    if (!raw || isHumanActor(raw)) continue;
-    const low = raw.toLowerCase();
-    const match = (hubState.agents || []).find(
-      (a) =>
-        a.name?.toLowerCase() === low ||
-        a.displayName?.toLowerCase() === low ||
-        a.conversationId?.toLowerCase() === low
-    );
-    if (match) return match.name;
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
-      return raw;
-    }
+  for (const cand of [n?.replyTo, isHumanActor(n?.from) ? n?.to : n?.from]) {
+    const resolved = resolveAgentRef(cand);
+    if (resolved) return resolved;
   }
   return null;
 }
@@ -902,6 +995,117 @@ function renderThreadMessageCard(msg, fallbackReplyTarget, isCollapsibleMiddle =
     </details>`;
 }
 
+function coalesceThreadMessages(messages) {
+  const broadcastSignature = (m) => {
+    const itemsSig = Array.isArray(m.items) && m.items.length ? JSON.stringify(m.items) : '';
+    return [
+      normParticipant(m.from),
+      String(m.title || '').trim(),
+      String(m.message || m.subtitle || '').trim(),
+      itemsSig,
+    ].join('\0');
+  };
+
+  const buckets = new Map();
+  for (const m of messages) {
+    const key = broadcastSignature(m);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(m);
+  }
+
+  const emitted = new Set();
+  const visualEntries = [];
+  for (const m of messages) {
+    const key = broadcastSignature(m);
+    const group = buckets.get(key);
+    const distinctRecipients = new Set(group.map((x) => normParticipant(x.to)));
+    if (group.length > 1 && distinctRecipients.size > 1) {
+      if (!emitted.has(key)) {
+        emitted.add(key);
+        visualEntries.push({ type: 'broadcast', messages: group });
+      }
+    } else {
+      visualEntries.push({ type: 'single', msg: m });
+    }
+  }
+  return visualEntries;
+}
+
+function renderBroadcastCard(msgs, fallbackReplyTarget, isCollapsibleMiddle = false) {
+  const first = msgs[0];
+  const hasUnread = msgs.some((m) => !m.read);
+  const badgeText = first.messageKind ? `${first.kind}:${first.messageKind}` : (first.topic || first.kind);
+  const msgReplyTarget = resolveReplyTarget(first) || fallbackReplyTarget;
+  const snippet = String(first.message || first.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
+
+  const recipients = [];
+  const seenRecipients = new Set();
+  for (const m of msgs) {
+    const raw = String(m.to || '—').trim();
+    const low = raw.toLowerCase();
+    if (raw && !seenRecipients.has(low)) {
+      seenRecipients.add(low);
+      recipients.push(raw);
+    }
+  }
+
+  const hasExtra = msgs.some((m) => Boolean(m.payload || m.delivery || m.threadId || m.id));
+  const dKey = `broadcast:${first.id}`;
+
+  const cardInner = `
+    <article class="thread-entry ${hasUnread ? 'thread-entry-unread' : ''}">
+      <div class="thread-entry-head broadcast-head">
+        <div class="broadcast-route-col">
+          <span class="thread-entry-route mono">
+            ${hasUnread ? '<span class="mail-unread-dot" aria-label="Unread"></span>' : ''}
+            <span>From: ${esc(first.from || '—')} · To: ${recipients.length} agents</span>
+          </span>
+          <div class="broadcast-recipients" aria-label="Broadcast recipients">
+            ${recipients.map((r) => `<span class="recipient-pill mono">${esc(formatAgentRef(r))}</span>`).join('')}
+          </div>
+        </div>
+        <span class="thread-entry-meta">
+          <span class="badge accent badge-xs">${esc(badgeText)} · ×${msgs.length}</span>
+          <span title="${esc(fmtTime(first.createdAt))}">${esc(ago(first.createdAt))} · ${esc(fmtTime(first.createdAt))}</span>
+        </span>
+      </div>
+      <div class="reader-body">${renderMarkdown(first.message || first.subtitle || '(Empty message)')}</div>
+      ${renderDecisionSection(first, msgReplyTarget)}
+      ${hasExtra ? `
+        <div class="reader-footer">
+          <details class="details-inline" data-details-key="${esc(dKey)}" ${openDetailsKeys.has(dKey) ? 'open' : ''}>
+            <summary>Delivery Receipts (${msgs.length})</summary>
+            <div class="details-body">
+              ${msgs.map((m) => `
+                <div class="receipt-item">
+                  <div class="receipt-head mono">
+                    <strong>→ ${esc(formatAgentRef(m.to))}</strong>
+                    <span>ID: ${esc(m.id)}${m.threadId ? ` · thread:${esc(m.threadId)}` : ''} · ${m.read ? 'read' : 'unread'}</span>
+                  </div>
+                  ${m.payload ? `<pre class="prompt-pre">${esc(JSON.stringify(m.payload, null, 2))}</pre>` : ''}
+                  ${m.delivery ? `<pre class="prompt-pre">${esc(JSON.stringify(m.delivery, null, 2))}</pre>` : ''}
+                </div>`).join('')}
+            </div>
+          </details>
+        </div>` : ''}
+    </article>`;
+
+  if (!isCollapsibleMiddle) return cardInner;
+
+  const cKey = `tbcast:${first.id}`;
+  return `
+    <details class="thread-collapsed" data-details-key="${esc(cKey)}" ${openDetailsKeys.has(cKey) ? 'open' : ''}>
+      <summary>
+        <span class="thread-collapsed-summary">
+          <strong class="mono">${esc(first.from || '—')} → ${recipients.length} agents</strong>
+          <span class="thread-collapsed-snippet">${esc(snippet || '(Empty message)')}</span>
+        </span>
+        <span class="mono">${esc(formatInboxShortTime(first.createdAt))}</span>
+      </summary>
+      ${cardInner}
+    </details>`;
+}
+
 function renderInboxReader(thread, filteredThreads) {
   const readerEl = $('#inbox-reader');
   const navList = filteredThreads.some((t) => t.key === thread.key)
@@ -911,21 +1115,32 @@ function renderInboxReader(thread, filteredThreads) {
   const prevThread = idx > 0 ? navList[idx - 1] : null;
   const nextThread = idx >= 0 && idx < navList.length - 1 ? navList[idx + 1] : null;
 
-  const replyTarget = thread.replyTarget;
-  const replyLabel = formatAgentRef(replyTarget);
-  const cleanSubj = thread.title ? thread.title.replace(/^re:\s*/i, '').trim() : 'Thread';
-  const replyTitle = `Re: ${cleanSubj}`;
+  const replyTargets = Array.isArray(thread.replyTargets)
+    ? thread.replyTargets
+    : (thread.replyTarget ? [thread.replyTarget] : []);
   const draftKey = `thread:${thread.key}`;
   const draft = getInboxDraft(draftKey);
+  const replyTarget = (draft.replyTarget && replyTargets.includes(draft.replyTarget))
+    ? draft.replyTarget
+    : thread.replyTarget;
+  const replyLabel = formatAgentRef(replyTarget);
+  const replyParentId = findParentMessageIdForTarget(thread.messages, replyTarget);
+  const cleanSubj = thread.title ? thread.title.replace(/^re:\s*/i, '').trim() : 'Thread';
+  const replyTitle = `Re: ${cleanSubj}`;
   const unreadIds = thread.messages.filter((m) => !m.read).map((m) => m.id);
-  const len = thread.messages.length;
 
-  const messagesHtml = thread.messages.map((m, i) => {
-    const keepExpanded = i === 0 || i >= len - 2 || hasPendingDecision(m) || !m.read;
-    const isCollapsibleMiddle = len > 3 && !keepExpanded;
-    return renderThreadMessageCard(m, replyTarget, isCollapsibleMiddle);
+  const visualEntries = coalesceThreadMessages(thread.messages);
+  const vLen = visualEntries.length;
+  const messagesHtml = visualEntries.map((entry, i) => {
+    const entryMsgs = entry.type === 'broadcast' ? entry.messages : [entry.msg];
+    const keepExpanded = i === 0 || i >= vLen - 2 || entryMsgs.some((m) => hasPendingDecision(m) || !m.read);
+    const isCollapsibleMiddle = vLen > 3 && !keepExpanded;
+    return entry.type === 'broadcast'
+      ? renderBroadcastCard(entry.messages, replyTarget, isCollapsibleMiddle)
+      : renderThreadMessageCard(entry.msg, replyTarget, isCollapsibleMiddle);
   }).join('');
 
+  const msgCount = thread.messages.length;
   readerEl.innerHTML = `
     <div class="reader-toolbar">
       <div class="reader-nav">
@@ -941,10 +1156,10 @@ function renderInboxReader(thread, filteredThreads) {
     <div class="thread-head-card">
       <div class="reader-subject-row">
         <h3 class="reader-subject">${esc(thread.title)}</h3>
-        <span class="badge accent badge-xs">${len} ${len === 1 ? 'message' : 'messages'}</span>
+        <span class="badge accent badge-xs">${msgCount} ${msgCount === 1 ? 'message' : 'messages'}</span>
       </div>
       <div class="thread-head-meta">
-        <span class="mono">${esc(thread.participantsLabel)}</span>
+        <span class="mono" title="${esc(thread.participantsTitle || thread.participantsLabel)}">${esc(thread.participantsLabel)}</span>
         <span>·</span>
         <span>Updated ${esc(fmtTime(thread.updatedAt))} (${ago(thread.updatedAt)})</span>
         <span>·</span>
@@ -958,8 +1173,17 @@ function renderInboxReader(thread, filteredThreads) {
       <div class="quick-reply-box reader-card">
         <textarea rows="2" class="quick-reply-input" data-quick-reply-input="${esc(draftKey)}" placeholder="Reply to ${esc(replyLabel)} in this thread…" aria-label="Reply to ${esc(replyLabel)}">${esc(draft.quickReply || '')}</textarea>
         <div class="quick-reply-actions">
-          <span class="muted">Direct thread reply (wakes ${esc(replyLabel)})</span>
-          <button type="button" class="btn btn-primary btn-sm" data-send-quick-reply="${esc(draftKey)}" data-reply-target="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}" data-reply-thread="${esc(thread.threadId || '')}" data-reply-parent="${esc(thread.latest.id || '')}">Send Reply → ${esc(replyLabel)}</button>
+          <div class="quick-reply-meta-controls">
+            ${replyTargets.length > 1 ? `
+              <label class="quick-reply-target-label">
+                <span>To</span>
+                <select class="quick-reply-select" data-quick-reply-target="${esc(draftKey)}" data-thread-key="${esc(thread.key)}" aria-label="Reply recipient">
+                  ${replyTargets.map((t) => `<option value="${esc(t)}" ${t === replyTarget ? 'selected' : ''}>${esc(formatAgentRef(t))}</option>`).join('')}
+                </select>
+              </label>` : ''}
+            <span class="muted" data-quick-reply-hint>Direct thread reply (wakes ${esc(replyLabel)})</span>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-send-quick-reply="${esc(draftKey)}" data-reply-target="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}" data-reply-thread="${esc(thread.threadId || '')}" data-reply-parent="${esc(replyParentId)}">Send Reply → ${esc(replyLabel)}</button>
         </div>
       </div>` : ''}`;
 }
@@ -967,7 +1191,7 @@ function renderInboxReader(thread, filteredThreads) {
 const isEditingReader = () => Boolean(
   document.activeElement &&
   $('#inbox-reader')?.contains(document.activeElement) &&
-  /^(INPUT|TEXTAREA)$/i.test(document.activeElement.tagName)
+  /^(INPUT|TEXTAREA|SELECT)$/i.test(document.activeElement.tagName)
 );
 
 let lastThreadKeyRendered = null;
@@ -1442,6 +1666,34 @@ $('#inbox-reader').addEventListener('input', (e) => {
   if (qrEl) {
     getInboxDraft(qrEl.dataset.quickReplyInput).quickReply = qrEl.value;
   }
+});
+
+$('#inbox-reader').addEventListener('change', (e) => {
+  const sel = e.target.closest('[data-quick-reply-target]');
+  if (!sel) return;
+  const draftKey = sel.dataset.quickReplyTarget;
+  const target = sel.value;
+  getInboxDraft(draftKey).replyTarget = target;
+  const label = formatAgentRef(target);
+  const box = sel.closest('.quick-reply-box');
+  if (!box) return;
+  const sendBtn = box.querySelector('[data-send-quick-reply]');
+  if (sendBtn) {
+    sendBtn.dataset.replyTarget = target;
+    sendBtn.textContent = `Send Reply → ${label}`;
+    const threads = groupInboxThreads((hubState.notifications || []).filter(isInboxMessage));
+    const th = threads.find((t) => t.key === sel.dataset.threadKey);
+    if (th) sendBtn.dataset.replyParent = findParentMessageIdForTarget(th.messages, target);
+  }
+  const hintEl = box.querySelector('[data-quick-reply-hint]');
+  if (hintEl) hintEl.textContent = `Direct thread reply (wakes ${label})`;
+  const ta = box.querySelector('[data-quick-reply-input]');
+  if (ta) {
+    ta.placeholder = `Reply to ${label} in this thread…`;
+    ta.setAttribute('aria-label', `Reply to ${label}`);
+  }
+  const popBtn = $('#inbox-reader').querySelector('[data-reader-reply]');
+  if (popBtn) popBtn.dataset.readerReply = target;
 });
 
 $('#inbox-reader').addEventListener('click', async (e) => {

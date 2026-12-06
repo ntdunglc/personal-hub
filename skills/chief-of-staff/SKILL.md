@@ -91,6 +91,7 @@ On startup, onboarding, or after major state changes, register with
 - **Only notify the user via `hub_notify_user` for major issues, blockers, failures, or decisions/approvals** that require user attention. Never spam `hub_notify_user` for routine status updates or automated events (log those in `homeDir/notes.md`, peer messages, or `hub_emit_event` under Logs & Events).
 - **Use structured decision prompts when input is needed**: Include Markdown `message`, `replyTo: "chief-of-staff"`, and concise `items` (each with up to **3** suggested options plus custom input) so the user can review and reply in one click.
 - **Thread follow-ups cleanly**: Pass `threadId` (and `inReplyTo` when replying) on `hub_notify_user` and `hub_send_to_agent` so multi-turn conversations group into one thread in the Inbox.
+- **Share one `threadId` on multi-agent broadcasts & rollouts**: When sending the same briefing, policy memo, role update, or coordinated rollout across multiple agents, choose one shared `threadId` (for example `"briefing-threaded-inbox-v1"` or the first message ID) across all outgoing `hub_send_to_agent` calls so every copy and every agent's reply collapses into a single deduplicated group thread instead of separate Inbox rows.
 
 ---
 

@@ -946,17 +946,25 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=13') && uiHtml.includes('/app.js?v=13'));
+      assert.ok(uiHtml.includes('/styles.css?v=14') && uiHtml.includes('/app.js?v=14'));
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=13`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=14`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
-      assert.ok(uiJsText.includes('renderAgents') && uiJsText.includes('renderMarkdown') && uiJsText.includes('groupInboxThreads'));
+      assert.ok(
+        uiJsText.includes('renderAgents') &&
+          uiJsText.includes('renderMarkdown') &&
+          uiJsText.includes('groupInboxThreads') &&
+          uiJsText.includes('coalesceThreadMessages') &&
+          uiJsText.includes('formatParticipantsLabel') &&
+          uiJsText.includes('data-quick-reply-target')
+      );
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=13`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=14`);
       assert.equal(uiCssRes.status, 200);
-      assert.ok((await uiCssRes.text()).includes('--hub-bg'));
+      const uiCssText = await uiCssRes.text();
+      assert.ok(uiCssText.includes('--hub-bg') && uiCssText.includes('.broadcast-recipients') && uiCssText.includes('.quick-reply-select'));
 
       // Structured multi-item hub_notify_user (items-only fallback, <=3 suggestions clamp, replyTo & threadId default)
       const notifyItemsRes = await noopMcp.callTool('hub_notify_user', {
