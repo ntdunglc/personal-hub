@@ -82,8 +82,6 @@ if (cliArgs.version) {
   process.exit(0);
 }
 
-const HAS_EXPLICIT_DATA_DIR = Boolean(cliArgs.dataDir || process.env.PERSONAL_HUB_DATA_DIR);
-
 function expandHome(rawPath) {
   const trimmed = String(rawPath || '').trim();
   if (trimmed === '~') return homedir();
@@ -94,15 +92,21 @@ function expandHome(rawPath) {
 function resolveDataDir() {
   if (cliArgs.dataDir) return expandHome(cliArgs.dataDir);
   if (process.env.PERSONAL_HUB_DATA_DIR) return expandHome(process.env.PERSONAL_HUB_DATA_DIR);
-  // Prefer a running standalone daemon at ~/.personal-hub before falling back to AGY dir
-  if (existsSync(join(STANDALONE_DEFAULT_DIR, 'hub.sock'))) {
+  const host = String(process.env.PERSONAL_HUB_HOST || '').trim().toLowerCase();
+  if (host === 'antigravity') {
+    return AGY_DEFAULT_DIR;
+  }
+  // Standalone default: keep using ~/.personal-hub if hub.sock OR state.json exists
+  // so a stopped standalone daemon never silently falls back to the AGY directory.
+  if (
+    existsSync(join(STANDALONE_DEFAULT_DIR, 'hub.sock')) ||
+    existsSync(join(STANDALONE_DEFAULT_DIR, 'state.json'))
+  ) {
     return STANDALONE_DEFAULT_DIR;
   }
   if (
     existsSync(join(AGY_DEFAULT_DIR, 'hub.sock')) ||
-    existsSync(join(AGY_DEFAULT_DIR, 'state.json')) ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
-    process.env.ANTIGRAVITY_AGENTAPI_EXE
+    existsSync(join(AGY_DEFAULT_DIR, 'state.json'))
   ) {
     return AGY_DEFAULT_DIR;
   }
@@ -110,7 +114,7 @@ function resolveDataDir() {
 }
 
 const DATA_DIR = resolveDataDir();
-const IS_ISOLATED_NON_AGY_DIR = HAS_EXPLICIT_DATA_DIR && resolve(DATA_DIR) !== resolve(AGY_DEFAULT_DIR);
+const IS_ISOLATED_NON_AGY_DIR = resolve(DATA_DIR) !== resolve(AGY_DEFAULT_DIR);
 const SOCK_PATH = join(DATA_DIR, 'hub.sock');
 const STATE_FILE = join(DATA_DIR, 'state.json');
 
@@ -492,6 +496,8 @@ function offlineFallback(toolName, args = {}) {
     return {
       ok: true,
       running: false,
+      dataDir: DATA_DIR,
+      socketPath: SOCK_PATH,
       hint,
       counts: snapshot
         ? {

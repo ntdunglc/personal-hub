@@ -638,20 +638,27 @@ dialog::backdrop {
   background: var(--hub-surface);
 }
 
-.toast {
+#toast.toast {
   position: fixed;
-  inset-block-end: 1rem;
-  inset-inline-start: 50%;
-  transform: translateX(-50%);
+  inset: auto 16px 16px auto;
+  margin: 0;
+  max-width: calc(100vw - 32px);
   background: var(--hub-elev);
   color: var(--hub-text);
   border: 1px solid var(--hub-accent);
-  border-radius: 999px;
-  padding: 0.45rem 0.95rem;
+  border-radius: 12px;
+  padding: 0.5rem 0.95rem;
   font-size: 0.8rem;
   font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-  z-index: 50;
+  z-index: 999;
+}
+@supports not selector(:popover-open) {
+  #toast.toast:not(.show) {
+    display: none;
+  }
 }
 
 /* ===== QUICK SWITCH TABLE ===== */

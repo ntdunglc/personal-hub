@@ -48,12 +48,64 @@ function postJson(url, body) {
 }
 
 let toastTimer = null;
+function getTopModalDialog() {
+  try {
+    const modals = $$('dialog[open]:modal');
+    if (modals.length) return modals[modals.length - 1];
+  } catch {}
+  const open = $$('dialog[open]');
+  return open.length ? open[open.length - 1] : null;
+}
+
+$$('dialog').forEach((dlg) => {
+  dlg.addEventListener('close', () => {
+    const el = $('#toast');
+    if (!el || el.parentElement !== dlg) return;
+    const wasOpen = el.classList.contains('show');
+    document.body.appendChild(el);
+    if (wasOpen && typeof el.showPopover === 'function') {
+      try { el.showPopover(); } catch {}
+    }
+  });
+});
+
 function showToast(msg) {
   const el = $('#toast');
+  if (!el) return;
+  const targetHost = getTopModalDialog() || document.body;
+  if (el.parentElement !== targetHost) {
+    if (typeof el.hidePopover === 'function') {
+      try { if (el.matches(':popover-open')) el.hidePopover(); } catch {}
+    }
+    targetHost.appendChild(el);
+  }
   el.textContent = msg;
-  el.hidden = false;
+  el.classList.add('show');
+  if (typeof el.showPopover === 'function') {
+    try {
+      if (el.matches(':popover-open')) el.hidePopover();
+      el.showPopover();
+    } catch {}
+  } else {
+    el.hidden = false;
+  }
+  if (typeof el.ariaNotify === 'function') {
+    try { el.ariaNotify(String(msg)); } catch {}
+  }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+  toastTimer = setTimeout(() => {
+    el.classList.remove('show');
+    if (typeof el.hidePopover === 'function') {
+      try {
+        if (el.matches(':popover-open')) el.hidePopover();
+      } catch {}
+    } else {
+      el.hidden = true;
+    }
+    if (el.parentElement !== document.body) {
+      document.body.appendChild(el);
+    }
+  }, 3200);
 }
 
 function ago(ms) {
@@ -1635,6 +1687,7 @@ function openRegisterModal(agent = null) {
 $('#btn-open-register').addEventListener('click', () => openRegisterModal(null));
 $('#submit-register').addEventListener('click', async () => {
   const form = $('#form-register');
+  if (!form.reportValidity()) return;
   const fd = new FormData(form);
   const body = Object.fromEntries(fd.entries());
   body.ttlMinutes = Number(body.ttlMinutes || 120);
@@ -1649,11 +1702,15 @@ $('#submit-register').addEventListener('click', async () => {
   } else {
     body.metadata = {};
   }
-  const res = await postJson('/api/agents/register', body);
-  if (!res.ok) return showToast(`Error: ${res.error}`);
-  $('#dlg-register').close();
-  showToast(`Saved @${res.agent.name}`);
-  loadState();
+  try {
+    const res = await postJson('/api/agents/register', body);
+    if (!res.ok) return showToast(`Error: ${res.error}`);
+    $('#dlg-register').close();
+    showToast(`Saved @${res.agent.name}`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
 });
 
 $('#panel-agents').addEventListener('click', async (e) => {
@@ -1702,6 +1759,7 @@ $('#panel-agents').addEventListener('click', async (e) => {
 
 $('#submit-message').addEventListener('click', async () => {
   const form = $('#form-message');
+  if (!form.reportValidity()) return;
   const fd = new FormData(form);
   const payload = Object.fromEntries(fd.entries());
   payload.target = String(payload.target || '').trim();
@@ -1710,11 +1768,15 @@ $('#submit-message').addEventListener('click', async () => {
     return showToast('Please choose a recipient agent');
   }
   payload.from = 'user-ui';
-  const res = await postJson('/api/agents/send', payload);
-  if (!res.ok) return showToast(`Failed: ${res.delivery?.error || res.error}`);
-  $('#dlg-message').close();
-  showToast(`Message sent to @${res.target}`);
-  loadState();
+  try {
+    const res = await postJson('/api/agents/send', payload);
+    if (!res.ok) return showToast(`Failed: ${res.delivery?.error || res.error}`);
+    $('#dlg-message').close();
+    showToast(`Message sent to @${res.target}`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
 });
 
 // Schedule modal dynamic fields
@@ -1743,16 +1805,21 @@ $('#btn-open-schedule').addEventListener('click', () => {
 });
 $('#submit-schedule').addEventListener('click', async () => {
   const form = $('#form-schedule');
+  if (!form.reportValidity()) return;
   const fd = new FormData(form);
   const body = Object.fromEntries(fd.entries());
   body.catchUp = form.elements.catchUp.checked;
   body.fallbackNewConversation = form.elements.fallbackNewConversation.checked;
   body.maxRuns = body.maxRuns ? Number(body.maxRuns) : null;
-  const res = await postJson('/api/schedules/create', body);
-  if (!res.ok) return showToast(`Error: ${res.error}`);
-  $('#dlg-schedule').close();
-  showToast(`Created schedule "${res.schedule.name}"`);
-  loadState();
+  try {
+    const res = await postJson('/api/schedules/create', body);
+    if (!res.ok) return showToast(`Error: ${res.error}`);
+    $('#dlg-schedule').close();
+    showToast(`Created schedule "${res.schedule.name}"`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
 });
 
 $('#schedules-list').addEventListener('click', async (e) => {
@@ -1790,6 +1857,7 @@ $('#btn-open-event').addEventListener('click', () => {
 });
 $('#submit-event').addEventListener('click', async () => {
   const form = $('#form-event');
+  if (!form.reportValidity()) return;
   const fd = new FormData(form);
   const body = Object.fromEntries(fd.entries());
   body.notifyUser = form.elements.notifyUser.checked;
@@ -1802,11 +1870,15 @@ $('#submit-event').addEventListener('click', async () => {
   } else {
     delete body.payload;
   }
-  const res = await postJson('/api/events/emit', body);
-  if (!res.ok) return showToast(`Error: ${res.error}`);
-  $('#dlg-event').close();
-  showToast(`Event "${res.topic}" → ${res.deliveries.length} delivery(ies)`);
-  loadState();
+  try {
+    const res = await postJson('/api/events/emit', body);
+    if (!res.ok) return showToast(`Error: ${res.error}`);
+    $('#dlg-event').close();
+    showToast(`Event "${res.topic}" → ${res.deliveries.length} delivery(ies)`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
 });
 
 $('#inbox-list').addEventListener('click', (e) => {

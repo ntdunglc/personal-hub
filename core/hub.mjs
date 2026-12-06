@@ -898,6 +898,19 @@ export function createHub({
       const defaultRoleByType =
         agentType === 'chief-of-staff' ? 'Chief of Staff' : (agentType === 'worker' ? 'Worker' : 'Domain Lead');
 
+      let ttlMinutes = Number(prev.ttlMinutes) > 0 ? Number(prev.ttlMinutes) : 120;
+      if (params.ttlMinutes !== undefined && params.ttlMinutes !== null && params.ttlMinutes !== '') {
+        const parsedTtl = Number(params.ttlMinutes);
+        if (!Number.isFinite(parsedTtl) || parsedTtl < 1) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: 'ttlMinutes must be a positive number (>= 1)',
+          };
+        }
+        ttlMinutes = parsedTtl;
+      }
+
       const agent = {
         name,
         displayName: rawName || prev.displayName || name,
@@ -918,7 +931,7 @@ export function createHub({
         subscriptions: params.subscriptions !== undefined ? normalizeList(params.subscriptions) : (prev.subscriptions || []),
         workspace: String(params.workspace ?? prev.workspace ?? '').trim(),
         status: String(params.status || prev.status || 'online').trim().toLowerCase(),
-        ttlMinutes: Number(params.ttlMinutes || prev.ttlMinutes || 120),
+        ttlMinutes,
         metadata: params.metadata !== undefined ? params.metadata : (prev.metadata || {}),
         registeredAt: prev.registeredAt || now,
         lastHeartbeatAt: now,

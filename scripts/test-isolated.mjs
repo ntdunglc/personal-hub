@@ -999,7 +999,9 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=19') && uiHtml.includes('/app.js?v=19'));
+      assert.ok(uiHtml.includes('/styles.css?v=20') && uiHtml.includes('/app.js?v=20'));
+      assert.ok(uiHtml.includes('id="toast" class="toast" popover="manual"'), '#toast must use popover="manual" for top-layer display');
+      assert.ok(!uiHtml.includes('id="toast" class="toast" role="status" aria-live="polite" hidden'), '#toast must not carry static hidden attribute alongside popover="manual"');
       assert.ok(uiHtml.includes('id="quota-popover"'), 'Topbar quota popover should be present in index.html');
       assert.ok(uiHtml.includes('<link rel="icon"'), 'Inline SVG favicon should be present in index.html');
       assert.ok(uiHtml.includes('id="model-presets"'), 'Schedule modal should use model-presets datalist');
@@ -1012,7 +1014,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=19`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=20`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1024,17 +1026,22 @@ try {
           uiJsText.includes('coalesceThreadMessages') &&
           uiJsText.includes('formatParticipantsLabel') &&
           uiJsText.includes('data-quick-reply-target') &&
-          uiJsText.includes('reportValidity()')
+          uiJsText.includes('showPopover()') &&
+          uiJsText.includes('hidePopover()')
       );
+      const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
+      assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=19`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=20`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
         uiCssText.includes('--hub-bg') &&
           uiCssText.includes('.broadcast-recipients') &&
           uiCssText.includes('.quick-reply-select') &&
-          uiCssText.includes('.quota-bar')
+          uiCssText.includes('.quota-bar') &&
+          uiCssText.includes('#toast.toast') &&
+          uiCssText.includes('inset: auto 16px 16px auto')
       );
 
       // Localhost HTTP CSRF / Cross-Origin / Host-rebinding hardening checks
@@ -1201,6 +1208,19 @@ try {
         assert.equal(cosRoleJson.agent.agentType, 'chief-of-staff');
         assert.equal(cosRoleJson.agent.role, 'Chief of Staff');
 
+        // registerAgent rejects non-positive / invalid ttlMinutes with HTTP 400
+        for (const badTtl of [0, -5, 'not-a-number']) {
+          const badTtlRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'bad-ttl-agent', ttlMinutes: badTtl }),
+          });
+          assert.equal(badTtlRes.status, 400, `ttlMinutes=${JSON.stringify(badTtl)} must return HTTP 400`);
+          const badTtlJson = await badTtlRes.json();
+          assert.equal(badTtlJson.ok, false);
+          assert.match(String(badTtlJson.error || ''), /ttlMinutes must be a positive number/i);
+        }
+
         // Adapter auto-detect prioritizes PERSONAL_HUB_CMD_SPAWN/SEND over ANTIGRAVITY_AGENTAPI_EXE
         const savedAdapterEnv = process.env.PERSONAL_HUB_ADAPTER;
         const savedCmdSpawn = process.env.PERSONAL_HUB_CMD_SPAWN;
@@ -1294,6 +1314,74 @@ try {
           assert.equal(inferredCos.data.agent.agentType, 'chief-of-staff');
         } finally {
           await cliFlagMcp.close();
+        }
+
+        // Dual-host resolveDataDir() precedence regression tests (isolated fake HOME)
+        const { mkdirSync: mkDualDir } = await import('node:fs');
+        const dualHome = join(tmpDir, 'dual-host-home');
+        const fakeStandaloneDir = join(dualHome, '.personal-hub');
+        const fakeAgyDir = join(dualHome, '.gemini', 'antigravity', 'personal-hub');
+        mkDualDir(fakeStandaloneDir, { recursive: true });
+        mkDualDir(fakeAgyDir, { recursive: true });
+        writeFileSync(join(fakeStandaloneDir, 'hub.sock'), '');
+        writeFileSync(join(fakeStandaloneDir, 'state.json'), JSON.stringify({ version: 1, agents: {}, schedules: [], notifications: [], logs: [] }));
+        writeFileSync(join(fakeAgyDir, 'state.json'), JSON.stringify({ version: 1, agents: {}, schedules: [], notifications: [], logs: [] }));
+
+        // 1) PERSONAL_HUB_HOST=antigravity MUST pick AGY dir even when ~/.personal-hub/hub.sock exists
+        const agyHostMcp = createMcpClient(
+          {
+            HOME: dualHome,
+            PERSONAL_HUB_HOST: 'antigravity',
+            PERSONAL_HUB_DATA_DIR: '',
+          },
+          null,
+          MCP_MJS
+        );
+        try {
+          const agyHostSt = await agyHostMcp.callTool('hub_status');
+          assert.equal(agyHostSt.data.ok, true);
+          assert.equal(agyHostSt.data.dataDir, fakeAgyDir, 'PERSONAL_HUB_HOST=antigravity must resolve to AGY dir even when ~/.personal-hub/hub.sock exists');
+        } finally {
+          await agyHostMcp.close();
+        }
+
+        // 2) Standalone MCP without PERSONAL_HUB_HOST MUST stay on ~/.personal-hub when state.json exists (stopped daemon)
+        rmSync(join(fakeStandaloneDir, 'hub.sock'), { force: true });
+        const stoppedStandaloneMcp = createMcpClient(
+          {
+            HOME: dualHome,
+            PERSONAL_HUB_HOST: '',
+            PERSONAL_HUB_DATA_DIR: '',
+          },
+          null,
+          MCP_MJS
+        );
+        try {
+          const stoppedSt = await stoppedStandaloneMcp.callTool('hub_status');
+          assert.equal(stoppedSt.data.ok, true);
+          assert.equal(stoppedSt.data.running, false);
+          assert.equal(stoppedSt.data.dataDir, fakeStandaloneDir, 'Stopped standalone daemon with ~/.personal-hub/state.json must NOT fall back to AGY dir');
+        } finally {
+          await stoppedStandaloneMcp.close();
+        }
+
+        // 3) Standalone MCP falls back to AGY dir only when ~/.personal-hub has neither hub.sock nor state.json
+        rmSync(join(fakeStandaloneDir, 'state.json'), { force: true });
+        const fallbackAgyMcp = createMcpClient(
+          {
+            HOME: dualHome,
+            PERSONAL_HUB_HOST: '',
+            PERSONAL_HUB_DATA_DIR: '',
+          },
+          null,
+          MCP_MJS
+        );
+        try {
+          const fallbackSt = await fallbackAgyMcp.callTool('hub_status');
+          assert.equal(fallbackSt.data.ok, true);
+          assert.equal(fallbackSt.data.dataDir, fakeAgyDir, 'When ~/.personal-hub is empty, fallback to existing AGY dir should work');
+        } finally {
+          await fallbackAgyMcp.close();
         }
       }
 
