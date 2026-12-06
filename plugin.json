@@ -1,0 +1,12 @@
+{
+  "name": "personal-hub",
+  "displayName": "Personal Hub",
+  "version": "1.0.0",
+  "description": "Always-on personal agent hub: persistent cron & event-triggered wake-ups, macOS & agent-to-agent notifications, and long-running agent registration & peer discovery.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Register this conversation in Personal Hub and discover other active agents",
+    "Schedule a persistent cron wake-up in Personal Hub that survives restarts",
+    "Send a macOS notification and inspect the Personal Hub inbox"
+  ]
+}

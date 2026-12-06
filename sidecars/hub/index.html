@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>Personal Hub</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=4">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <span class="status-dot" id="hub-dot" aria-hidden="true"></span>
+      <div>
+        <h1>Personal Hub</h1>
+        <p class="subtitle" id="hub-subtitle">Connecting…</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-sm" id="btn-refresh" title="Refresh state">↻ Refresh</button>
+    </div>
+  </header>
+
+  <div class="stats-bar" aria-label="Hub summary">
+    <div class="stat"><strong id="stat-agents">0</strong><span id="stat-agents-sub">Agents</span></div>
+    <div class="stat"><strong id="stat-schedules">0</strong><span id="stat-schedules-sub">Schedules</span></div>
+    <div class="stat"><strong id="stat-unread">0</strong><span id="stat-unread-sub">Unread</span></div>
+  </div>
+
+  <div class="tabs-shell">
+    <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Personal Hub sections">
+      <button type="button" role="tab" id="tab-agents" aria-selected="true" focusgroupstart>Agents</button>
+      <button type="button" role="tab" id="tab-schedules" aria-selected="false">Schedules</button>
+      <button type="button" role="tab" id="tab-inbox" aria-selected="false">Inbox &amp; Events</button>
+      <button type="button" role="tab" id="tab-logs" aria-selected="false">Logs</button>
+      <button type="button" role="tab" id="tab-store" aria-selected="false">Store</button>
+    </div>
+
+    <div class="panels">
+      <!-- AGENTS PANEL -->
+      <section role="tabpanel" aria-labelledby="tab-agents" id="panel-agents">
+        <div class="panel-body">
+          <div class="panel-toolbar">
+            <input type="search" id="agent-search" placeholder="Filter by name, type, role, capability, manager, workspace, tag, or ID…" aria-label="Filter agents">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-open-register">+ Register</button>
+          </div>
+          <div class="filter-pills" id="agent-filters" role="group" aria-label="Filter agents by type or status">
+            <button type="button" class="pill" data-afilter="all" aria-pressed="true">All</button>
+            <button type="button" class="pill" data-afilter="chief-of-staff" aria-pressed="false">Chief of Staff</button>
+            <button type="button" class="pill" data-afilter="long-running" aria-pressed="false">Long-Running</button>
+            <button type="button" class="pill" data-afilter="worker" aria-pressed="false">Workers</button>
+            <button type="button" class="pill" data-afilter="online" aria-pressed="false">Online</button>
+          </div>
+          <div id="agents-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- SCHEDULES PANEL -->
+      <section role="tabpanel" aria-labelledby="tab-schedules" id="panel-schedules" hidden="until-found">
+        <div class="panel-body">
+          <div class="panel-toolbar">
+            <input type="search" id="schedule-search" placeholder="Filter schedules by name, cron, topic, prompt…" aria-label="Filter schedules">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-open-schedule">+ New Schedule</button>
+          </div>
+          <div class="filter-pills" id="schedule-filters" role="group" aria-label="Filter schedules by type">
+            <button type="button" class="pill" data-sfilter="all" aria-pressed="true">All</button>
+            <button type="button" class="pill" data-sfilter="active" aria-pressed="false">Active</button>
+            <button type="button" class="pill" data-sfilter="paused" aria-pressed="false">Paused</button>
+            <button type="button" class="pill" data-sfilter="cron" aria-pressed="false">Cron</button>
+            <button type="button" class="pill" data-sfilter="once" aria-pressed="false">One-Shot</button>
+            <button type="button" class="pill" data-sfilter="event" aria-pressed="false">Event</button>
+          </div>
+          <div id="schedules-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- NOTIFICATIONS & EVENTS PANEL -->
+      <section role="tabpanel" aria-labelledby="tab-inbox" id="panel-inbox" hidden="until-found">
+        <div class="panel-body">
+          <div class="panel-toolbar">
+            <div class="btn-group">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-open-notify">🔔 Notify Me</button>
+              <button type="button" class="btn btn-sm" id="btn-open-event">⚡ Emit Event</button>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-mark-read">Mark all read</button>
+          </div>
+          <div class="filter-pills" id="inbox-filters" role="group" aria-label="Filter notifications by kind">
+            <button type="button" class="pill" data-ifilter="all" aria-pressed="true">All</button>
+            <button type="button" class="pill" data-ifilter="unread" aria-pressed="false">Unread</button>
+            <button type="button" class="pill" data-ifilter="user_notification" aria-pressed="false">macOS</button>
+            <button type="button" class="pill" data-ifilter="agent_message" aria-pressed="false">Agent Msgs</button>
+            <button type="button" class="pill" data-ifilter="event" aria-pressed="false">Events</button>
+            <button type="button" class="pill" data-ifilter="schedule_run" aria-pressed="false">Schedules</button>
+          </div>
+          <div id="inbox-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- LOG PANEL -->
+      <section role="tabpanel" aria-labelledby="tab-logs" id="panel-logs" hidden="until-found">
+        <div class="panel-body">
+          <div class="panel-toolbar">
+            <input type="search" id="log-search" placeholder="Filter daemon activity log…" aria-label="Filter logs">
+            <span class="muted" id="log-count">0 lines</span>
+          </div>
+          <pre class="log-box" id="log-box">Loading logs…</pre>
+        </div>
+      </section>
+
+      <!-- STORE / RUNTIME INSPECTOR PANEL -->
+      <section role="tabpanel" aria-labelledby="tab-store" id="panel-store" hidden="until-found">
+        <div class="panel-body">
+          <div class="info-card">
+            <div class="card-row">
+              <strong>Runtime &amp; Persistent Store</strong>
+              <button type="button" class="btn btn-sm" id="btn-copy-store">Copy JSON</button>
+            </div>
+            <dl class="kv-grid" id="runtime-kv"></dl>
+          </div>
+          <div class="info-card">
+            <strong>MCP Tools (`personal_hub_mcp`)</strong>
+            <p class="muted">
+              <code>hub_status</code> · <code>hub_register_agent</code> · <code>hub_unregister_agent</code> ·
+              <code>hub_discover_agents</code> · <code>hub_send_to_agent</code> · <code>hub_notify_user</code> ·
+              <code>hub_emit_event</code> · <code>hub_schedule_create</code> · <code>hub_schedule_list</code> ·
+              <code>hub_schedule_manage</code> · <code>hub_inbox</code>
+            </p>
+          </div>
+          <details open class="details-card">
+            <summary>Raw Hub State Snapshot (everything currently stored)</summary>
+            <pre class="log-box" id="raw-store-json">Loading…</pre>
+          </details>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- MODAL: Register / Edit Long-Running Agent -->
+  <dialog id="dlg-register" closedby="any" aria-labelledby="dlg-register-title">
+    <form method="dialog" id="form-register" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-register-title">Register Long-Running Agent</h2>
+        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <div class="grid-2">
+          <label>Agent Name *<input name="name" required placeholder="e.g. daily-digest" autofocus></label>
+          <label>Status
+            <select name="status">
+              <option value="online">online</option>
+              <option value="idle">idle</option>
+              <option value="busy">busy</option>
+              <option value="offline">offline</option>
+            </select>
+          </label>
+        </div>
+        <label>Conversation ID *<input name="conversationId" required placeholder="UUID of the agent conversation"></label>
+        <div class="grid-2">
+          <label>Agent Type
+            <select name="agentType">
+              <option value="long-running">long-running</option>
+              <option value="chief-of-staff">chief-of-staff</option>
+              <option value="worker">worker</option>
+            </select>
+          </label>
+          <label>Reports To<input name="reportsTo" list="agent-names-datalist" placeholder="e.g. chief-of-staff or UUID"></label>
+        </div>
+        <div class="grid-2">
+          <label>Role<input name="role" placeholder="e.g. PR Reviewer"></label>
+          <label>Heartbeat TTL (min)<input name="ttlMinutes" type="number" min="1" value="120"></label>
+        </div>
+        <div class="grid-2">
+          <label>Workspace Path<input name="workspace" placeholder="~/workspace"></label>
+          <label>Project ID<input name="projectId" placeholder="Optional project UUID"></label>
+        </div>
+        <label>Description<textarea name="description" rows="2" placeholder="What does this agent own or help peers with?"></textarea></label>
+        <label>Capabilities (comma-separated)<input name="capabilities" placeholder="code-review, deploy, research"></label>
+        <label>Tags (comma-separated)<input name="tags" placeholder="digest, monitor, web"></label>
+        <label>Event Subscriptions (comma-separated, * wildcards)<input name="subscriptions" placeholder="build.failed, deploy.*"></label>
+        <label class="check-row"><input type="checkbox" name="discoverable" checked> Discoverable by peer agents</label>
+        <label>Metadata (optional JSON object)<textarea name="metadata" rows="2" class="mono" placeholder='{"project": "daily-digest"}'></textarea></label>
+      </div>
+      <div class="dlg-foot">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="submit-register">Save Agent</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Message / Wake Agent -->
+  <dialog id="dlg-message" closedby="any" aria-labelledby="dlg-message-title">
+    <form method="dialog" id="form-message" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-message-title">Wake / Message Agent</h2>
+        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <input type="hidden" name="target">
+        <div class="muted" id="msg-target-label"></div>
+        <label>Subject / Title<input name="title" placeholder="Task update or wake-up prompt"></label>
+        <label>Message *<textarea name="message" rows="4" required placeholder="Write the message or instruction to wake this agent…" autofocus></textarea></label>
+      </div>
+      <div class="dlg-foot">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="submit-message">Send &amp; Wake</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Live Agent Metadata Inspector -->
+  <dialog id="dlg-metadata" closedby="any" aria-labelledby="dlg-metadata-title">
+    <form method="dialog" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-metadata-title">Live Conversation Metadata</h2>
+        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <pre class="log-box" id="metadata-json">Loading…</pre>
+      </div>
+      <div class="dlg-foot">
+        <button type="submit" value="cancel" class="btn btn-primary" autofocus>Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Create Persistent Schedule -->
+  <dialog id="dlg-schedule" closedby="any" aria-labelledby="dlg-schedule-title">
+    <form method="dialog" id="form-schedule" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-schedule-title">New Persistent Schedule</h2>
+        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <div class="grid-2">
+          <label>Schedule Name *<input name="name" required placeholder="e.g. Morning Digest" autofocus></label>
+          <label>Title (message/chat title)<input name="title" placeholder="Defaults to schedule name"></label>
+        </div>
+        <div class="grid-2">
+          <label>Trigger Type
+            <select name="triggerType" id="sched-trigger-type">
+              <option value="cron">Cron (Recurring)</option>
+              <option value="once">One-Shot (Date/Time)</option>
+              <option value="event">On Event / Notification</option>
+            </select>
+          </label>
+          <label>Action
+            <select name="action" id="sched-action">
+              <option value="wake_agent">Wake Existing Agent</option>
+              <option value="new_conversation">Start New Conversation</option>
+              <option value="notify_user">macOS Notification</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="row-cron" class="grid-2">
+          <label>Cron Expression (5-field) *<input name="cron" placeholder="0 9 * * 1-5"></label>
+          <label>Timezone<input name="timezone" value="America/New_York"></label>
+        </div>
+        <div id="row-once" hidden>
+          <label>Run At (ISO Date/Time) *<input name="runAt" placeholder="2026-12-24T10:00:00-05:00"></label>
+        </div>
+        <div id="row-event" hidden>
+          <label>Event Topic Pattern *<input name="eventTopic" placeholder="build.failed or alerts.*"></label>
+        </div>
+
+        <div id="row-target-agent" class="grid-2">
+          <label>Target Agent Name<input name="targetAgent" list="agent-names-datalist" placeholder="Registered agent name"></label>
+          <label>Or Direct Conversation ID<input name="conversationId" placeholder="Optional UUID"></label>
+        </div>
+        <datalist id="agent-names-datalist"></datalist>
+
+        <div class="grid-2">
+          <label id="row-model">Model Tier
+            <select name="model">
+              <option value="flash">flash</option>
+              <option value="pro">pro</option>
+              <option value="flash_lite">flash_lite</option>
+            </select>
+          </label>
+          <label>Max Runs (blank = unlimited)<input name="maxRuns" type="number" min="1" placeholder="e.g. 1"></label>
+        </div>
+
+        <div id="row-sound" hidden>
+          <label>macOS Sound
+            <select name="sound">
+              <option value="Glass">Glass</option>
+              <option value="Ping">Ping</option>
+              <option value="Pop">Pop</option>
+              <option value="Hero">Hero</option>
+              <option value="">Silent</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="check-row"><input type="checkbox" name="catchUp" checked> Catch up if missed while asleep</label>
+          <label class="check-row" id="row-fallback"><input type="checkbox" name="fallbackNewConversation" checked> Fallback to new chat if wake fails</label>
+        </div>
+
+        <label>Prompt / Notification Message *<textarea name="prompt" rows="3" required placeholder="Instruction to send when this schedule fires…"></textarea></label>
+      </div>
+      <div class="dlg-foot">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="submit-schedule">Create Schedule</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Notify User (macOS Banner) -->
+  <dialog id="dlg-notify" closedby="any" aria-labelledby="dlg-notify-title">
+    <form method="dialog" id="form-notify" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-notify-title">Send macOS Notification</h2>
+        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <div class="grid-2">
+          <label>Title<input name="title" value="Personal Hub"></label>
+          <label>From<input name="from" value="user-ui"></label>
+        </div>
+        <label>Subtitle<input name="subtitle" placeholder="Optional subtitle"></label>
+        <label>Message *<textarea name="message" rows="3" required placeholder="Notification text…" autofocus></textarea></label>
+        <label>Sound
+          <select name="sound">
+            <option value="Glass">Glass</option>
+            <option value="Ping">Ping</option>
+            <option value="Pop">Pop</option>
+            <option value="Hero">Hero</option>
+            <option value="Submarine">Submarine</option>
+            <option value="">Silent</option>
+          </select>
+        </label>
+      </div>
+      <div class="dlg-foot">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="submit-notify">Send Banner</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Emit Event Topic -->
+  <dialog id="dlg-event" closedby="any" aria-labelledby="dlg-event-title">
+    <form method="dialog" id="form-event" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-event-title">Emit Event / Wake Subscribers</h2>
+        <button type="submit" value="cancel" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <div class="grid-2">
+          <label>Event Topic *<input name="topic" required placeholder="e.g. deploy.done" autofocus></label>
+          <label>From<input name="from" value="user-ui"></label>
+        </div>
+        <label>Title<input name="title" placeholder="Short summary"></label>
+        <label>Message<textarea name="message" rows="3" placeholder="Details sent to subscribed agents and event schedules…"></textarea></label>
+        <label>Payload (optional JSON)<textarea name="payload" rows="2" class="mono" placeholder='{"key": "value"}'></textarea></label>
+        <label class="check-row"><input type="checkbox" name="notifyUser" checked> Also send macOS notification banner</label>
+      </div>
+      <div class="dlg-foot">
+        <button type="submit" value="cancel" class="btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="submit-event">Emit Event</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js?v=4"></script>
+</body>
+</html>

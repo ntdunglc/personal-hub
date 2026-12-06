@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "personal_hub_mcp": {
+      "command": "agy-node",
+      "args": [
+        "mcp/server.mjs"
+      ]
+    }
+  }
+}

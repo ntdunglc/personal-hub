@@ -1,0 +1,59 @@
+# Personal Hub for Antigravity
+
+An always-on Antigravity plugin providing persistent cron/one-shot/event scheduling, native macOS & agent-to-agent notifications, and an agent registry with capability discovery and a 3-tier reporting hierarchy.
+
+## Features
+
+- **Always-On Sidecar Daemon (`sidecars/hub/main.mjs`)**: Persists agents, schedules, notifications, and logs atomically to `~/.gemini/antigravity/personal-hub/state.json` and communicates with the MCP server over an owner-only Unix domain socket (`hub.sock`).
+- **Persistent Scheduler (`sidecars/hub/cron.mjs`)**: Supports 5-field `cron` expressions (with IANA timezones), one-shot ISO timestamps (`once` with optional `catchUp`), and wildcard `event` triggers (`*`). Actions can wake an existing conversation (`wake_agent`), spawn a new session (`new_conversation`), or send a macOS notification (`notify_user`).
+- **Agent Registry & 3-Tier Org Hierarchy**:
+  - Agents self-register and heartbeat with `agentType`, `reportsTo`, `capabilities`, `tags`, `subscriptions`, `workspace`, `projectId`, and `discoverable`.
+  - Enforces a **3-tier maximum hierarchy**: `chief-of-staff` → `long-running` → `worker`:
+    - `chief-of-staff` must be top-level (`reportsTo` empty).
+    - `long-running` agents may only report to `chief-of-staff` (or be top-level).
+    - `worker` agents may report to `chief-of-staff` or a `long-running` agent (never another `worker`).
+  - Discovery (`hub_discover_agents`) enriches every agent with `effectiveStatus` and `directReports`, and supports filtering by `agentType`, `reportsTo`, `capability`, `workspace`, `projectId`, `tag`, `status`, `subscription`, `includeHidden`, and free-text `query`.
+- **Notifications, Pub/Sub & Agent Messaging**:
+  - `hub_send_to_agent`: Wakes and messages agents by name or `conversationId` with structured `kind` labels (`direct`, `report`, `delegation`, `onboarding`).
+  - `hub_emit_event`: Publishes dot-separated topics to wake subscribed agents and fire matching event schedules.
+  - `hub_notify_user` & `hub_inbox`: Sends macOS Notification Center banners and tracks inbox history.
+- **Aux-Pane Web UI**: Dashboard for managing registered agents (with hierarchy badges and quick-filter pills), schedules, notifications, and event emission (`sidecar://personal-hub/hub/`).
+- **Zero-Dependency MCP Server (`mcp/server.mjs`)**: Exposes `personal_hub_mcp` tools with automatic `ANTIGRAVITY_CONVERSATION_ID` / `ANTIGRAVITY_PROJECT_ID` detection and offline state fallback for read queries.
+
+## MCP Tools (`personal_hub_mcp`)
+
+| Tool | Purpose |
+| :--- | :--- |
+| `hub_status` | Sidecar health, uptime, timezone, and entity counts |
+| `hub_register_agent` | Register or refresh agent heartbeat, capabilities, and reporting link |
+| `hub_unregister_agent` | Remove an agent by name or `conversationId` |
+| `hub_discover_agents` | Search and filter registered agents with `directReports` enrichment |
+| `hub_send_to_agent` | Wake and message an agent (`direct`, `report`, `delegation`, `onboarding`) |
+| `hub_notify_user` | Send a macOS Notification Center banner and log to inbox |
+| `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
+| `hub_schedule_create` | Create a persistent `cron`, `once`, or `event` schedule |
+| `hub_schedule_list` | List all schedules with next run time and status |
+| `hub_schedule_manage` | `enable`, `disable`, `run_now`, or `delete` a schedule |
+| `hub_inbox` | Read recent notifications, events, and agent messages |
+
+## Bundled Skills
+
+- **`personal-hub`** (`skills/personal-hub/SKILL.md`): Core workflows for agent registration, peer discovery, persistent scheduling, and pub/sub events.
+- **`long-running-agent`** (`skills/long-running-agent/SKILL.md`): Operating manual for long-running domain owners — self-registration, worker delegation, same-session scheduling, and mandatory upward reporting.
+- **`handoff`** (`skills/handoff/SKILL.md`): Runbook for transferring owned resources, Hub registrations, schedules, and context to a fresh standalone session.
+
+## Installation
+
+1. Clone this repository into your Antigravity plugins directory:
+
+   ```bash
+   git clone <repo-url> ~/.gemini/config/plugins/personal-hub
+   ```
+
+2. Ensure the `personal-hub` plugin is enabled in Antigravity Customizations (`customization://personal-hub`).
+
+## Requirements
+
+- macOS (for native Notification Center banners via `osascript`)
+- Node.js (provided by Antigravity `agy-node` / `node` runtime)
+- Antigravity `agentapi` CLI (for waking or spawning agent conversations)

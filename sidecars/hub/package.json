@@ -1,0 +1,7 @@
+{
+  "name": "personal-hub-sidecar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Always-on Personal Hub sidecar for Antigravity."
+}
