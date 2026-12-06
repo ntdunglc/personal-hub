@@ -946,19 +946,19 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=12') && uiHtml.includes('/app.js?v=12'));
+      assert.ok(uiHtml.includes('/styles.css?v=13') && uiHtml.includes('/app.js?v=13'));
       assert.ok(!uiHtml.includes('/preload.js'), 'Standalone HTML must not include AGY /preload.js');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=12`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=13`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
-      assert.ok(uiJsText.includes('renderAgents') && uiJsText.includes('renderMarkdown'));
+      assert.ok(uiJsText.includes('renderAgents') && uiJsText.includes('renderMarkdown') && uiJsText.includes('groupInboxThreads'));
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=12`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=13`);
       assert.equal(uiCssRes.status, 200);
       assert.ok((await uiCssRes.text()).includes('--hub-bg'));
 
-      // Structured multi-item hub_notify_user (items-only fallback, <=3 suggestions clamp, replyTo default)
+      // Structured multi-item hub_notify_user (items-only fallback, <=3 suggestions clamp, replyTo & threadId default)
       const notifyItemsRes = await noopMcp.callTool('hub_notify_user', {
         title: 'Release Sign-Off',
         from: 'claude-lead',
@@ -980,6 +980,7 @@ try {
       assert.equal(notifyItemsRes.data.ok, true);
       const decisionNotif = notifyItemsRes.data.notification;
       assert.equal(decisionNotif.replyTo, 'claude-lead');
+      assert.equal(decisionNotif.threadId, decisionNotif.id);
       assert.equal(decisionNotif.message, '2 items awaiting your reply');
       assert.equal(decisionNotif.items.length, 2);
       assert.equal(decisionNotif.items[0].id, 'item-1');
@@ -988,7 +989,7 @@ try {
       assert.equal(decisionNotif.items[1].body, 'Confirm `- npm test` status');
       assert.equal(decisionNotif.userResponse, null);
 
-      // Single-click batch reply via POST /api/notifications/reply
+      // Single-click batch reply via POST /api/notifications/reply inherits threadId + sets inReplyTo
       const batchReplyRes = await fetch(`${noopHttpUrl}/api/notifications/reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1005,18 +1006,42 @@ try {
       const batchReply = await batchReplyRes.json();
       assert.equal(batchReply.ok, true);
       assert.equal(batchReply.notification.read, true);
+      assert.equal(batchReply.notification.threadId, decisionNotif.id);
       assert.equal(batchReply.notification.userResponse.target, 'claude-lead');
       assert.equal(batchReply.notification.userResponse.answers.length, 2);
       assert.equal(batchReply.delivery.target, 'claude-lead');
+      assert.equal(batchReply.delivery.threadId, decisionNotif.id);
+      assert.equal(batchReply.delivery.inReplyTo, decisionNotif.id);
+      assert.equal(batchReply.delivery.notification.threadId, decisionNotif.id);
+      assert.equal(batchReply.delivery.notification.inReplyTo, decisionNotif.id);
       assert.ok(batchReply.delivery.notification.message.includes('1. **Deploy Target** → Staging'));
       assert.ok(batchReply.delivery.notification.message.includes('2. **Smoke Suite** → Verified locally'));
       assert.ok(batchReply.delivery.notification.message.includes('**Note:** Ship to staging first.'));
 
-      // Unresolvable reply target returns crisp error
+      // hub_send_to_agent with inReplyTo (without threadId) auto-inherits parent threadId
+      const threadedFollowup = await noopMcp.callTool('hub_send_to_agent', {
+        target: 'claude-lead',
+        from: 'noop-worker',
+        kind: 'direct',
+        inReplyTo: decisionNotif.id,
+        title: 'Re: Release Sign-Off',
+        message: 'Staging verification underway.',
+      });
+      assert.equal(threadedFollowup.data.ok, true);
+      assert.equal(threadedFollowup.data.threadId, decisionNotif.id);
+      assert.equal(threadedFollowup.data.inReplyTo, decisionNotif.id);
+
+      // Unresolvable reply target returns crisp error; test batch markNotificationsRead({ ids })
       const unresNotif = await noopMcp.callTool('hub_notify_user', {
         title: 'System Alert',
         from: 'unregistered-source',
         message: 'Read-only alert',
+        macos: false,
+      });
+      const unreadKeep = await noopMcp.callTool('hub_notify_user', {
+        title: 'Keep Unread Alert',
+        from: 'unregistered-source',
+        message: 'Should stay unread',
         macos: false,
       });
       const badReplyRes = await fetch(`${noopHttpUrl}/api/notifications/reply`, {
@@ -1028,6 +1053,13 @@ try {
       assert.equal(badReply.ok, false);
       assert.match(badReply.error, /Cannot resolve/i);
 
+      const batchReadRes = await fetch(`${noopHttpUrl}/api/notifications/read`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [unresNotif.data.notification.id] }),
+      });
+      assert.equal((await batchReadRes.json()).ok, true);
+
       const apiStateRes = await fetch(`${noopHttpUrl}/api/state`);
       assert.equal(apiStateRes.status, 200);
       const apiState = await apiStateRes.json();
@@ -1036,6 +1068,8 @@ try {
       assert.ok(apiState.agents.some((a) => a.name === 'claude-lead'));
       const savedDecision = apiState.notifications.find((n) => n.id === decisionNotif.id);
       assert.equal(savedDecision.userResponse.note, 'Ship to staging first.');
+      assert.equal(apiState.notifications.find((n) => n.id === unresNotif.data.notification.id).read, true);
+      assert.equal(apiState.notifications.find((n) => n.id === unreadKeep.data.notification.id).read, false);
     } finally {
       await noopMcp.close();
     }
@@ -1171,10 +1205,31 @@ if (op === 'spawn') {
       assert.equal(cmdCronSched.lastStatus, 'ok');
       assert.equal(cmdCronSched.runCount, 1);
 
+      // Thread envelope verification on command adapter (Thread: <id> header passed in HUB_MESSAGE)
+      const cmdNotif = await cmdMcp.callTool('hub_notify_user', {
+        title: 'Command Thread Root',
+        from: 'cmd-worker',
+        message: 'Need thread check',
+        macos: false,
+      });
+      const cmdThreadId = cmdNotif.data.notification.threadId;
+      assert.equal(cmdThreadId, cmdNotif.data.notification.id);
+      const cmdThreadSend = await cmdMcp.callTool('hub_send_to_agent', {
+        target: 'cmd-worker',
+        from: 'user',
+        inReplyTo: cmdNotif.data.notification.id,
+        title: 'Re: Command Thread Root',
+        message: 'Threaded command reply',
+      });
+      assert.equal(cmdThreadSend.data.ok, true);
+      assert.equal(cmdThreadSend.data.threadId, cmdThreadId);
+
       const recordedLines = readFileSync(cmdLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
       const spawnRec = recordedLines.find((r) => r.op === 'spawn');
       assert.equal(spawnRec.prompt, trickyPrompt);
       assert.deepEqual(spawnRec.argv, ['spawn', 'Cmd Worker $(uname)', 'sonnet']);
+      const threadSendRec = recordedLines.find((r) => r.op === 'send' && r.message.includes('Threaded command reply'));
+      assert.ok(threadSendRec?.message.includes(`Thread: ${cmdThreadId}`), 'Delivered envelope must include Thread: header');
     } finally {
       await cmdMcp.close();
     }

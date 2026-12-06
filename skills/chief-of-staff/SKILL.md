@@ -86,14 +86,22 @@ On startup, onboarding, or after major state changes, register with
 
 ---
 
-## 5. Test-Before-Reload Governance
+## 5. Direct User Notification Rule (Signal-Only)
+
+- **Only notify the user via `hub_notify_user` for major issues, blockers, failures, or decisions/approvals** that require user attention. Never spam `hub_notify_user` for routine status updates or automated events (log those in `homeDir/notes.md`, peer messages, or `hub_emit_event` under Logs & Events).
+- **Use structured decision prompts when input is needed**: Include Markdown `message`, `replyTo: "chief-of-staff"`, and concise `items` (each with up to **3** suggested options plus custom input) so the user can review and reply in one click.
+- **Thread follow-ups cleanly**: Pass `threadId` (and `inReplyTo` when replying) on `hub_notify_user` and `hub_send_to_agent` so multi-turn conversations group into one thread in the Inbox.
+
+---
+
+## 6. Test-Before-Reload Governance
 
 - Any maintainer modifying Personal Hub (`core/*`, `adapters/*`, `mcp/*`, `ui/*`, `skills/*`, or host wrappers) **must pass isolated tests first** (`node scripts/test-isolated.mjs` against a temporary `PERSONAL_HUB_DATA_DIR`, plus PII/portability audit) before reloading the live Personal Hub daemon.
 - Never approve or trigger a live daemon reload on untested edits.
 
 ---
 
-## 6. Clean Rotation via `/handoff`
+## 7. Clean Rotation via `/handoff`
 
 - **Proactive self-rotation**: When a `chief-of-staff` session grows very long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` to rotate cleanly to a fresh standalone session.
 - **Rotation steps**:

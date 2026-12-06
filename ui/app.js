@@ -13,7 +13,7 @@ let scheduleQuery = '';
 let scheduleFilter = 'all';
 let inboxQuery = '';
 let inboxFilter = 'all';
-let selectedInboxId = null;
+let selectedThreadKey = null;
 let logQuery = '';
 let activityFilter = 'all';
 const inboxDrafts = new Map();
@@ -603,30 +603,109 @@ function renderMarkdown(md) {
   return `<div class="md-body">${out.join('')}</div>`;
 }
 
-function getFilteredInbox() {
+function normParticipant(v) {
+  const s = String(v || '').trim().replace(/^@+/, '').toLowerCase();
+  if (!s) return 'system';
+  if (s === 'user' || s === 'user-ui') return 'user';
+  return s;
+}
+
+function stripSubjectPrefixes(raw) {
+  let s = String(raw || '').trim();
+  const prefixRe = /^(?:(?:re|fwd?)\s*:\s*|\[(?:done|partial|blocked|delegation|onboarding|briefing|report)\]\s*)/i;
+  while (prefixRe.test(s)) {
+    s = s.replace(prefixRe, '').trim();
+  }
+  return s.toLowerCase();
+}
+
+function getThreadGroupingKey(m, referencedThreadIds) {
+  if (m.threadId) return `id:${String(m.threadId).trim()}`;
+  if (m.id && referencedThreadIds.has(m.id)) return `id:${m.id}`;
+  const pair = [normParticipant(m.from), normParticipant(m.to)].sort().join('|');
+  const normSubj = stripSubjectPrefixes(m.title) || '__untitled__';
+  return `subj:${pair}::${normSubj}`;
+}
+
+function groupInboxThreads(messages) {
+  const referencedThreadIds = new Set();
+  for (const m of messages) {
+    if (m.threadId) referencedThreadIds.add(String(m.threadId).trim());
+  }
+
+  const buckets = new Map();
+  for (const m of messages) {
+    const key = getThreadGroupingKey(m, referencedThreadIds);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(m);
+  }
+
+  const threads = [];
+  for (const [key, list] of buckets.entries()) {
+    list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const first = list[0];
+    const latest = list[list.length - 1];
+    const participants = [...new Set([normParticipant(first.from), normParticipant(first.to)])];
+    const explicitThreadId = list.find((m) => m.threadId)?.threadId || '';
+    const threadId = explicitThreadId || first.id;
+
+    let replyTarget = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      replyTarget = resolveReplyTarget(list[i]);
+      if (replyTarget) break;
+    }
+
+    const pendingItemCount = list.reduce(
+      (sum, m) => sum + (hasPendingDecision(m) ? m.items.length : 0),
+      0
+    );
+    const hasAnyItems = list.some((m) => Array.isArray(m.items) && m.items.length > 0);
+    const hasPendingItems = list.some(hasPendingDecision);
+
+    threads.push({
+      key,
+      threadId,
+      messages: list,
+      first,
+      latest,
+      title: first.title || latest.title || '(No subject)',
+      participantsLabel: participants.join(' ↔ '),
+      hasUnread: list.some((m) => !m.read),
+      unreadCount: list.filter((m) => !m.read).length,
+      needsReply: list.some(isNeedsReply),
+      hasDirectMe: list.some((m) => isHumanActor(m.from) || isHumanActor(m.to)),
+      hasAgentMessage: list.some((m) => m.kind === 'agent_message'),
+      pendingItemCount,
+      allAnswered: hasAnyItems && !hasPendingItems,
+      replyTarget,
+      updatedAt: latest.createdAt || first.createdAt || 0,
+    });
+  }
+
+  threads.sort((a, b) => b.updatedAt - a.updatedAt);
+  return threads;
+}
+
+function getFilteredThreads() {
   const q = inboxQuery.trim().toLowerCase();
-  return (hubState.notifications || []).filter((n) => {
-    if (!isInboxMessage(n)) return false;
-    if (inboxFilter === 'needs_reply' && !isNeedsReply(n)) return false;
-    if (inboxFilter === 'unread' && n.read) return false;
-    if (inboxFilter === 'direct_me' && !isHumanActor(n.from) && !isHumanActor(n.to)) return false;
-    if (inboxFilter === 'agent_message' && n.kind !== 'agent_message') return false;
+  const inboxMsgs = (hubState.notifications || []).filter(isInboxMessage);
+  const allThreads = groupInboxThreads(inboxMsgs);
+
+  return allThreads.filter((t) => {
+    if (inboxFilter === 'needs_reply' && !t.needsReply) return false;
+    if (inboxFilter === 'unread' && !t.hasUnread) return false;
+    if (inboxFilter === 'direct_me' && !t.hasDirectMe) return false;
+    if (inboxFilter === 'agent_message' && !t.hasAgentMessage) return false;
     if (q) {
-      const itemHay = Array.isArray(n.items)
-        ? n.items.map((it) => `${it.title || ''} ${it.body || ''} ${(it.suggestions || []).join(' ')}`).join(' ')
-        : '';
-      const hay = [
-        n.from,
-        n.to,
-        n.replyTo,
-        n.title,
-        n.subtitle,
-        n.topic,
-        n.kind,
-        n.messageKind,
-        n.message,
-        itemHay,
-      ].join(' ').toLowerCase();
+      const hay = t.messages.map((n) => {
+        const itemHay = Array.isArray(n.items)
+          ? n.items.map((it) => `${it.title || ''} ${it.body || ''} ${(it.suggestions || []).join(' ')}`).join(' ')
+          : '';
+        return [
+          n.from, n.to, n.replyTo, n.threadId, n.title, n.subtitle,
+          n.topic, n.kind, n.messageKind, n.message, itemHay,
+        ].join(' ');
+      }).join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -756,63 +835,32 @@ function renderDecisionSection(msg, replyTarget) {
     </div>`;
 }
 
-function renderInboxReader(msg, filteredList) {
-  const readerEl = $('#inbox-reader');
-  const navList = filteredList.some((x) => x.id === msg.id)
-    ? filteredList
-    : (hubState.notifications || []).filter(isInboxMessage);
-  const idx = navList.findIndex((x) => x.id === msg.id);
-  const prevMsg = idx > 0 ? navList[idx - 1] : null;
-  const nextMsg = idx >= 0 && idx < navList.length - 1 ? navList[idx + 1] : null;
+function formatAgentRef(idOrName) {
+  if (!idOrName) return 'agent';
+  return /^[0-9a-f]{8}-/i.test(idOrName) ? `${idOrName.slice(0, 8)}…` : `@${idOrName}`;
+}
 
-  const replyTarget = resolveReplyTarget(msg);
-  const replyLabel = replyTarget
-    ? (/^[0-9a-f]{8}-/i.test(replyTarget) ? `${replyTarget.slice(0, 8)}…` : `@${replyTarget}`)
-    : '';
-  const replyTitle = msg.title
-    ? (/^re:\s/i.test(msg.title) ? msg.title : `Re: ${msg.title}`)
-    : '';
-  const hasExtra = Boolean(msg.payload || msg.delivery);
+function renderThreadMessageCard(msg, fallbackReplyTarget, isCollapsibleMiddle = false) {
+  const msgReplyTarget = resolveReplyTarget(msg) || fallbackReplyTarget;
   const badgeText = msg.messageKind ? `${msg.kind}:${msg.messageKind}` : (msg.topic || msg.kind);
-  const showQuickReply = Boolean(replyTarget && !hasPendingDecision(msg));
-  const draft = getInboxDraft(msg.id);
+  const hasExtra = Boolean(msg.payload || msg.delivery);
+  const snippet = String(msg.message || msg.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
 
-  readerEl.innerHTML = `
-    <div class="reader-toolbar">
-      <div class="reader-nav">
-        <button type="button" class="btn btn-sm" data-reader-back>← Back to Inbox</button>
-        <button type="button" class="btn btn-sm" data-reader-nav="${esc(prevMsg?.id || '')}" ${prevMsg ? '' : 'disabled'} title="Previous message">↑</button>
-        <button type="button" class="btn btn-sm" data-reader-nav="${esc(nextMsg?.id || '')}" ${nextMsg ? '' : 'disabled'} title="Next message">↓</button>
-      </div>
-      <div class="btn-group">
-        ${replyTarget ? `<button type="button" class="btn btn-sm" data-reader-reply="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">↗ Pop-Out Reply</button>` : ''}
-        ${!msg.read ? `<button type="button" class="btn btn-sm" data-read-id="${esc(msg.id)}">✓ Mark Read</button>` : ''}
-      </div>
-    </div>
-    <article class="reader-card">
-      <div class="reader-header">
-        <div class="reader-subject-row">
-          <h3 class="reader-subject">${esc(msg.title || '(No subject)')}</h3>
+  const cardInner = `
+    <article class="thread-entry ${msg.read ? '' : 'thread-entry-unread'}">
+      <div class="thread-entry-head">
+        <span class="thread-entry-route mono">
+          ${msg.read ? '' : '<span class="mail-unread-dot" aria-label="Unread"></span>'}
+          <span>${esc(msg.from || '—')} → ${esc(msg.to || '—')}</span>
+          ${msg.replyTo ? `<span class="muted">(reply: @${esc(msg.replyTo)})</span>` : ''}
+        </span>
+        <span class="thread-entry-meta">
           <span class="badge accent badge-xs">${esc(badgeText)}</span>
-        </div>
-        <dl class="reader-meta">
-          <dt>From</dt><dd class="mono">${esc(msg.from || '—')}</dd>
-          <dt>To</dt><dd class="mono">${esc(msg.to || '—')}</dd>
-          ${msg.replyTo ? `<dt>Reply To</dt><dd class="mono">@${esc(msg.replyTo)}</dd>` : ''}
-          <dt>Date</dt><dd>${esc(fmtTime(msg.createdAt))} <span class="muted">(${ago(msg.createdAt)})</span></dd>
-          ${msg.topic ? `<dt>Topic</dt><dd class="mono">${esc(msg.topic)}</dd>` : ''}
-        </dl>
+          <span title="${esc(fmtTime(msg.createdAt))}">${esc(ago(msg.createdAt))} · ${esc(fmtTime(msg.createdAt))}</span>
+        </span>
       </div>
       <div class="reader-body">${renderMarkdown(msg.message || msg.subtitle || '(Empty message)')}</div>
-      ${renderDecisionSection(msg, replyTarget)}
-      ${showQuickReply ? `
-        <div class="quick-reply-box">
-          <textarea rows="2" class="quick-reply-input" data-quick-reply-input="${esc(msg.id)}" placeholder="Reply to ${esc(replyLabel)}…" aria-label="Quick reply to ${esc(replyLabel)}">${esc(draft.quickReply || '')}</textarea>
-          <div class="quick-reply-actions">
-            <span class="muted">Direct message (wakes ${esc(replyLabel)})</span>
-            <button type="button" class="btn btn-primary btn-sm" data-send-quick-reply="${esc(msg.id)}" data-reply-target="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">Send Reply → ${esc(replyLabel)}</button>
-          </div>
-        </div>` : ''}
+      ${renderDecisionSection(msg, msgReplyTarget)}
       ${hasExtra ? `
         <div class="reader-footer">
           <details class="details-inline" data-details-key="notif:${esc(msg.id)}" ${openDetailsKeys.has(`notif:${msg.id}`) ? 'open' : ''}>
@@ -820,6 +868,8 @@ function renderInboxReader(msg, filteredList) {
             <div class="details-body">
               <dl class="kv-grid">
                 <dt>ID</dt><dd class="mono">${esc(msg.id)}</dd>
+                ${msg.threadId ? `<dt>Thread ID</dt><dd class="mono">${esc(msg.threadId)}</dd>` : ''}
+                ${msg.inReplyTo ? `<dt>In Reply To</dt><dd class="mono">${esc(msg.inReplyTo)}</dd>` : ''}
                 <dt>Kind / Read</dt><dd class="mono">${esc(msg.kind)} / ${String(!!msg.read)}</dd>
               </dl>
               ${msg.payload ? `<pre class="prompt-pre">${esc(JSON.stringify(msg.payload, null, 2))}</pre>` : ''}
@@ -828,6 +878,83 @@ function renderInboxReader(msg, filteredList) {
           </details>
         </div>` : ''}
     </article>`;
+
+  if (!isCollapsibleMiddle) return cardInner;
+
+  const dKey = `tmsg:${msg.id}`;
+  return `
+    <details class="thread-collapsed" data-details-key="${esc(dKey)}" ${openDetailsKeys.has(dKey) ? 'open' : ''}>
+      <summary>
+        <span class="thread-collapsed-summary">
+          <strong class="mono">${esc(msg.from || '—')}</strong>
+          <span class="thread-collapsed-snippet">${esc(snippet || '(Empty message)')}</span>
+        </span>
+        <span class="mono">${esc(formatInboxShortTime(msg.createdAt))}</span>
+      </summary>
+      ${cardInner}
+    </details>`;
+}
+
+function renderInboxReader(thread, filteredThreads) {
+  const readerEl = $('#inbox-reader');
+  const navList = filteredThreads.some((t) => t.key === thread.key)
+    ? filteredThreads
+    : groupInboxThreads((hubState.notifications || []).filter(isInboxMessage));
+  const idx = navList.findIndex((t) => t.key === thread.key);
+  const prevThread = idx > 0 ? navList[idx - 1] : null;
+  const nextThread = idx >= 0 && idx < navList.length - 1 ? navList[idx + 1] : null;
+
+  const replyTarget = thread.replyTarget;
+  const replyLabel = formatAgentRef(replyTarget);
+  const cleanSubj = thread.title ? thread.title.replace(/^re:\s*/i, '').trim() : 'Thread';
+  const replyTitle = `Re: ${cleanSubj}`;
+  const draftKey = `thread:${thread.key}`;
+  const draft = getInboxDraft(draftKey);
+  const unreadIds = thread.messages.filter((m) => !m.read).map((m) => m.id);
+  const len = thread.messages.length;
+
+  const messagesHtml = thread.messages.map((m, i) => {
+    const keepExpanded = i === 0 || i >= len - 2 || hasPendingDecision(m) || !m.read;
+    const isCollapsibleMiddle = len > 3 && !keepExpanded;
+    return renderThreadMessageCard(m, replyTarget, isCollapsibleMiddle);
+  }).join('');
+
+  readerEl.innerHTML = `
+    <div class="reader-toolbar">
+      <div class="reader-nav">
+        <button type="button" class="btn btn-sm" data-reader-back>← Back to Inbox</button>
+        <button type="button" class="btn btn-sm" data-reader-nav="${esc(prevThread?.key || '')}" ${prevThread ? '' : 'disabled'} title="Previous thread">↑</button>
+        <button type="button" class="btn btn-sm" data-reader-nav="${esc(nextThread?.key || '')}" ${nextThread ? '' : 'disabled'} title="Next thread">↓</button>
+      </div>
+      <div class="btn-group">
+        ${replyTarget ? `<button type="button" class="btn btn-sm" data-reader-reply="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}">↗ Pop-Out Reply</button>` : ''}
+        ${unreadIds.length ? `<button type="button" class="btn btn-sm" data-read-thread="${esc(unreadIds.join(','))}">✓ Mark Read</button>` : ''}
+      </div>
+    </div>
+    <div class="thread-head-card">
+      <div class="reader-subject-row">
+        <h3 class="reader-subject">${esc(thread.title)}</h3>
+        <span class="badge accent badge-xs">${len} ${len === 1 ? 'message' : 'messages'}</span>
+      </div>
+      <div class="thread-head-meta">
+        <span class="mono">${esc(thread.participantsLabel)}</span>
+        <span>·</span>
+        <span>Updated ${esc(fmtTime(thread.updatedAt))} (${ago(thread.updatedAt)})</span>
+        <span>·</span>
+        <span class="mono">thread:${esc(String(thread.threadId || '').slice(0, 8))}…</span>
+      </div>
+    </div>
+    <div class="thread-stack">
+      ${messagesHtml}
+    </div>
+    ${replyTarget ? `
+      <div class="quick-reply-box reader-card">
+        <textarea rows="2" class="quick-reply-input" data-quick-reply-input="${esc(draftKey)}" placeholder="Reply to ${esc(replyLabel)} in this thread…" aria-label="Reply to ${esc(replyLabel)}">${esc(draft.quickReply || '')}</textarea>
+        <div class="quick-reply-actions">
+          <span class="muted">Direct thread reply (wakes ${esc(replyLabel)})</span>
+          <button type="button" class="btn btn-primary btn-sm" data-send-quick-reply="${esc(draftKey)}" data-reply-target="${esc(replyTarget)}" data-reply-title="${esc(replyTitle)}" data-reply-thread="${esc(thread.threadId || '')}" data-reply-parent="${esc(thread.latest.id || '')}">Send Reply → ${esc(replyLabel)}</button>
+        </div>
+      </div>` : ''}`;
 }
 
 const isEditingReader = () => Boolean(
@@ -836,7 +963,7 @@ const isEditingReader = () => Boolean(
   /^(INPUT|TEXTAREA)$/i.test(document.activeElement.tagName)
 );
 
-let lastReaderIdRendered = null;
+let lastThreadKeyRendered = null;
 function renderInbox() {
   const listEl = $('#inbox-list');
   const readerEl = $('#inbox-reader');
@@ -844,48 +971,53 @@ function renderInbox() {
   const listScroll = listEl.scrollTop;
   const readerScroll = readerEl.scrollTop;
 
-  const list = getFilteredInbox();
-  const unreadInView = list.filter((n) => !n.read).length;
-  const needsInView = list.filter(isNeedsReply).length;
-  $('#inbox-count').textContent = needsInView
-    ? `${list.length} (${unreadInView} unread · ${needsInView} need reply)`
-    : `${list.length} ${list.length === 1 ? 'message' : 'messages'}`;
+  const threads = getFilteredThreads();
+  const unreadThreads = threads.filter((t) => t.hasUnread).length;
+  const needsThreads = threads.filter((t) => t.needsReply).length;
+  $('#inbox-count').textContent = needsThreads
+    ? `${threads.length} thread${threads.length === 1 ? '' : 's'} (${unreadThreads} unread · ${needsThreads} need reply)`
+    : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`;
 
-  const activeMsg = selectedInboxId
-    ? (hubState.notifications || []).find((n) => n.id === selectedInboxId && isInboxMessage(n)) || null
+  const allThreads = groupInboxThreads((hubState.notifications || []).filter(isInboxMessage));
+  const activeThread = selectedThreadKey
+    ? allThreads.find((t) => t.key === selectedThreadKey) || null
     : null;
-  if (!activeMsg) selectedInboxId = null;
+  if (!activeThread) selectedThreadKey = null;
 
-  shellEl.dataset.reading = activeMsg ? 'true' : 'false';
+  shellEl.dataset.reading = activeThread ? 'true' : 'false';
 
-  if (!list.length) {
-    listEl.innerHTML = `<div class="empty">No inbox messages match this filter.<br>Click <strong>✉ New Message</strong> to message an agent directly.</div>`;
+  if (!threads.length) {
+    listEl.innerHTML = `<div class="empty">No conversations match this filter.<br>Click <strong>✉ New Message</strong> to message an agent directly.</div>`;
   } else {
-    listEl.innerHTML = list.map((n) => {
-      const snippet = String(n.message || n.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
-      const itemCount = Array.isArray(n.items) ? n.items.length : 0;
-      const badgeLabel = n.messageKind || (n.kind === 'user_notification' ? 'notify' : n.kind);
-      const isSelected = Boolean(activeMsg && n.id === activeMsg.id);
-      const statusBadge = n.userResponse
+    listEl.innerHTML = threads.map((t) => {
+      const latest = t.latest;
+      const snippet = String(latest.message || latest.subtitle || '').replace(/[#*`>_~|]/g, '').replace(/\s+/g, ' ').trim();
+      const isSelected = Boolean(activeThread && t.key === activeThread.key);
+      const countBadge = t.messages.length > 1
+        ? `<span class="thread-count-pill">${t.messages.length}</span>`
+        : '';
+      const statusBadge = t.allAnswered
         ? '<span class="badge ok badge-xs">✓ Replied</span>'
-        : (itemCount > 0 ? `<span class="badge accent badge-xs">${itemCount} item${itemCount === 1 ? '' : 's'}</span>` : '');
+        : (t.pendingItemCount > 0
+            ? `<span class="badge accent badge-xs">${t.pendingItemCount} item${t.pendingItemCount === 1 ? '' : 's'}</span>`
+            : `<span class="badge badge-xs">${esc(latest.messageKind || (latest.kind === 'user_notification' ? 'notify' : latest.kind))}</span>`);
       return `
-        <button type="button" class="mail-row ${n.read ? '' : 'unread'} ${isSelected ? 'selected' : ''}" data-open-mail="${esc(n.id)}" ${isSelected ? 'aria-current="true"' : ''}>
+        <button type="button" class="mail-row ${t.hasUnread ? 'unread' : ''} ${isSelected ? 'selected' : ''}" data-open-thread="${esc(t.key)}" ${isSelected ? 'aria-current="true"' : ''}>
           <div class="mail-row-top">
             <span class="mail-route mono">
-              ${n.read ? '' : '<span class="mail-unread-dot" aria-label="Unread"></span>'}
-              <span>${esc(n.from || 'system')} → ${esc(n.to || 'user')}</span>
+              ${t.hasUnread ? '<span class="mail-unread-dot" aria-label="Unread"></span>' : ''}
+              <span>${esc(t.participantsLabel)}</span>
+              ${countBadge}
             </span>
-            <span class="mail-time">${esc(formatInboxShortTime(n.createdAt))}</span>
+            <span class="mail-time">${esc(formatInboxShortTime(t.updatedAt))}</span>
           </div>
           <div class="mail-row-bottom">
             <span class="mail-subject-line">
-              <span class="mail-subject">${esc(n.title || '(No subject)')}</span>
+              <span class="mail-subject">${esc(t.title)}</span>
               ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
             </span>
             <span class="mail-badges">
               ${statusBadge}
-              <span class="badge badge-xs">${esc(badgeLabel)}</span>
             </span>
           </div>
         </button>`;
@@ -893,36 +1025,37 @@ function renderInbox() {
   }
   listEl.scrollTop = listScroll;
 
-  if (activeMsg) {
-    if (!isEditingReader() || lastReaderIdRendered !== activeMsg.id) {
-      renderInboxReader(activeMsg, list);
-      readerEl.scrollTop = lastReaderIdRendered === activeMsg.id ? readerScroll : 0;
-      lastReaderIdRendered = activeMsg.id;
+  if (activeThread) {
+    if (!isEditingReader() || lastThreadKeyRendered !== activeThread.key) {
+      renderInboxReader(activeThread, threads);
+      readerEl.scrollTop = lastThreadKeyRendered === activeThread.key ? readerScroll : 0;
+      lastThreadKeyRendered = activeThread.key;
     }
   } else {
-    lastReaderIdRendered = null;
+    lastThreadKeyRendered = null;
     readerEl.innerHTML = `
       <div class="reader-empty">
-        <strong>Select a message to read</strong>
-        <span class="muted">Rich Markdown, multi-item decision cards, and direct agent replies live here.</span>
+        <strong>Select a conversation thread</strong>
+        <span class="muted">Grouped threads, Markdown messages, multi-item decision cards, and inline replies live here.</span>
       </div>`;
   }
 }
 
-async function openInboxMessage(id) {
-  if (!id) return;
-  selectedInboxId = id;
-  const msg = (hubState.notifications || []).find((n) => n.id === id);
-  const wasUnread = Boolean(msg && !msg.read);
-  if (wasUnread) {
-    msg.read = true;
+async function openInboxThread(threadKey) {
+  if (!threadKey) return;
+  selectedThreadKey = threadKey;
+  const allThreads = groupInboxThreads((hubState.notifications || []).filter(isInboxMessage));
+  const thread = allThreads.find((t) => t.key === threadKey);
+  const unreadIds = thread ? thread.messages.filter((m) => !m.read).map((m) => m.id) : [];
+  if (unreadIds.length) {
+    for (const m of thread.messages) m.read = true;
     const inboxItems = (hubState.notifications || []).filter(isInboxMessage);
     const unreadInbox = inboxItems.filter((n) => !n.read).length;
     $('#stat-unread').textContent = `${unreadInbox}/${inboxItems.length}`;
   }
   renderInbox();
-  if (wasUnread) {
-    await postJson('/api/notifications/read', { id });
+  if (unreadIds.length) {
+    await postJson('/api/notifications/read', { ids: unreadIds });
     loadState();
   }
 }
@@ -1272,8 +1405,8 @@ $('#submit-event').addEventListener('click', async () => {
 });
 
 $('#inbox-list').addEventListener('click', (e) => {
-  const row = e.target.closest('[data-open-mail]');
-  if (row) openInboxMessage(row.dataset.openMail);
+  const row = e.target.closest('[data-open-thread]');
+  if (row) openInboxThread(row.dataset.openThread);
 });
 
 $('#inbox-reader').addEventListener('input', (e) => {
@@ -1306,13 +1439,13 @@ $('#inbox-reader').addEventListener('input', (e) => {
 
 $('#inbox-reader').addEventListener('click', async (e) => {
   if (e.target.closest('[data-reader-back]')) {
-    selectedInboxId = null;
+    selectedThreadKey = null;
     renderInbox();
     return;
   }
   const nav = e.target.closest('[data-reader-nav]');
   if (nav && nav.dataset.readerNav) {
-    await openInboxMessage(nav.dataset.readerNav);
+    await openInboxThread(nav.dataset.readerNav);
     return;
   }
   const reply = e.target.closest('[data-reader-reply]');
@@ -1320,9 +1453,10 @@ $('#inbox-reader').addEventListener('click', async (e) => {
     openWakeMessageModal(reply.dataset.readerReply, reply.dataset.replyTitle || '');
     return;
   }
-  const readBtn = e.target.closest('[data-read-id]');
-  if (readBtn) {
-    await postJson('/api/notifications/read', { id: readBtn.dataset.readId });
+  const readThreadBtn = e.target.closest('[data-read-thread]');
+  if (readThreadBtn) {
+    const ids = String(readThreadBtn.dataset.readThread || '').split(',').filter(Boolean);
+    await postJson('/api/notifications/read', ids.length ? { ids } : {});
     loadState();
     return;
   }
@@ -1386,6 +1520,8 @@ $('#inbox-reader').addEventListener('click', async (e) => {
       target: qrBtn.dataset.replyTarget,
       from: 'user-ui',
       kind: 'direct',
+      threadId: qrBtn.dataset.replyThread || '',
+      inReplyTo: qrBtn.dataset.replyParent || '',
       title: qrBtn.dataset.replyTitle || 'Reply from user',
       message: text,
     });

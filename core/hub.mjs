@@ -268,14 +268,17 @@ export function createHub({
   }
 
   function pushNotification(entry) {
+    const id = String(entry.id || randomUUID()).trim();
     const item = {
-      id: randomUUID(),
+      id,
       kind: entry.kind || 'user_notification',
       ...(entry.messageKind ? { messageKind: entry.messageKind } : {}),
       topic: entry.topic || '',
       from: entry.from || 'personal-hub',
       to: entry.to || 'user',
       ...(entry.replyTo ? { replyTo: String(entry.replyTo).trim() } : {}),
+      threadId: String(entry.threadId || '').trim(),
+      inReplyTo: String(entry.inReplyTo || '').trim(),
       title: String(entry.title || 'Personal Hub'),
       subtitle: String(entry.subtitle || ''),
       message: String(entry.message || ''),
@@ -1060,7 +1063,22 @@ export function createHub({
       const topic = String(params.topic || `agent.${kind}`).trim();
       const from = String(params.from || 'personal-hub').trim();
       const title = String(params.title || `Message from ${from}`).trim();
-      const envelope = `[Personal Hub Message]\nKind: ${kind}\nFrom: ${from}\nTo: ${target.name} (${target.conversationId})\nTitle: ${title}\n\n${message}`;
+      const inReplyTo = String(params.inReplyTo || '').trim();
+      let threadId = String(params.threadId || '').trim();
+      if (!threadId && inReplyTo) {
+        const parent = state.notifications.find((n) => n.id === inReplyTo);
+        if (parent) threadId = parent.threadId || parent.id;
+      }
+      const envelope = [
+        '[Personal Hub Message]',
+        `Kind: ${kind}`,
+        `From: ${from}`,
+        `To: ${target.name} (${target.conversationId})`,
+        ...(threadId ? [`Thread: ${threadId}`] : []),
+        `Title: ${title}`,
+        '',
+        message,
+      ].join('\n');
 
       const delivery = await activeAdapter.sendMessage(target.conversationId, envelope, { title });
       const record = pushNotification({
@@ -1069,6 +1087,8 @@ export function createHub({
         topic,
         from,
         to: target.name,
+        threadId,
+        inReplyTo,
         title,
         subtitle: `[${kind}] → ${target.name} (${target.conversationId.slice(0, 8)}…)`,
         message,
@@ -1083,6 +1103,8 @@ export function createHub({
         sessionId: target.conversationId,
         kind,
         topic,
+        threadId,
+        inReplyTo,
         delivery,
         notification: record,
       };
@@ -1117,16 +1139,23 @@ export function createHub({
         }
       }
 
+      const notifId = randomUUID();
+      const threadId = String(params.threadId || notifId).trim();
+      const inReplyTo = String(params.inReplyTo || '').trim();
+
       const mac = params.macos === false
         ? { ok: true, skipped: true }
         : await sendMacOsNotification({ title, subtitle, message, sound });
 
       const record = pushNotification({
+        id: notifId,
         kind: 'user_notification',
         topic: params.topic || 'user.notify',
         from,
         to: 'user',
         replyTo,
+        threadId,
+        inReplyTo,
         title,
         subtitle,
         message,
@@ -1180,6 +1209,9 @@ export function createHub({
         lines.push(`**Note:** ${note}`);
       }
 
+      const threadId = notif.threadId || notif.id;
+      notif.threadId = threadId;
+
       const replyTitle = notif.title
         ? (/^re:\s/i.test(notif.title) ? notif.title : `Re: ${notif.title}`)
         : 'Re: Notification';
@@ -1188,6 +1220,8 @@ export function createHub({
         target: resolvedTarget,
         from: 'user',
         kind: 'direct',
+        threadId,
+        inReplyTo: notif.id,
         title: replyTitle,
         message: lines.join('\n'),
       });
@@ -1413,9 +1447,16 @@ export function createHub({
     },
 
     markNotificationsRead(params = {}) {
+      const idsSet = Array.isArray(params.ids) && params.ids.length
+        ? new Set(params.ids.map((x) => String(x || '').trim()).filter(Boolean))
+        : null;
       const id = params.id ? String(params.id) : null;
       for (const n of state.notifications) {
-        if (!id || n.id === id) n.read = true;
+        if (idsSet) {
+          if (idsSet.has(n.id)) n.read = true;
+        } else if (!id || n.id === id) {
+          n.read = true;
+        }
       }
       saveState();
       return { ok: true };
