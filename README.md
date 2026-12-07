@@ -44,8 +44,10 @@ personal-hub/
 
 - **Persistent Scheduler**: Supports 5-field `cron` expressions (IANA timezones), one-shot ISO timestamps (`once`), and wildcard `event` triggers (`*`). Both `cron` and `once` default to `catchUp: true` (coalescing missed cron windows on wake/boot) with bounded wake-retry backoff.
 - **Collaborative Team Registry (`chief-of-staff` · `lead` · `worker`) & Durable `homeDir`**:
-  - Keeps delegation shallow (`chief-of-staff` → `lead` → `worker`, max 2 hops below `chief-of-staff` to avoid noisy relay chains): `chief-of-staff` works at top level (`reportsTo` empty); `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently); `worker` agents report to `chief-of-staff` or a `lead`.
+  - Keeps delegation shallow (max depth **4** nodes, e.g. `chief-of-staff` → `lead` → `worker` → `helper-worker`, cycle-checked): `chief-of-staff` works at top level (`reportsTo` empty); `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently); `worker` agents report to `chief-of-staff`, a `lead`, or another `worker`.
+  - **Lean Registry Principle**: Personal Hub's registry is for durable agent communication (discoverability, Inbox threads, schedules, `/handoff`). Isolated ephemeral child sessions omit `registerAs`, report their spawned `sessionId` upward (e.g. `wake: false`), and archive via `hub_archive_session` when done.
   - `chief-of-staff` and `lead` agents automatically receive a lean persistent directory at `<DATA_DIR>/agents/<name>/` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`; strict No-Data Rule).
+- **Per-Agent Multi-Runtime Adapter Routing**: One Personal Hub daemon can host agents across multiple runtimes simultaneously (`noop`, `antigravity`, `command`, plus any named `PERSONAL_HUB_RUNTIME_<NAME>_*` CLI runtimes such as `claude`, `codex`, or `pi`), routing spawns, wakes, schedules, metadata lookups, and archiving automatically by `agent.runtime` (exposed via `hub_status` `availableRuntimes`).
 - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across 3-phase confirmed session rotations (`kind: "handoff"`), atomically migrates schedules, and supports historical stretch queries (`kind: "query"`).
 - **Peer Learning & External Communications Gate**: Peers in any role share discoveries directly via `hub_send_to_agent` or `learning.*` events, while task completions report cleanly upward and all outbound/external write actions route through `chief-of-staff` for approval.
 - **Primary Threaded Inbox & Logs Split (`ui/`)**: Inbox is the default communication view grouping human↔agent and agent↔agent conversations into Gmail-style chronological threads (`threadId` / `inReplyTo` + fallback participant/subject grouping), with XSS-safe Markdown rendering, multi-item decision cards (up to 3 suggestions + custom typed reply per item + single-click batch reply via `POST /api/notifications/reply`), inline thread quick-reply, and a dedicated **Logs & Events** tab for operational events, schedule runs, spawns, and daemon logs.
@@ -54,14 +56,14 @@ personal-hub/
 
 | Tool | Purpose |
 | :--- | :--- |
-| `hub_status` | Daemon health, active adapter, uptime, timezone, and entity counts |
-| `hub_register_agent` | Register or refresh agent heartbeat, `homeDir`, capabilities, and reporting link |
-| `hub_spawn_session` | Spawn a new standalone session via the active adapter (with optional `registerAs`) |
+| `hub_status` | Daemon health, active adapter, `availableRuntimes`, uptime, timezone, and entity counts |
+| `hub_register_agent` | Register or refresh agent heartbeat, `homeDir`, `runtime`, capabilities, and reporting link |
+| `hub_spawn_session` | Spawn a new standalone session via the active or specified `runtime` adapter (with optional `registerAs`) |
 | `hub_handoff_agent` | Atomically cut over agent to a new session, update `handoffHistory`, and migrate schedules |
 | `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` (optional `archive: true`) |
-| `hub_archive_session` | Archive or unarchive a session via the active adapter (optional `unregister: true`) |
+| `hub_archive_session` | Archive or unarchive a session via its runtime adapter (optional `unregister: true`) |
 | `hub_discover_agents` | Search, filter, and paginate registered agents (`compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
-| `hub_send_to_agent` | Wake and message an agent (`direct`, `report`, `delegation`, `onboarding`, `handoff`, `query`) |
+| `hub_send_to_agent` | Send to one agent (`target`) or multicast (`targets`, shared `threadId`); supports `wake: false` quiet reports |
 | `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
 | `hub_schedule_create` | Create a persistent `cron`, `once`, or `event` schedule |
@@ -172,6 +174,18 @@ PERSONAL_HUB_ADAPTER=command \
 PERSONAL_HUB_CMD_SPAWN='["pi","--mode","json","-p","{{PROMPT}}"]' \
 PERSONAL_HUB_CMD_SEND='["pi","--mode","json","--session","{{SESSION_ID}}","-p","{{MESSAGE}}"]' \
 node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
+```
+
+#### Named Multi-Runtime Routing (`PERSONAL_HUB_RUNTIME_<NAME>_*`)
+
+Register multiple CLI runtimes side-by-side in a single Personal Hub daemon by defining `PERSONAL_HUB_RUNTIME_<NAME>_SPAWN`, `_SEND`, `_META`, `_ARCHIVE`, and/or `_QUOTA` (where `<NAME>` becomes the lowercase runtime slug, e.g. `CLAUDE` → `claude`, `CODEX` → `codex`, `PI` → `pi`). Each runtime uses the same shell-free template and `HUB_*` contract as `PERSONAL_HUB_CMD_*`, appears in `hub_status` (`availableRuntimes`), and can be selected per agent/spawn/schedule via `runtime`:
+
+```bash
+PERSONAL_HUB_RUNTIME_CLAUDE_SPAWN='["claude","-p","{{PROMPT}}","--output-format","json","--permission-mode","bypassPermissions"]' \
+PERSONAL_HUB_RUNTIME_CLAUDE_SEND='["claude","--resume","{{SESSION_ID}}","-p","{{MESSAGE}}","--output-format","json","--permission-mode","bypassPermissions"]' \
+PERSONAL_HUB_RUNTIME_CODEX_SPAWN='["codex","exec","--json","--skip-git-repo-check","--dangerously-bypass-approvals-and-sandbox","{{PROMPT}}"]' \
+PERSONAL_HUB_RUNTIME_CODEX_SEND='["codex","exec","resume","--json","--skip-git-repo-check","--all","--dangerously-bypass-approvals-and-sandbox","{{SESSION_ID}}","{{MESSAGE}}"]' \
+node core/daemon.mjs --adapter noop --data-dir "$HOME/.personal-hub" --http-port 3777
 ```
 
 #### Always-On Auto-Start Examples

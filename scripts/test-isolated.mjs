@@ -382,7 +382,7 @@ try {
   });
   assert.equal(selfRep.data.ok, false);
 
-  // 9. Register worker -> ops-lead (empty homeDir) and reject worker -> worker
+  // 9. Register worker -> ops-lead (empty homeDir), allow worker -> worker up to max depth 4, reject depth 5, lead -> worker, and cycles
   const regWorker = await mcp.callTool('hub_register_agent', {
     name: 'build-worker',
     conversationId: randomUUID(),
@@ -400,7 +400,39 @@ try {
     agentType: 'worker',
     reportsTo: 'build-worker',
   });
-  assert.equal(subWorker.data.ok, false);
+  assert.equal(subWorker.data.ok, true, 'worker -> worker at depth 4 (chief -> lead -> worker -> helper) must succeed');
+  assert.equal(subWorker.data.agent.reportsTo, 'build-worker');
+
+  // Depth 5 (chief -> ops-lead -> build-worker -> sub-worker -> too-deep-worker) must be rejected
+  const tooDeepWorker = await mcp.callTool('hub_register_agent', {
+    name: 'too-deep-worker',
+    conversationId: randomUUID(),
+    agentType: 'worker',
+    reportsTo: 'sub-worker',
+  });
+  assert.equal(tooDeepWorker.data.ok, false, 'Reporting chain exceeding depth 4 must be rejected');
+  assert.match(String(tooDeepWorker.data.error || ''), /maximum depth/i);
+
+  // lead -> worker must remain rejected
+  const leadUnderWorker = await mcp.callTool('hub_register_agent', {
+    name: 'bad-lead-under-worker',
+    conversationId: randomUUID(),
+    agentType: 'lead',
+    reportsTo: 'build-worker',
+  });
+  assert.equal(leadUnderWorker.data.ok, false, 'lead -> worker must be rejected');
+
+  // Cycle detection: re-parenting build-worker to report to its own child sub-worker must fail
+  const cyclicWorker = await mcp.callTool('hub_register_agent', {
+    name: 'build-worker',
+    reportsTo: 'sub-worker',
+  });
+  assert.equal(cyclicWorker.data.ok, false, 'Reporting cycle must be rejected');
+  assert.match(String(cyclicWorker.data.error || ''), /cycle/i);
+
+  // Clean up ephemeral helper sub-worker so downstream agent-count assertions remain unchanged
+  const unregSub = await mcp.callTool('hub_unregister_agent', { name: 'sub-worker' });
+  assert.equal(unregSub.data.ok, true);
 
   // 10. Discovery enrichment & filters
   const discChief = await mcp.callTool('hub_discover_agents', { agentType: 'chief-of-staff' });
@@ -1088,7 +1120,8 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=24') && uiHtml.includes('/app.js?v=24'));
+      assert.ok(uiHtml.includes('/styles.css?v=25') && uiHtml.includes('/app.js?v=25'));
+      assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
@@ -1115,7 +1148,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=24`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=25`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1130,13 +1163,15 @@ try {
           uiJsText.includes('data-archive-agent') &&
           uiJsText.includes('flushRawStoreJson') &&
           uiJsText.includes('isStoreTabActive') &&
+          uiJsText.includes('isQuietMessage') &&
+          uiJsText.includes('availableRuntimes') &&
           uiJsText.includes('showPopover()') &&
           uiJsText.includes('hidePopover()')
       );
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=24`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=25`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -2665,6 +2700,207 @@ if (op === 'spawn') {
     ]) {
       assert.ok(readmeText.includes(`\`${toolName}\``), `README.md must list MCP tool ${toolName}`);
     }
+  }
+
+  // 25. Phase B scaling architecture regression tests:
+  //     worker->worker (depth <= 4 + cycle guard), wake:false quiet reports, multicast targets (shared threadId),
+  //     multi-runtime adapter registry (PERSONAL_HUB_RUNTIME_MOCKCLI_*), and notifyUser items field fallbacks
+  {
+    const phaseBDir = join(tmpDir, 'phase-b-test');
+    mkdirSync(phaseBDir, { recursive: true });
+    const mockCliLog = join(phaseBDir, 'mockcli-log.jsonl');
+    const mockCliScript = join(phaseBDir, 'mockcli.mjs');
+    writeFileSync(
+      mockCliScript,
+      `import { appendFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+const op = process.env.HUB_OP || process.argv[2] || 'unknown';
+appendFileSync(${JSON.stringify(mockCliLog)}, JSON.stringify({
+  op,
+  sessionId: process.env.HUB_SESSION_ID || '',
+  prompt: process.env.HUB_PROMPT || '',
+  message: process.env.HUB_MESSAGE || '',
+  title: process.env.HUB_TITLE || '',
+}) + '\\n');
+if (op === 'spawn') {
+  process.stdout.write(JSON.stringify({ sessionId: 'mockcli-' + randomUUID().slice(0, 8) }) + '\\n');
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, op, runtime: 'mockcli' }) + '\\n');
+}
+`,
+    );
+
+    const savedMockSpawn = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SPAWN;
+    const savedMockSend = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND;
+    const savedMockArchive = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE;
+    process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SPAWN = JSON.stringify([process.execPath, mockCliScript, 'spawn']);
+    process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND = JSON.stringify([process.execPath, mockCliScript, 'send']);
+    process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE = JSON.stringify([process.execPath, mockCliScript, 'archive']);
+
+    let defaultSendCalls = 0;
+    const countingNoop = {
+      name: 'noop',
+      async spawnSession() {
+        const sid = randomUUID();
+        return { ok: true, noop: true, sessionId: sid, conversationId: sid };
+      },
+      async sendMessage(sid, message) {
+        defaultSendCalls++;
+        return { ok: true, noop: true, sessionId: sid, summary: message.slice(0, 80) };
+      },
+      async getSessionMetadata(sid) {
+        return { ok: true, noop: true, metadata: { sessionId: sid } };
+      },
+    };
+
+    const pbHub = createHub({ dataDir: phaseBDir, adapter: countingNoop });
+    try {
+      // 25a. status() exposes availableRuntimes including default noop + custom mockcli
+      const pbStatus = pbHub.ops.status();
+      assert.equal(pbStatus.ok, true);
+      assert.equal(pbStatus.adapter, 'noop');
+      assert.ok(Array.isArray(pbStatus.availableRuntimes), 'status() must expose availableRuntimes array');
+      assert.ok(pbStatus.availableRuntimes.includes('noop'), 'availableRuntimes must include default noop');
+      assert.ok(pbStatus.availableRuntimes.includes('mockcli'), 'availableRuntimes must include PERSONAL_HUB_RUNTIME_MOCKCLI_*');
+
+      // 25b. worker -> worker hierarchy (chief -> worker -> helper succeeds; depth 5 fails; cycle fails)
+      assert.equal(pbHub.ops.registerAgent({ name: 'chief-of-staff', agentType: 'chief-of-staff' }).ok, true);
+      assert.equal(pbHub.ops.registerAgent({ name: 'alpha-worker', agentType: 'worker', reportsTo: 'chief-of-staff' }).ok, true);
+      assert.equal(pbHub.ops.registerAgent({ name: 'beta-helper', agentType: 'worker', reportsTo: 'alpha-worker' }).ok, true);
+      assert.equal(pbHub.ops.registerAgent({ name: 'gamma-helper', agentType: 'worker', reportsTo: 'beta-helper' }).ok, true);
+      const deltaDepth5 = pbHub.ops.registerAgent({ name: 'delta-too-deep', agentType: 'worker', reportsTo: 'gamma-helper' });
+      assert.equal(deltaDepth5.ok, false, 'Depth 5 worker chain must be rejected');
+      const cycRes = pbHub.ops.registerAgent({ name: 'alpha-worker', reportsTo: 'gamma-helper' });
+      assert.equal(cycRes.ok, false, '3-node reporting cycle must be rejected');
+      assert.match(String(cycRes.error || ''), /cycle/i);
+
+      // 25c. wake: false logs quietly to Inbox (read: false, delivery.skipped: true) with ZERO adapter sendMessage calls
+      const beforeQuietCalls = defaultSendCalls;
+      const quietRes = await pbHub.ops.sendToAgent({
+        target: 'chief-of-staff',
+        from: 'alpha-worker',
+        kind: 'report',
+        wake: false,
+        title: '[spawn] Ephemeral helper created',
+        message: 'Spawned ephemeral helper session for log indexing.',
+      });
+      assert.equal(quietRes.ok, true);
+      assert.equal(quietRes.wake, false);
+      assert.equal(defaultSendCalls, beforeQuietCalls, 'wake: false must NOT call adapter sendMessage');
+      assert.equal(quietRes.delivery?.skipped, true);
+      assert.match(String(quietRes.delivery?.reason || ''), /wake=false/i);
+      assert.equal(quietRes.notification?.read, false, 'wake: false messages must be unread in Inbox');
+      assert.equal(quietRes.notification?.payload?.wake, false);
+
+      // 25d. Multicast targets shares ONE threadId across all recipients
+      const multiRes = await pbHub.ops.sendToAgent({
+        targets: ['alpha-worker', 'beta-helper', 'gamma-helper'],
+        from: 'chief-of-staff',
+        kind: 'direct',
+        title: 'Phase B Rollout Memo',
+        message: 'All workers acknowledge the updated scaling policy.',
+      });
+      assert.equal(multiRes.ok, true);
+      assert.equal(multiRes.multicast, true);
+      assert.equal(multiRes.sent, 3);
+      assert.equal(multiRes.failed, 0);
+      assert.ok(multiRes.threadId, 'Multicast must generate a shared threadId');
+      assert.equal(multiRes.results.length, 3);
+      for (const r of multiRes.results) {
+        assert.equal(r.ok, true);
+        assert.equal(r.threadId, multiRes.threadId, 'Every multicast recipient must share the exact same threadId');
+      }
+
+      // Multicast with wake: false also skips adapter calls cleanly
+      const beforeQuietMulti = defaultSendCalls;
+      const quietMulti = await pbHub.ops.sendToAgent({
+        targets: ['alpha-worker', 'beta-helper'],
+        from: 'chief-of-staff',
+        wake: false,
+        title: 'Quiet FYI Broadcast',
+        message: 'Logged quietly to both agents.',
+      });
+      assert.equal(quietMulti.ok, true);
+      assert.equal(quietMulti.sent, 2);
+      assert.equal(defaultSendCalls, beforeQuietMulti, 'Multicast with wake: false must make zero adapter wake calls');
+
+      // 25e. Multi-runtime routing in one daemon: spawn & wake mockcli agent via custom scripts while noop stays on noop
+      const mockSpawn = await pbHub.ops.spawnSession({
+        prompt: 'Run mockcli verification task',
+        title: 'MockCLI Worker',
+        runtime: 'mockcli',
+        from: 'chief-of-staff',
+        registerAs: {
+          name: 'mockcli-worker',
+          agentType: 'worker',
+          reportsTo: 'chief-of-staff',
+        },
+      });
+      assert.equal(mockSpawn.ok, true);
+      assert.equal(mockSpawn.adapter, 'mockcli');
+      assert.equal(mockSpawn.runtime, 'mockcli');
+      assert.match(String(mockSpawn.sessionId || ''), /^mockcli-/);
+      assert.equal(mockSpawn.registeredAgent?.runtime, 'mockcli', 'spawnSession must propagate runtime to registerAs');
+
+      const beforeMockSendNoopCount = defaultSendCalls;
+      const mockWake = await pbHub.ops.sendToAgent({
+        target: 'mockcli-worker',
+        from: 'chief-of-staff',
+        title: 'Follow-up on mockcli',
+        message: 'Verify routing to mockcli adapter.',
+      });
+      assert.equal(mockWake.ok, true);
+      assert.equal(mockWake.runtime, 'mockcli');
+      assert.equal(defaultSendCalls, beforeMockSendNoopCount, 'mockcli agent wake must route to mockcli, NOT default noop');
+
+      // Archive via mockcli runtime
+      const mockArch = await pbHub.ops.archiveSession({ target: 'mockcli-worker', archived: true });
+      assert.equal(mockArch.ok, true);
+      assert.equal(mockArch.adapter, 'mockcli');
+
+      const mockCliEntries = readFileSync(mockCliLog, 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(
+        mockCliEntries.map((e) => e.op),
+        ['spawn', 'send', 'archive'],
+        'mockcli script must have received spawn, send, and archive operations in order',
+      );
+
+      // Unknown explicit runtime returns clean error
+      const badRtSpawn = await pbHub.ops.spawnSession({ prompt: 'Should fail', runtime: 'does-not-exist' });
+      assert.equal(badRtSpawn.ok, false);
+      assert.match(String(badRtSpawn.error || ''), /Unknown runtime "does-not-exist"/i);
+
+      // 25f. notifyUser items accepts prompt / question / description / label aliases without blank bodies
+      const fallbackNotif = await pbHub.ops.notifyUser({
+        title: 'Decision Alias Check',
+        from: 'chief-of-staff',
+        macos: false,
+        items: [
+          { label: 'Rollout Mode', prompt: 'Pick the rollout strategy.', suggestions: ['Canary', 'Full'] },
+          { title: 'Retention Window', question: 'Keep 30d or 90d?', suggestions: ['30d', '90d'] },
+          { label: 'Cleanup', description: 'Archive stale helpers weekly.', suggestions: ['Yes', 'No'] },
+        ],
+      });
+      assert.equal(fallbackNotif.ok, true);
+      assert.equal(fallbackNotif.notification.items.length, 3);
+      assert.equal(fallbackNotif.notification.items[0].title, 'Rollout Mode');
+      assert.equal(fallbackNotif.notification.items[0].body, 'Pick the rollout strategy.');
+      assert.equal(fallbackNotif.notification.items[1].body, 'Keep 30d or 90d?');
+      assert.equal(fallbackNotif.notification.items[2].title, 'Cleanup');
+      assert.equal(fallbackNotif.notification.items[2].body, 'Archive stale helpers weekly.');
+    } finally {
+      pbHub.stop({ flush: false });
+      if (savedMockSpawn === undefined) delete process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SPAWN;
+      else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SPAWN = savedMockSpawn;
+      if (savedMockSend === undefined) delete process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND;
+      else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND = savedMockSend;
+      if (savedMockArchive === undefined) delete process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE;
+      else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE = savedMockArchive;
+    }
+    console.log('[test-isolated] Phase B scaling architecture verified (worker->worker, wake:false, multicast, multi-runtime, notifyUser aliases).');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

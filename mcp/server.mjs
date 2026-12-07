@@ -130,7 +130,7 @@ const TOOLS = [
   {
     name: 'hub_status',
     description:
-      'Check if the Personal Hub daemon is running, its active runtime adapter, plus counts of registered agents, persistent schedules, and unread notifications.',
+      'Check if the Personal Hub daemon is running, its active runtime adapter and availableRuntimes, plus counts of registered agents, persistent schedules, and unread notifications.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
@@ -147,7 +147,8 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'Agent session ID (alias for conversationId). Auto-populated from host environment or auto-generated for standalone hosts if omitted.' },
         conversationId: { type: 'string', description: 'Agent session/conversation ID so others and schedules can wake it. Reuses existing ID on updates or auto-generates a standalone ID if omitted.' },
         agentType: { type: 'string', enum: ['chief-of-staff', 'lead', 'worker'], description: 'Team role ("chief-of-staff", "lead", or "worker"; infers "chief-of-staff" when name/role is chief-of-staff, otherwise defaults to "lead"; preserved on heartbeat updates).' },
-        reportsTo: { type: 'string', description: 'Registered agent name or sessionId/conversationId to report upward to (default: ""; preserved on heartbeat updates).' },
+        reportsTo: { type: 'string', description: 'Registered agent name or sessionId/conversationId to report upward to (default: ""; preserved on heartbeat updates; worker -> worker allowed up to max depth 4).' },
+        runtime: { type: 'string', description: 'Optional runtime adapter slug for this agent (e.g. "noop", "command", or a named PERSONAL_HUB_RUNTIME_<NAME>_* runtime; omit for daemon default adapter).' },
         capabilities: { type: 'array', items: { type: 'string' }, description: 'Concrete tasks/skills peers can delegate to this agent (e.g. ["code-review", "deploy", "research"]).' },
         projectId: { type: 'string', description: 'Project identifier for project-scoped discovery. Auto-populated from host environment if omitted.' },
         discoverable: { type: 'boolean', description: 'Whether this agent appears in default peer discovery queries (default: true).' },
@@ -166,7 +167,7 @@ const TOOLS = [
   {
     name: 'hub_spawn_session',
     description:
-      'Spawn a new standalone agent session via the active Personal Hub runtime adapter, optionally pre-registering it in the hub registry.',
+      'Spawn a new standalone agent session via the active or requested Personal Hub runtime adapter, optionally pre-registering durable agents in the hub registry.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -176,14 +177,15 @@ const TOOLS = [
         title: { type: 'string', description: 'Optional human-readable title for the spawned session.' },
         model: { type: 'string', description: 'Optional model identifier (defaults to active adapter default when omitted).' },
         profile: { type: 'string', description: 'Optional runtime profile name.' },
+        runtime: { type: 'string', description: 'Optional runtime adapter slug override (defaults to daemon default adapter; see hub_status availableRuntimes).' },
         from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
         registerAs: {
-          description: 'Optional registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }) or agent name string shorthand to pre-register the spawned session immediately.',
+          description: 'Optional registration object ({ name, agentType, reportsTo, runtime, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }) or agent name string shorthand to pre-register durable sessions immediately (omit for isolated ephemeral child sessions).',
           anyOf: [
             {
               type: 'object',
               properties: {},
-              description: 'Full registration object ({ name, agentType, reportsTo, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }).',
+              description: 'Full registration object ({ name, agentType, reportsTo, runtime, role, description, tags, capabilities, workspace, homeDir, ttlMinutes, projectId, discoverable }).',
             },
             {
               type: 'string',
@@ -220,6 +222,7 @@ const TOOLS = [
         conversationId: { type: 'string', description: 'Explicit conversationId to archive.' },
         archived: { type: 'boolean', description: 'true to archive, false to unarchive (default: true).' },
         unregister: { type: 'boolean', description: 'Also unregister the matching agent from Personal Hub when archive succeeds (default: false).' },
+        runtime: { type: 'string', description: 'Optional explicit runtime adapter slug override (auto-resolved from registered agent when omitted).' },
         from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
       },
     },
@@ -270,17 +273,24 @@ const TOOLS = [
   },
   {
     name: 'hub_send_to_agent',
-    description: 'Send a message to wake up another registered agent by its friendly name, sessionId, or conversationId via the active runtime adapter and log it in Hub.',
+    description: 'Send a message to one agent (`target`) or multicast to multiple agents (`targets`, sharing one threadId) via their runtime adapter and log it in Hub Inbox. Set `wake: false` for quiet reports logged to Inbox without waking the target.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
-      required: ['target', 'message'],
+      required: ['message'],
       properties: {
-        target: { type: 'string', description: 'Target agent name (from hub_discover_agents), sessionId, or conversation UUID.' },
+        target: { type: 'string', description: 'Target agent name (from hub_discover_agents), sessionId, or conversation UUID (required unless targets is provided).' },
+        targets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of target agent names or session IDs for bounded-concurrency multicast sharing one threadId.',
+        },
         message: { type: 'string', description: 'Message content / task handoff / report / notification.' },
         from: { type: 'string', description: 'Sender agent name.' },
         title: { type: 'string', description: 'Short message subject line.' },
         kind: { type: 'string', enum: ['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query'], description: 'Message kind labeled in envelope and inbox record (default: "direct"). Topic defaults to "agent.<kind>".' },
+        wake: { type: 'boolean', description: 'Whether to wake target agent(s) via runtime adapter (default: true). Set false to log quietly to Inbox without waking.' },
+        runtime: { type: 'string', description: 'Optional explicit runtime adapter slug override (defaults to target agent runtime or daemon default).' },
         topic: { type: 'string', description: 'Optional topic label (defaults to "agent.<kind>").' },
         threadId: { type: 'string', description: 'Optional thread identifier to group related messages into one Inbox conversation thread.' },
         inReplyTo: { type: 'string', description: 'Optional parent notification ID being replied to (auto-inherits threadId when threadId is omitted).' },
@@ -306,8 +316,8 @@ const TOOLS = [
             type: 'object',
             properties: {
               id: { type: 'string', description: 'Optional stable item slug (defaults to "item-1", etc.).' },
-              title: { type: 'string', description: 'Short item title.' },
-              body: { type: 'string', description: 'Optional Markdown details for this item (markdown alias also accepted).' },
+              title: { type: 'string', description: 'Short item title (label alias also accepted).' },
+              body: { type: 'string', description: 'Optional Markdown details for this item (markdown, prompt, question, and description aliases also accepted).' },
               suggestions: {
                 type: 'array',
                 items: { type: 'string' },
@@ -359,6 +369,7 @@ const TOOLS = [
         targetAgent: { type: 'string', description: 'Registered agent name to wake (for action="wake_agent").' },
         sessionId: { type: 'string', description: 'Direct session ID to wake (alias for conversationId).' },
         conversationId: { type: 'string', description: 'Direct session/conversation UUID to wake (for action="wake_agent").' },
+        runtime: { type: 'string', description: 'Optional runtime adapter slug override for wake_agent or new_conversation schedules.' },
         fallbackNewConversation: { type: 'boolean', description: 'If wake_agent fails, spawn a fresh session instead (default: true).' },
         model: { type: 'string', description: 'Optional model ID when spawning a new session (defaults to active adapter default when omitted).' },
         title: { type: 'string', description: 'Title for the notification, message, or spawned session.' },
@@ -529,6 +540,7 @@ function enrichOfflineAgents(agentsObj) {
       sessionId: a.conversationId || '',
       agentType: a.agentType || 'lead',
       reportsTo: a.reportsTo || '',
+      runtime: a.runtime || '',
       homeDir: a.homeDir || '',
       capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],
       projectId: a.projectId || '',
@@ -621,6 +633,7 @@ function offlineFallback(toolName, args = {}) {
           a.displayName,
           a.agentType,
           a.reportsTo,
+          a.runtime,
           a.role,
           a.description,
           a.workspace,

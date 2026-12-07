@@ -170,20 +170,30 @@ function parseJsonOrRaw(stdout) {
   }
 }
 
-/** Create a shell-free command adapter configured by PERSONAL_HUB_CMD_* environment variables. */
+/** Create a shell-free command adapter configured by PERSONAL_HUB_CMD_* or named PERSONAL_HUB_RUNTIME_<NAME>_* env vars. */
 export function createCommandAdapter({
-  spawnCmd = process.env.PERSONAL_HUB_CMD_SPAWN,
-  sendCmd = process.env.PERSONAL_HUB_CMD_SEND,
-  metaCmd = process.env.PERSONAL_HUB_CMD_META,
-  quotaCmd = process.env.PERSONAL_HUB_CMD_QUOTA,
-  archiveCmd = process.env.PERSONAL_HUB_CMD_ARCHIVE,
+  name = 'command',
+  spawnCmd,
+  sendCmd,
+  metaCmd,
+  quotaCmd,
+  archiveCmd,
+  fallbackToEnv,
   execFn = execCommand,
 } = {}) {
-  const hasQuotaCmd = () => Boolean(parseCommandTemplate(quotaCmd ?? process.env.PERSONAL_HUB_CMD_QUOTA));
-  const hasArchiveCmd = () => Boolean(parseCommandTemplate(archiveCmd ?? process.env.PERSONAL_HUB_CMD_ARCHIVE));
+  const adapterName = String(name || 'command').trim().toLowerCase() || 'command';
+  const useDefaultEnv = fallbackToEnv !== undefined ? Boolean(fallbackToEnv) : adapterName === 'command';
+  const readCmd = (explicit, envKey) => (explicit !== undefined ? explicit : (useDefaultEnv ? process.env[envKey] : undefined));
+  const missingHint = (opLabel, envKey) =>
+    adapterName === 'command'
+      ? `Command adapter ${opLabel} is not configured (set ${envKey})`
+      : `Runtime "${adapterName}" ${opLabel} is not configured (set PERSONAL_HUB_RUNTIME_${adapterName.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_${envKey.replace(/^PERSONAL_HUB_CMD_/, '')})`;
+
+  const hasQuotaCmd = () => Boolean(parseCommandTemplate(readCmd(quotaCmd, 'PERSONAL_HUB_CMD_QUOTA')));
+  const hasArchiveCmd = () => Boolean(parseCommandTemplate(readCmd(archiveCmd, 'PERSONAL_HUB_CMD_ARCHIVE')));
 
   return {
-    name: 'command',
+    name: adapterName,
 
     canArchiveSession() {
       return hasArchiveCmd();
@@ -192,12 +202,12 @@ export function createCommandAdapter({
     async archiveSession(sessionId, { archived = true } = {}) {
       const sid = String(sessionId || '').trim();
       if (!sid) return { ok: false, error: 'sessionId is required' };
-      const tpl = parseCommandTemplate(archiveCmd ?? process.env.PERSONAL_HUB_CMD_ARCHIVE);
+      const tpl = parseCommandTemplate(readCmd(archiveCmd, 'PERSONAL_HUB_CMD_ARCHIVE'));
       if (!tpl) {
         return {
           ok: false,
           unsupported: true,
-          error: 'Command adapter archive is not configured (set PERSONAL_HUB_CMD_ARCHIVE)',
+          error: missingHint('archive', 'PERSONAL_HUB_CMD_ARCHIVE'),
         };
       }
       const archivedStr = Boolean(archived) ? 'true' : 'false';
@@ -234,13 +244,13 @@ export function createCommandAdapter({
     },
 
     async spawnSession(prompt, { model = '', title = '', profile = '' } = {}) {
-      const tpl = parseCommandTemplate(spawnCmd ?? process.env.PERSONAL_HUB_CMD_SPAWN);
+      const tpl = parseCommandTemplate(readCmd(spawnCmd, 'PERSONAL_HUB_CMD_SPAWN'));
       if (!tpl) {
         return {
           ok: false,
           sessionId: null,
           conversationId: null,
-          error: 'Command adapter spawn is not configured (set PERSONAL_HUB_CMD_SPAWN)',
+          error: missingHint('spawn', 'PERSONAL_HUB_CMD_SPAWN'),
         };
       }
       const vars = {
@@ -280,11 +290,11 @@ export function createCommandAdapter({
     },
 
     async sendMessage(sessionId, message, { title = '' } = {}) {
-      const tpl = parseCommandTemplate(sendCmd ?? process.env.PERSONAL_HUB_CMD_SEND);
+      const tpl = parseCommandTemplate(readCmd(sendCmd, 'PERSONAL_HUB_CMD_SEND'));
       if (!tpl) {
         return {
           ok: false,
-          error: 'Command adapter send is not configured (set PERSONAL_HUB_CMD_SEND)',
+          error: missingHint('send', 'PERSONAL_HUB_CMD_SEND'),
         };
       }
       const sid = String(sessionId ?? '');
@@ -317,11 +327,11 @@ export function createCommandAdapter({
     },
 
     async getSessionMetadata(sessionId) {
-      const tpl = parseCommandTemplate(metaCmd ?? process.env.PERSONAL_HUB_CMD_META);
+      const tpl = parseCommandTemplate(readCmd(metaCmd, 'PERSONAL_HUB_CMD_META'));
       if (!tpl) {
         return {
           ok: false,
-          error: 'Command adapter metadata lookup is not configured (set PERSONAL_HUB_CMD_META)',
+          error: missingHint('metadata lookup', 'PERSONAL_HUB_CMD_META'),
         };
       }
       const sid = String(sessionId ?? '');
@@ -346,17 +356,17 @@ export function createCommandAdapter({
     getQuota({ dataDir } = {}) {
       const snapPath = getQuotaSnapshotPath(dataDir);
       return readQuotaSnapshotFile(snapPath, {
-        source: 'command',
+        source: adapterName,
         canRefresh: hasQuotaCmd(),
       });
     },
 
     async refreshQuota({ dataDir } = {}) {
-      const tpl = parseCommandTemplate(quotaCmd ?? process.env.PERSONAL_HUB_CMD_QUOTA);
+      const tpl = parseCommandTemplate(readCmd(quotaCmd, 'PERSONAL_HUB_CMD_QUOTA'));
       if (!tpl) {
         return {
           ok: false,
-          error: 'Command adapter quota refresh is not configured (set PERSONAL_HUB_CMD_QUOTA)',
+          error: missingHint('quota refresh', 'PERSONAL_HUB_CMD_QUOTA'),
         };
       }
       const snapPath = getQuotaSnapshotPath(dataDir);

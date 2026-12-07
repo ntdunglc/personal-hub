@@ -44,10 +44,11 @@ message you:
 
 Guidelines:
 - **Stable slug**: Keep `name` lowercase and hyphenated (e.g. `daily-digest`, `ops-monitor`). Never change your slug unless asked. (`sessionId` and `conversationId` are aliases; omit if auto-populated from host env.)
-- **Shallow reporting structure**: Keep reporting chains flat (`chief-of-staff` → `lead` → `worker`) simply to avoid noisy, multi-hop chains:
+- **Shallow reporting structure & lean registry**: Keep reporting chains flat (max depth **4** nodes, e.g. `chief-of-staff` → `lead` → `worker` → `helper-worker`, cycle-checked):
   - `chief-of-staff` works at the top level (omits `reportsTo`).
   - `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently).
-  - `worker` agents report to a `lead` or `chief-of-staff` (and never spawn further workers).
+  - `worker` agents report to a `lead`, `chief-of-staff`, or (for focused helper delegation) another `worker`.
+  - **Registry Principle**: Personal Hub's registry is for **durable agent communication** (discoverability, Inbox threads, persistent schedules, `/handoff`). Isolated ephemeral child sessions spawned by a `lead` or focused `worker` do **not** need to be registered (omit `registerAs`), **but MUST be reported upward** (spawned `sessionId` + purpose, e.g. via `wake: false`) whenever created, and archived via `hub_archive_session({ sessionId })` when done.
 - **TTL & Status**: Use a generous `ttlMinutes` matching your cadence (e.g., `1440` for daily, `10080` for weekly, `43200` for monthly). Set `status` to `"busy"` during heavy runs if helpful, and back to `"online"` / `"idle"` when done.
 - **Durable Home Folder (`homeDir`)**: See the **`agent-home`** skill (`../agent-home/SKILL.md`) for the canonical `homeDir` layout, defaults, and strict No-Data Rule.
 
@@ -87,9 +88,10 @@ sessions via `hub_spawn_session` rather than ephemeral in-turn subagents**. Ever
 delegated worker runs in its own session so it can be inspected, messaged,
 scheduled, or handed off cleanly via Personal Hub.
 
-To keep collaboration shallow (`chief-of-staff` → `lead` → `worker`), domain
-`lead` agents only delegate focused tasks to `worker` sessions, and `worker`
-sessions never spawn child sessions.
+**General Principle — Registry vs. Ephemeral Child Sessions**:
+- **Personal Hub's registry is for durable agent communication** (discoverability, Inbox threads, schedules, `/handoff`). Only pass `registerAs` when spawning a durable or recurring worker that peers/users need to discover and message.
+- **Isolated ephemeral child sessions** (spawned by either a `lead` or a focused `worker` via `hub_spawn_session`) should **omit `registerAs`** to keep the Hub Agents roster lean, **MUST be reported upward** (their spawned `sessionId` and purpose, e.g. via `hub_send_to_agent({ target: "<manager>", kind: "report", wake: false, ... })`) whenever created, and **MUST be archived** via `hub_archive_session({ sessionId })` when done.
+- Focused `worker` sessions may also spawn ephemeral helper sessions using this same rule (or register a longer-lived `helper-worker` with `reportsTo: "<worker>"` up to max depth `4`, auto-archiving it via `hub_unregister_agent({ name, archive: true })` when retired).
 
 ### Spawning a Worker Session
 1. **Launch a standalone session** via `hub_spawn_session`:
@@ -97,18 +99,14 @@ sessions never spawn child sessions.
    {
      "prompt": "<Task Brief — see template below>",
      "title": "<Short Task Title>",
-     "from": "<your-name>",
-     "registerAs": {
-       "name": "<optional-worker-slug>",
-       "agentType": "worker",
-       "reportsTo": "<your-name>"
-     }
+     "from": "<your-name>"
    }
    ```
-   - Capture the returned `sessionId` (`conversationId` alias). `registerAs` is optional — you can pre-register recurring workers immediately or let the worker self-register.
-   - For follow-up tasks in the same domain, **reuse the existing standalone session** via `hub_send_to_agent` (`kind: "delegation"`) instead of spawning a duplicate.
+   - Capture the returned `sessionId` (`conversationId` alias).
+   - **Ephemeral one-off tasks**: Omit `registerAs`, report the spawned `sessionId` + purpose upward (e.g. `hub_send_to_agent(..., wake: false)`), and archive via `hub_archive_session({ sessionId })` once complete.
+   - **Durable / recurring workers**: Pass optional `registerAs: { name, agentType: "worker", reportsTo: "<your-name>" }` (and optional `runtime` for multi-runtime setups), and reuse the existing standalone session via `hub_send_to_agent` (`kind: "delegation"`) on follow-ups instead of spawning duplicates.
 2. **Worker registration & reporting**:
-   - Instruct the worker to register with `agentType: "worker"` and `reportsTo: "<your-name>"`, and report back via `hub_send_to_agent` (`kind: "report"`).
+   - Durable workers register with `agentType: "worker"` and `reportsTo: "<your-name>"`; all workers report outcomes back via `hub_send_to_agent` (`kind: "report"` — use `wake: false` for quiet FYI logs that do not require an immediate turn).
 3. **Session rotation / handoff**:
    - When a session grows long or needs to hand ownership to a fresh session, follow the **`handoff`** skill (`../handoff/SKILL.md`).
 
@@ -155,6 +153,7 @@ Reporting norms:
 - **Simple reporting line**: Task outcomes and blockers flow upward (`worker` → `lead` or `chief-of-staff`; `lead` → `chief-of-staff`) to prevent noise, while peer learning and mutual help stay open across the whole team.
 - **Never finish silently when managed**: Always send a completion or blocker report when you have a `reportsTo` target.
 - **Keep reports executive-ready**: Lead with status (`done`, `partial`, or `blocked`), 2–4 concise bullets, exact file/artifact paths, and any decision needed.
+- **Quiet vs. waking reports**: Use default `wake: true` for completion reports, blockers, or approval requests that need action; use `wake: false` for quiet routine logs (such as ephemeral child-session spawn records) so they land in Inbox without interrupting the manager's turn.
 - **Avoid double-notifying the user**: When working under `chief-of-staff`, route routine run summaries there instead of firing unsolicited user banners unless urgent or explicitly requested.
 - **Refresh your heartbeat**: Call `hub_register_agent` after completing work so Personal Hub reflects fresh `lastHeartbeatAt` and `status`.
 

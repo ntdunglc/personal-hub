@@ -60,10 +60,14 @@ On startup, onboarding, or after major state changes, register with
 
 ## 3. Collaboration, Shallow Delegation & Peer Learning
 
-- **Keep delegation shallow**: `chief-of-staff` → `lead` → `worker` (maximum 2 hops below `chief-of-staff`, solely to prevent noisy multi-hop chains):
-  - Domain **`lead`** agents report to `chief-of-staff` and only delegate focused tasks to **`worker`** sessions.
-  - **`worker`** sessions report to a `lead` or `chief-of-staff` and never spawn child sessions.
+- **Registry vs. Ephemeral Child Sessions (General Principle)**:
+  - **Personal Hub's registry is for durable agent communication** (discoverability, Inbox threads, persistent schedules, `/handoff`).
+  - **Isolated ephemeral child sessions** managed down in the hierarchy — spawned by either a `lead` or a focused `worker` via `hub_spawn_session` — do **not** need to be registered in Personal Hub (omit `registerAs` to keep the Agents roster lean), **but MUST be reported upward** (with their spawned `sessionId` and purpose, e.g. via `hub_send_to_agent(..., wake: false)`) whenever created, and archived via `hub_archive_session({ sessionId })` when done.
+- **Keep delegation shallow (max depth 4)**: `chief-of-staff` → `lead` → `worker` (→ optional `helper-worker`, max 4 nodes / 3 hops, cycle-checked):
+  - Domain **`lead`** agents report to `chief-of-staff` and delegate focused tasks to standalone **`worker`** sessions.
+  - Focused **`worker`** sessions report to a `lead` or `chief-of-staff` and may spawn ephemeral helper sessions via `hub_spawn_session` (unregistered by default, reported upward on spawn, archived via `hub_archive_session` when done; if a longer-lived helper is registered with `reportsTo: "<worker>"`, auto-archive it via `hub_unregister_agent({ name, archive: true })` when finished).
 - **Standalone sessions only**: Always launch standalone sessions via **`hub_spawn_session`** rather than ephemeral in-turn subagents, or reuse existing sessions via `hub_send_to_agent` (`kind: "delegation"`).
+- **Quiet reports & Multicast**: Use `wake: false` on `hub_send_to_agent` for routine/FYI upward logs (such as ephemeral child-session spawn records) that should land in Inbox without interrupting the recipient's turn; use `targets: [...]` on `hub_send_to_agent` for multi-agent broadcasts sharing one `threadId`.
 - **5-Part Task Brief** for every delegation:
   1. **Objective** (deliverable & definition of done)
   2. **Scope & Files** (owned paths and boundaries)
@@ -91,7 +95,7 @@ On startup, onboarding, or after major state changes, register with
 - **Only notify the user via `hub_notify_user` for major issues, blockers, failures, or decisions/approvals** that require user attention. Never spam `hub_notify_user` for routine status updates or automated events (log those in `homeDir/notes.md`, peer messages, or `hub_emit_event` under Logs & Events).
 - **Use structured decision prompts when input is needed**: Include Markdown `message`, `replyTo: "chief-of-staff"`, and concise `items` (each with up to **3** suggested options plus custom input) so the user can review and reply in one click.
 - **Thread follow-ups cleanly**: Pass `threadId` (and `inReplyTo` when replying) on `hub_notify_user` and `hub_send_to_agent` so multi-turn conversations group into one thread in the Inbox.
-- **Share one `threadId` on multi-agent broadcasts & rollouts**: When sending the same briefing, policy memo, role update, or coordinated rollout across multiple agents, choose one shared `threadId` (for example `"briefing-threaded-inbox-v1"` or the first message ID) across all outgoing `hub_send_to_agent` calls so every copy and every agent's reply collapses into a single deduplicated group thread instead of separate Inbox rows.
+- **Share one `threadId` on multi-agent broadcasts & rollouts**: Use `hub_send_to_agent` with `targets: [...]` (which automatically shares one `threadId` with bounded concurrency) or pass one explicit shared `threadId` across outgoing sends so every copy and every agent's reply collapses into a single deduplicated group thread instead of separate Inbox rows.
 
 ---
 

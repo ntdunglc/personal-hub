@@ -29,6 +29,10 @@ const isHumanActor = (v) => v === 'user' || v === 'user-ui';
 const isInboxMessage = (n) => Boolean(n && (n.kind === 'user_notification' || n.kind === 'agent_message'));
 const hasPendingDecision = (n) => Boolean(n && Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
 const isNeedsReply = (n) => Boolean(isInboxMessage(n) && (!n.read || hasPendingDecision(n)));
+const isQuietMessage = (m) => Boolean(
+  m &&
+  (m.payload?.wake === false || (m.delivery?.skipped && /wake=false/i.test(String(m.delivery?.reason || ''))))
+);
 
 // Remember which <details> sections the user expanded across background polls
 document.addEventListener('toggle', (e) => {
@@ -236,6 +240,13 @@ function render() {
     .map((a) => `<option value="${esc(a.name)}">${esc(a.role || a.displayName || a.name)}</option>`)
     .join('');
 
+  const rtDatalist = $('#runtime-names-datalist');
+  if (rtDatalist) {
+    rtDatalist.innerHTML = (hubState.availableRuntimes || [hubState.adapter].filter(Boolean))
+      .map((rt) => `<option value="${esc(rt)}">${esc(rt)}</option>`)
+      .join('');
+  }
+
   renderQuota();
   renderInbox();
   renderAgents();
@@ -435,7 +446,7 @@ function renderAgents() {
     if (['chief-of-staff', 'lead', 'worker'].includes(agentFilter) && aType !== agentFilter) return false;
     if (q) {
       const hay = [
-        a.name, a.displayName, aType, a.reportsTo, a.role, a.description,
+        a.name, a.displayName, aType, a.reportsTo, a.runtime, a.role, a.description,
         a.workspace, a.homeDir, a.projectId, a.conversationId, a.previousConversationId, a.status, a.effectiveStatus,
         ...(a.capabilities || []), ...(a.directReports || []),
         ...(a.tags || []), ...(a.subscriptions || []),
@@ -497,6 +508,7 @@ function renderAgents() {
         ${a.description ? `<p style="margin:0;">${esc(a.description)}</p>` : ''}
         <div class="badge-row">
           <span class="badge ${typeMeta.cls}">${typeMeta.label}</span>
+          ${a.runtime ? `<span class="badge mono">rt:${esc(a.runtime)}</span>` : ''}
           ${gen > 1 ? `<span class="badge">Gen ${gen}</span>` : ''}
           ${a.reportsTo ? `<span class="badge">↑ @${esc(a.reportsTo)}</span>` : ''}
           ${directReports.length ? `<span class="badge ok">↓ ${directReports.length} report${directReports.length === 1 ? '' : 's'}</span>` : ''}
@@ -509,6 +521,7 @@ function renderAgents() {
           <div class="details-body">
             <dl class="kv-grid">
               <dt>Agent Type</dt><dd class="mono">${esc(aType)}</dd>
+              <dt>Runtime</dt><dd class="mono">${esc(a.runtime || `default (${hubState.adapter || 'auto'})`)}</dd>
               <dt>Generation</dt><dd class="mono">Gen ${gen}</dd>
               ${a.previousConversationId ? `<dt>Previous Session</dt><dd class="mono">${esc(a.previousConversationId)}</dd>` : ''}
               <dt>Reports To</dt><dd class="mono">${a.reportsTo ? '@' + esc(a.reportsTo) : '—'}</dd>
@@ -1145,6 +1158,7 @@ function renderThreadMessageCard(msg, fallbackReplyTarget, isCollapsibleMiddle =
           ${msg.replyTo ? `<span class="muted">(reply: @${esc(msg.replyTo)})</span>` : ''}
         </span>
         <span class="thread-entry-meta">
+          ${isQuietMessage(msg) ? '<span class="badge badge-xs" title="Logged to Inbox only (wake=false)">quiet</span>' : ''}
           <span class="badge accent badge-xs">${esc(badgeText)}</span>
           <span title="${esc(fmtTime(msg.createdAt))}">${esc(ago(msg.createdAt))} · ${esc(fmtTime(msg.createdAt))}</span>
         </span>
@@ -1255,6 +1269,7 @@ function renderBroadcastCard(msgs, fallbackReplyTarget, isCollapsibleMiddle = fa
           </div>
         </div>
         <span class="thread-entry-meta">
+          ${msgs.every(isQuietMessage) ? '<span class="badge badge-xs" title="Logged to Inbox only (wake=false)">quiet</span>' : ''}
           <span class="badge accent badge-xs">${esc(badgeText)} · ×${msgs.length}</span>
           <span title="${esc(fmtTime(first.createdAt))}">${esc(ago(first.createdAt))} · ${esc(fmtTime(first.createdAt))}</span>
         </span>
@@ -1438,6 +1453,7 @@ function renderInbox() {
               ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
             </span>
             <span class="mail-badges">
+              ${isQuietMessage(latest) ? '<span class="badge badge-xs">quiet</span>' : ''}
               ${statusBadge}
             </span>
           </div>
@@ -1556,6 +1572,7 @@ function renderStore() {
   $('#runtime-kv').innerHTML = `
     <dt>Status</dt><dd class="mono">${hubState.running ? 'running' : 'offline'}</dd>
     <dt>Adapter</dt><dd class="mono">${esc(hubState.adapter || '—')}</dd>
+    <dt>Available Runtimes</dt><dd class="mono">${esc((hubState.availableRuntimes || [hubState.adapter].filter(Boolean)).join(', ') || '—')}</dd>
     <dt>Boot ID</dt><dd class="mono">${esc(hubState.bootId || '—')}</dd>
     <dt>Started At</dt><dd>${esc(fmtTime(hubState.startedAt))} (uptime ${hubState.uptimeSec ?? 0}s)</dd>
     <dt>Timezone</dt><dd class="mono">${esc(hubState.timezone || '—')}</dd>
@@ -1576,6 +1593,7 @@ async function loadState(force = false) {
     const sig = JSON.stringify({
       running: next.running,
       adapter: next.adapter,
+      availableRuntimes: next.availableRuntimes,
       counts: next.counts,
       quota: next.quota
         ? {
@@ -1703,6 +1721,7 @@ function openRegisterModal(agent = null) {
     form.elements.ttlMinutes.value = agent.ttlMinutes ?? 120;
     form.elements.workspace.value = agent.workspace || '';
     form.elements.homeDir.value = agent.homeDir || '';
+    if (form.elements.runtime) form.elements.runtime.value = agent.runtime || '';
     form.elements.projectId.value = agent.projectId || '';
     form.elements.description.value = agent.description || '';
     form.elements.capabilities.value = (agent.capabilities || []).join(', ');
