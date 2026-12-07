@@ -28,10 +28,15 @@ function getInboxDraft(id) {
 const isHumanActor = (v) => v === 'user' || v === 'user-ui';
 const isInboxMessage = (n) => Boolean(n && (n.kind === 'user_notification' || n.kind === 'agent_message'));
 const hasPendingDecision = (n) => Boolean(n && Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
-const isNeedsReply = (n) => Boolean(isInboxMessage(n) && (!n.read || hasPendingDecision(n)));
+const isNeedsReply = (n) => {
+  if (!n || n.kind !== 'user_notification') return false;
+  if (n.userResponse) return false;
+  if (Array.isArray(n.items) && n.items.length > 0) return true;
+  return !n.read && Boolean(n.replyTo);
+};
 const isQuietMessage = (m) => Boolean(
   m &&
-  (m.payload?.wake === false || (m.delivery?.skipped && /wake=false/i.test(String(m.delivery?.reason || ''))))
+  (m.quiet === true || m.payload?.wake === false || (m.delivery?.skipped && /wake=false/i.test(String(m.delivery?.reason || ''))))
 );
 
 // Remember which <details> sections the user expanded across background polls
@@ -227,7 +232,7 @@ function render() {
     ? `Always-on · ${hubState.timezone || 'local'} · uptime ${Math.floor((hubState.uptimeSec || 0) / 60)}m`
     : 'Hub offline';
   const inboxItems = (hubState.notifications || []).filter(isInboxMessage);
-  const unreadInbox = c.unreadInbox ?? inboxItems.filter((n) => !n.read).length;
+  const unreadInbox = c.unreadInbox ?? inboxItems.filter((n) => n.kind === 'user_notification' && !n.read).length;
   const needsReply = c.needsReply ?? inboxItems.filter(isNeedsReply).length;
   $('#stat-agents').textContent = `${c.onlineAgents ?? 0}/${c.agents ?? hubState.agents.length}`;
   $('#stat-agents-sub').textContent = 'Agents Online';

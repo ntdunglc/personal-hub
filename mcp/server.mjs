@@ -406,7 +406,10 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        unreadOnly: { type: 'boolean', description: 'Only return unread items.' },
+        unreadOnly: { type: 'boolean', description: 'Only return unread user/ops items.' },
+        quietOnly: { type: 'boolean', description: 'Only return quiet (wake=false) agent_message reports.' },
+        agentUnreadOnly: { type: 'boolean', description: 'Only return agent-unread quiet messages (agentUnread=true).' },
+        markRead: { type: 'boolean', description: 'Mark returned quiet/non-user items as acknowledged (clears agentUnread without dismissing user decision cards).' },
         kind: { type: 'string', description: 'Filter by item kind (e.g. "user_notification", "agent_message", "schedule_run", "event", "agent_spawn", "agent_archive", "handoff").' },
         threadId: { type: 'string', description: 'Filter to items belonging to this conversation threadId.' },
         participant: { type: 'string', description: 'Filter to items where from, to, or replyTo matches this agent/user slug.' },
@@ -674,6 +677,14 @@ function offlineFallback(toolName, args = {}) {
     const participantFilter = String(args.participant || '').trim().replace(/^@+/, '').toLowerCase();
     let items = snapshot.notifications || [];
     if (args.unreadOnly) items = items.filter((n) => !n.read);
+    if (args.quietOnly) {
+      items = items.filter(
+        (n) =>
+          n.kind === 'agent_message' &&
+          (n.quiet === true || n.payload?.wake === false || (n.delivery?.skipped && /wake=false/i.test(String(n.delivery?.reason || ''))))
+      );
+    }
+    if (args.agentUnreadOnly) items = items.filter((n) => n.agentUnread === true);
     if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
     if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
     if (participantFilter) {
