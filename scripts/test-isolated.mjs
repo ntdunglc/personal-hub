@@ -1132,7 +1132,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=27') && uiHtml.includes('/app.js?v=27'));
+      assert.ok(uiHtml.includes('/styles.css?v=28') && uiHtml.includes('/app.js?v=28'));
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
@@ -1160,7 +1160,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=27`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=28`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1175,7 +1175,6 @@ try {
           uiJsText.includes('data-archive-agent') &&
           uiJsText.includes('flushRawStoreJson') &&
           uiJsText.includes('isStoreTabActive') &&
-          uiJsText.includes('isQuietMessage') &&
           uiJsText.includes('availableRuntimes') &&
           uiJsText.includes('storagePath') &&
           uiJsText.includes('showPopover()') &&
@@ -1184,7 +1183,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=27`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=28`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -2726,7 +2725,7 @@ if (op === 'spawn') {
   }
 
   // 25. Phase B scaling architecture regression tests:
-  //     worker->worker (depth <= 4 + cycle guard), wake:false quiet reports, multicast targets (shared threadId),
+  //     worker->worker (depth <= 4 + cycle guard), always-waking sendToAgent, multicast targets (shared threadId),
   //     multi-runtime adapter registry (PERSONAL_HUB_RUNTIME_MOCKCLI_*), and notifyUser items field fallbacks
   {
     const phaseBDir = join(tmpDir, 'phase-b-test');
@@ -2797,37 +2796,23 @@ if (op === 'spawn') {
       assert.equal(cycRes.ok, false, '3-node reporting cycle must be rejected');
       assert.match(String(cycRes.error || ''), /cycle/i);
 
-      // 25c. wake: false logs quietly to Inbox (read: true for human counter, quiet: true, agentUnread: true) with ZERO adapter sendMessage calls
-      const beforeQuietCalls = defaultSendCalls;
-      const quietRes = await pbHub.ops.sendToAgent({
+      // 25c. sendToAgent always invokes adapter delivery (never silently skips waking) while keeping human needsReply/unreadInbox user-only
+      const beforeSendCalls = defaultSendCalls;
+      const alwaysWakeRes = await pbHub.ops.sendToAgent({
         target: 'chief-of-staff',
         from: 'alpha-worker',
         kind: 'report',
-        wake: false,
         title: '[spawn] Ephemeral helper created',
         message: 'Spawned ephemeral helper session for log indexing.',
       });
-      assert.equal(quietRes.ok, true);
-      assert.equal(quietRes.wake, false);
-      assert.equal(defaultSendCalls, beforeQuietCalls, 'wake: false must NOT call adapter sendMessage');
-      assert.equal(quietRes.delivery?.skipped, true);
-      assert.match(String(quietRes.delivery?.reason || ''), /wake=false/i);
-      assert.equal(quietRes.notification?.read, true, 'wake: false agent_message must keep read: true so human unread/needsReply stay signal-only');
-      assert.equal(quietRes.notification?.quiet, true);
-      assert.equal(quietRes.notification?.agentUnread, true);
-      assert.equal(quietRes.notification?.payload?.wake, false);
-      assert.equal(pbHub.ops.status().counts.needsReply, 0, 'Quiet agent_message must NOT inflate human needsReply');
-      assert.equal(pbHub.ops.status().counts.unreadInbox, 0, 'Quiet agent_message must NOT inflate human unreadInbox');
-      assert.equal(pbHub.ops.status().counts.unreadQuietReports, 1, 'unreadQuietReports must track agent-unread quiet messages');
+      assert.equal(alwaysWakeRes.ok, true);
+      assert.equal(defaultSendCalls, beforeSendCalls + 1, 'sendToAgent must always wake the target via its adapter');
+      assert.equal(alwaysWakeRes.notification?.read, true, 'agent_message must keep read: true so human unread/needsReply stay signal-only');
+      assert.equal(pbHub.ops.status().counts.needsReply, 0, 'agent_message must NOT inflate human needsReply');
+      assert.equal(pbHub.ops.status().counts.unreadInbox, 0, 'agent_message must NOT inflate human unreadInbox');
 
-      // hub_inbox quietOnly + agentUnreadOnly + markRead acknowledges quiet reports without touching human notifications
-      const quietInboxBefore = pbHub.ops.inbox({ participant: 'chief-of-staff', quietOnly: true, agentUnreadOnly: true, markRead: true });
-      assert.equal(quietInboxBefore.items.length, 1);
-      assert.equal(quietInboxBefore.items[0].id, quietRes.notification.id);
-      assert.equal(quietInboxBefore.unreadQuietCount, 0, 'markRead=true must clear agentUnread on returned quiet reports');
-      assert.equal(pbHub.ops.inbox({ participant: 'chief-of-staff', agentUnreadOnly: true }).items.length, 0);
-
-      // 25d. Multicast targets shares ONE threadId across all recipients
+      // 25d. Multicast targets shares ONE threadId across all recipients and wakes every target
+      const beforeMultiCalls = defaultSendCalls;
       const multiRes = await pbHub.ops.sendToAgent({
         targets: ['alpha-worker', 'beta-helper', 'gamma-helper'],
         from: 'chief-of-staff',
@@ -2839,25 +2824,13 @@ if (op === 'spawn') {
       assert.equal(multiRes.multicast, true);
       assert.equal(multiRes.sent, 3);
       assert.equal(multiRes.failed, 0);
+      assert.equal(defaultSendCalls, beforeMultiCalls + 3, 'Multicast must wake all 3 targets');
       assert.ok(multiRes.threadId, 'Multicast must generate a shared threadId');
       assert.equal(multiRes.results.length, 3);
       for (const r of multiRes.results) {
         assert.equal(r.ok, true);
         assert.equal(r.threadId, multiRes.threadId, 'Every multicast recipient must share the exact same threadId');
       }
-
-      // Multicast with wake: false also skips adapter calls cleanly
-      const beforeQuietMulti = defaultSendCalls;
-      const quietMulti = await pbHub.ops.sendToAgent({
-        targets: ['alpha-worker', 'beta-helper'],
-        from: 'chief-of-staff',
-        wake: false,
-        title: 'Quiet FYI Broadcast',
-        message: 'Logged quietly to both agents.',
-      });
-      assert.equal(quietMulti.ok, true);
-      assert.equal(quietMulti.sent, 2);
-      assert.equal(defaultSendCalls, beforeQuietMulti, 'Multicast with wake: false must make zero adapter wake calls');
 
       // 25e. Multi-runtime routing in one daemon: spawn & wake mockcli agent via custom scripts while noop stays on noop
       const mockSpawn = await pbHub.ops.spawnSession({
@@ -2927,11 +2900,12 @@ if (op === 'spawn') {
       assert.equal(fallbackNotif.notification.items[2].title, 'Cleanup');
       assert.equal(fallbackNotif.notification.items[2].body, 'Archive stale helpers weekly.');
 
-      // 25g. NEW-H1 regression: 450 wake:false quiet agent_messages cap at MAX_INBOX_NOTIFICATIONS (400),
-      //      never evict an unread user_notification decision card, and keep needsReply === 1 & unreadInbox === 1
+      // 25g. Inbox retention cap & user-only needsReply regression:
+      //      450 agent_messages cap at configured maxInbox (400), never evict an unread user_notification decision card,
+      //      and keep needsReply === 1 & unreadInbox === 1
       const h1Dir = join(tmpDir, 'phase-b-h1-cap');
       mkdirSync(h1Dir, { recursive: true });
-      const legacyQuietId = randomUUID();
+      const legacyUnreadAgentMsgId = randomUUID();
       writeFileSync(
         join(h1Dir, 'state.json'),
         JSON.stringify({
@@ -2943,16 +2917,14 @@ if (op === 'spawn') {
           schedules: [],
           notifications: [
             {
-              id: legacyQuietId,
+              id: legacyUnreadAgentMsgId,
               kind: 'agent_message',
               messageKind: 'report',
               topic: 'agent.report',
               from: 'noisy-worker',
               to: 'chief-of-staff',
-              title: 'Legacy v25 unread quiet report',
-              message: 'Should auto-migrate to read: true, quiet: true, agentUnread: true on load',
-              payload: { wake: false },
-              delivery: { ok: true, skipped: true, reason: 'wake=false (logged to Inbox only)' },
+              title: 'Legacy unread agent_message',
+              message: 'Should auto-migrate to read: true on load',
               read: false,
               createdAt: Date.now() - 10_000,
             },
@@ -2962,43 +2934,42 @@ if (op === 'spawn') {
       );
       const h1Hub = createHub({ dataDir: h1Dir, adapter: createNoopAdapter(), retention: { maxInbox: 400 } });
       try {
-        // Legacy v25 quiet agent_message auto-migrated on load
+        // Legacy read:false agent_message auto-migrated on load
         const afterLoadStatus = h1Hub.ops.status();
-        assert.equal(afterLoadStatus.counts.needsReply, 0, 'Migrated v25 quiet report must NOT count as needsReply');
-        assert.equal(afterLoadStatus.counts.unreadInbox, 0, 'Migrated v25 quiet report must NOT count as unreadInbox');
-        const migratedQuiet = h1Hub.ops.inbox({ quietOnly: true }).items.find((n) => n.id === legacyQuietId);
-        assert.ok(migratedQuiet && migratedQuiet.read === true && migratedQuiet.quiet === true && migratedQuiet.agentUnread === true);
+        assert.equal(afterLoadStatus.counts.needsReply, 0, 'Migrated agent_message must NOT count as needsReply');
+        assert.equal(afterLoadStatus.counts.unreadInbox, 0, 'Migrated agent_message must NOT count as unreadInbox');
+        const migratedMsg = h1Hub.ops.inbox({ kind: 'agent_message' }).items.find((n) => n.id === legacyUnreadAgentMsgId);
+        assert.ok(migratedMsg && migratedMsg.read === true);
 
         // Create 1 real unread user_notification decision card
         const userCard = await h1Hub.ops.notifyUser({
           title: 'Release Gate Approval',
           from: 'chief-of-staff',
-          message: 'Approve shipping v26?',
+          message: 'Approve shipping v28?',
           macos: false,
-          items: [{ title: 'Ship v26', suggestions: ['Approve', 'Hold'] }],
+          items: [{ title: 'Ship v28', suggestions: ['Approve', 'Hold'] }],
         });
         assert.equal(userCard.ok, true);
         const userCardId = userCard.notification.id;
 
-        // Flood 450 quiet wake:false agent_messages
+        // Flood 450 agent_messages
         for (let i = 0; i < 450; i++) {
           const r = await h1Hub.ops.sendToAgent({
             target: 'chief-of-staff',
             from: 'noisy-worker',
             kind: 'report',
-            wake: false,
-            title: `Quiet report #${i}`,
+            title: `Worker report #${i}`,
             message: `Routine milestone ${i}`,
           });
           assert.equal(r.ok, true);
         }
 
         const capStatus = h1Hub.ops.status();
-        assert.equal(capStatus.counts.inboxMessages, 400, `Inbox must cap at MAX_INBOX_NOTIFICATIONS=400, got ${capStatus.counts.inboxMessages}`);
+        assert.equal(capStatus.counts.inboxMessages, 400, `Inbox must cap at maxInbox=400, got ${capStatus.counts.inboxMessages}`);
         assert.equal(capStatus.counts.needsReply, 1, `needsReply must stay 1 (user decision card only), got ${capStatus.counts.needsReply}`);
         assert.equal(capStatus.counts.unreadInbox, 1, `unreadInbox must stay 1 (user decision card only), got ${capStatus.counts.unreadInbox}`);
         const survivingCard = h1Hub.ops.inbox({ kind: 'user_notification' }).items.find((n) => n.id === userCardId);
-        assert.ok(survivingCard, 'Unread user_notification decision card must survive 450 wake:false quiet reports');
+        assert.ok(survivingCard, 'Unread user_notification decision card must survive 450 agent_messages');
       } finally {
         h1Hub.stop({ flush: false });
       }
@@ -3011,7 +2982,7 @@ if (op === 'spawn') {
       if (savedMockArchive === undefined) delete process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE;
       else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE = savedMockArchive;
     }
-    console.log('[test-isolated] Phase B scaling architecture verified (worker->worker, wake:false, multicast, multi-runtime, notifyUser aliases).');
+    console.log('[test-isolated] Phase B scaling architecture verified (worker->worker, always-waking send, multicast, multi-runtime, notifyUser aliases).');
   }
 
   // 26. SQLite (node:sqlite, WAL) persistence, 0600 perms, restart durability, atomic legacy migration, and offline state.db reads

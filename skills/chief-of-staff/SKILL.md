@@ -62,12 +62,12 @@ On startup, onboarding, or after major state changes, register with
 
 - **Registry vs. Ephemeral Child Sessions (General Principle)**:
   - **Personal Hub's registry is for durable agent communication** (discoverability, Inbox threads, persistent schedules, `/handoff`).
-  - **Isolated ephemeral child sessions** managed down in the hierarchy — spawned by either a `lead` or a focused `worker` via `hub_spawn_session` — do **not** need to be registered in Personal Hub (omit `registerAs` to keep the Agents roster lean), **but MUST be reported upward** (with their spawned `sessionId` and purpose, e.g. via `hub_send_to_agent(..., wake: false)`) whenever created, and archived via `hub_archive_session({ sessionId })` when done.
+  - **Isolated ephemeral child sessions** managed down in the hierarchy — spawned by either a `lead` or a focused `worker` via `hub_spawn_session` — do **not** need to be registered in Personal Hub (omit `registerAs` to keep the Agents roster lean), **but MUST be reported upward** (with their spawned `sessionId` and purpose via `hub_send_to_agent`) whenever created, and archived via `hub_archive_session({ sessionId })` when done.
 - **Keep delegation shallow (max depth 4)**: `chief-of-staff` → `lead` → `worker` (→ optional `helper-worker`, max 4 nodes / 3 hops, cycle-checked):
   - Domain **`lead`** agents report to `chief-of-staff` and delegate focused tasks to standalone **`worker`** sessions.
   - Focused **`worker`** sessions report to a `lead` or `chief-of-staff` and may spawn ephemeral helper sessions via `hub_spawn_session` (unregistered by default, reported upward on spawn, archived via `hub_archive_session` when done; if a longer-lived helper is registered with `reportsTo: "<worker>"`, auto-archive it via `hub_unregister_agent({ name, archive: true })` when finished).
 - **Standalone sessions only**: Always launch standalone sessions via **`hub_spawn_session`** rather than ephemeral in-turn subagents, or reuse existing sessions via `hub_send_to_agent` (`kind: "delegation"`).
-- **Quiet reports & Multicast**: Use `wake: false` on `hub_send_to_agent` for routine/FYI upward logs (such as ephemeral child-session spawn records) that should land in Inbox without interrupting the recipient's turn; use `targets: [...]` on `hub_send_to_agent` for multi-agent broadcasts sharing one `threadId`.
+- **Always-Waking Messages & Multicast**: `hub_send_to_agent` always wakes the target agent via its runtime adapter (so skip unnecessary "thanks/ack" replies to avoid noise); use `targets: [...]` on `hub_send_to_agent` for multi-agent broadcasts sharing one `threadId`.
 - **5-Part Task Brief** for every delegation:
   1. **Objective** (deliverable & definition of done)
   2. **Scope & Files** (owned paths and boundaries)

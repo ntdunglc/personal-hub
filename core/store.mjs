@@ -65,14 +65,6 @@ function defaultIsProtectedInbox(n) {
   return !n.read || (Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
 }
 
-function defaultIsQuietAgentMessage(n) {
-  return Boolean(
-    n &&
-    n.kind === 'agent_message' &&
-    (n.quiet === true || n.payload?.wake === false || (n.delivery?.skipped && /wake=false/i.test(String(n.delivery?.reason || ''))))
-  );
-}
-
 function resolveRetentionLimits(retention = {}) {
   return {
     maxInbox: Number(retention.maxInbox) > 0 ? Math.floor(Number(retention.maxInbox)) : DEFAULT_RETENTION.maxInbox,
@@ -97,10 +89,8 @@ function normalizeLegacyStateDefault(parsed, limits) {
     .filter((n) => n && typeof n === 'object')
     .map((n) => {
       const next = { ...n };
-      if (defaultIsQuietAgentMessage(next)) {
+      if (next.kind === 'agent_message' && next.read !== true) {
         next.read = true;
-        next.quiet = true;
-        if (next.agentUnread === undefined) next.agentUnread = true;
       }
       return next;
     });

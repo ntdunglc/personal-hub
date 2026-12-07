@@ -34,10 +34,6 @@ const isNeedsReply = (n) => {
   if (Array.isArray(n.items) && n.items.length > 0) return true;
   return !n.read && Boolean(n.replyTo);
 };
-const isQuietMessage = (m) => Boolean(
-  m &&
-  (m.quiet === true || m.payload?.wake === false || (m.delivery?.skipped && /wake=false/i.test(String(m.delivery?.reason || ''))))
-);
 
 // Remember which <details> sections the user expanded across background polls
 document.addEventListener('toggle', (e) => {
@@ -1163,7 +1159,6 @@ function renderThreadMessageCard(msg, fallbackReplyTarget, isCollapsibleMiddle =
           ${msg.replyTo ? `<span class="muted">(reply: @${esc(msg.replyTo)})</span>` : ''}
         </span>
         <span class="thread-entry-meta">
-          ${isQuietMessage(msg) ? '<span class="badge badge-xs" title="Logged to Inbox only (wake=false)">quiet</span>' : ''}
           <span class="badge accent badge-xs">${esc(badgeText)}</span>
           <span title="${esc(fmtTime(msg.createdAt))}">${esc(ago(msg.createdAt))} · ${esc(fmtTime(msg.createdAt))}</span>
         </span>
@@ -1274,7 +1269,6 @@ function renderBroadcastCard(msgs, fallbackReplyTarget, isCollapsibleMiddle = fa
           </div>
         </div>
         <span class="thread-entry-meta">
-          ${msgs.every(isQuietMessage) ? '<span class="badge badge-xs" title="Logged to Inbox only (wake=false)">quiet</span>' : ''}
           <span class="badge accent badge-xs">${esc(badgeText)} · ×${msgs.length}</span>
           <span title="${esc(fmtTime(first.createdAt))}">${esc(ago(first.createdAt))} · ${esc(fmtTime(first.createdAt))}</span>
         </span>
@@ -1458,7 +1452,6 @@ function renderInbox() {
               ${snippet ? `<span class="mail-snippet">— ${esc(snippet)}</span>` : ''}
             </span>
             <span class="mail-badges">
-              ${isQuietMessage(latest) ? '<span class="badge badge-xs">quiet</span>' : ''}
               ${statusBadge}
             </span>
           </div>

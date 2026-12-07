@@ -275,7 +275,7 @@ const TOOLS = [
   },
   {
     name: 'hub_send_to_agent',
-    description: 'Send a message to one agent (`target`) or multicast to multiple agents (`targets`, sharing one threadId) via their runtime adapter and log it in Hub Inbox. Set `wake: false` for quiet reports logged to Inbox without waking the target.',
+    description: 'Send a message to wake one agent (`target`) or multicast to multiple agents (`targets`, sharing one threadId) via their runtime adapter and log it in Hub Inbox.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -291,7 +291,6 @@ const TOOLS = [
         from: { type: 'string', description: 'Sender agent name.' },
         title: { type: 'string', description: 'Short message subject line.' },
         kind: { type: 'string', enum: ['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query'], description: 'Message kind labeled in envelope and inbox record (default: "direct"). Topic defaults to "agent.<kind>".' },
-        wake: { type: 'boolean', description: 'Whether to wake target agent(s) via runtime adapter (default: true). Set false to log quietly to Inbox without waking.' },
         runtime: { type: 'string', description: 'Optional explicit runtime adapter slug override (defaults to target agent runtime or daemon default).' },
         topic: { type: 'string', description: 'Optional topic label (defaults to "agent.<kind>").' },
         threadId: { type: 'string', description: 'Optional thread identifier to group related messages into one Inbox conversation thread.' },
@@ -408,10 +407,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        unreadOnly: { type: 'boolean', description: 'Only return unread user/ops items.' },
-        quietOnly: { type: 'boolean', description: 'Only return quiet (wake=false) agent_message reports.' },
-        agentUnreadOnly: { type: 'boolean', description: 'Only return agent-unread quiet messages (agentUnread=true).' },
-        markRead: { type: 'boolean', description: 'Mark returned quiet/non-user items as acknowledged (clears agentUnread without dismissing user decision cards).' },
+        unreadOnly: { type: 'boolean', description: 'Only return unread items.' },
         kind: { type: 'string', description: 'Filter by item kind (e.g. "user_notification", "agent_message", "schedule_run", "event", "agent_spawn", "agent_archive", "handoff").' },
         threadId: { type: 'string', description: 'Filter to items belonging to this conversation threadId.' },
         participant: { type: 'string', description: 'Filter to items where from, to, or replyTo matches this agent/user slug.' },
@@ -681,14 +677,6 @@ function offlineFallback(toolName, args = {}) {
     const participantFilter = String(args.participant || '').trim().replace(/^@+/, '').toLowerCase();
     let items = snapshot.notifications || [];
     if (args.unreadOnly) items = items.filter((n) => !n.read);
-    if (args.quietOnly) {
-      items = items.filter(
-        (n) =>
-          n.kind === 'agent_message' &&
-          (n.quiet === true || n.payload?.wake === false || (n.delivery?.skipped && /wake=false/i.test(String(n.delivery?.reason || ''))))
-      );
-    }
-    if (args.agentUnreadOnly) items = items.filter((n) => n.agentUnread === true);
     if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
     if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
     if (participantFilter) {

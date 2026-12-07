@@ -259,14 +259,6 @@ export function createHub({
     return kind === 'user_notification' || kind === 'agent_message';
   }
 
-  function isQuietAgentMessage(n) {
-    return Boolean(
-      n &&
-      n.kind === 'agent_message' &&
-      (n.quiet === true || n.payload?.wake === false || (n.delivery?.skipped && /wake=false/i.test(String(n.delivery?.reason || ''))))
-    );
-  }
-
   function isNeedsUserReply(n) {
     if (!n || n.kind !== 'user_notification') return false;
     if (n.userResponse) return false;
@@ -432,10 +424,8 @@ export function createHub({
     const sanitizedNotifs = rawNotifs.map((n) => {
       if (!n || typeof n !== 'object') return n;
       const next = { ...n };
-      if (isQuietAgentMessage(next)) {
+      if (next.kind === 'agent_message' && next.read !== true) {
         next.read = true;
-        next.quiet = true;
-        if (next.agentUnread === undefined) next.agentUnread = true;
       }
       if (next.delivery !== undefined && next.delivery !== null) {
         next.delivery = sanitizeDelivery(next.delivery);
@@ -496,8 +486,6 @@ export function createHub({
       message: String(entry.message || ''),
       ...(Array.isArray(entry.items) && entry.items.length ? { items: entry.items } : {}),
       ...(entry.userResponse !== undefined ? { userResponse: entry.userResponse } : {}),
-      ...(entry.quiet !== undefined ? { quiet: Boolean(entry.quiet) } : {}),
-      ...(entry.agentUnread !== undefined ? { agentUnread: Boolean(entry.agentUnread) } : {}),
       payload: entry.payload ?? null,
       delivery: sanitizeDelivery(entry.delivery ?? null),
       read: Boolean(entry.read),
@@ -892,7 +880,6 @@ export function createHub({
       );
       const unreadInbox = inboxItems.filter((n) => n.kind === 'user_notification' && !n.read).length;
       const needsReply = inboxItems.filter(isNeedsUserReply).length;
-      const unreadQuietReports = inboxItems.filter((n) => isQuietAgentMessage(n) && n.agentUnread === true).length;
       return {
         ok: true,
         running: true,
@@ -918,7 +905,6 @@ export function createHub({
           inboxMessages: inboxItems.length,
           unreadInbox,
           needsReply,
-          unreadQuietReports,
         },
       };
     },
@@ -1614,7 +1600,6 @@ export function createHub({
       if (!VALID_MESSAGE_KINDS.has(kind)) {
         return { ok: false, error: 'kind must be "direct", "report", "delegation", "onboarding", "handoff", or "query"' };
       }
-      const wake = parseBool(params.wake, true);
       const topic = String(params.topic || `agent.${kind}`).trim();
       const from = String(params.from || 'personal-hub').trim();
       const title = String(params.title || `Message from ${from}`).trim();
@@ -1631,37 +1616,28 @@ export function createHub({
           return { ok: false, target: String(rawTarget || ''), error: `Target agent "${rawTarget || ''}" not found in registry` };
         }
 
-        let delivery;
-        let runtimeUsed = '';
-        if (!wake) {
-          delivery = { ok: true, skipped: true, reason: 'wake=false (logged to Inbox only)' };
-        } else {
-          const rt = resolveRuntimeAdapter(params.runtime ?? params.adapter, target);
-          if (!rt.ok) {
-            return { ok: false, statusCode: rt.statusCode || 400, target: target.name, error: rt.error };
-          }
-          runtimeUsed = rt.adapter.name;
-          const envelope = [
-            '[Personal Hub Message]',
-            `Kind: ${kind}`,
-            `From: ${from}`,
-            `To: ${target.name} (${target.conversationId})`,
-            ...(resolvedThreadId ? [`Thread: ${resolvedThreadId}`] : []),
-            `Title: ${title}`,
-            '',
-            message,
-          ].join('\n');
-          const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
-          delivery = { adapter: rt.adapter.name, ...rawDelivery };
+        const rt = resolveRuntimeAdapter(params.runtime ?? params.adapter, target);
+        if (!rt.ok) {
+          return { ok: false, statusCode: rt.statusCode || 400, target: target.name, error: rt.error };
         }
+        const runtimeUsed = rt.adapter.name;
+        const envelope = [
+          '[Personal Hub Message]',
+          `Kind: ${kind}`,
+          `From: ${from}`,
+          `To: ${target.name} (${target.conversationId})`,
+          ...(resolvedThreadId ? [`Thread: ${resolvedThreadId}`] : []),
+          `Title: ${title}`,
+          '',
+          message,
+        ].join('\n');
+        const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
+        const delivery = { adapter: rt.adapter.name, ...rawDelivery };
 
         const extraPayload =
           params.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)
             ? params.payload
             : null;
-        const msgPayload = wake
-          ? extraPayload
-          : { ...(extraPayload || {}), wake: false };
 
         const record = pushNotification({
           kind: 'agent_message',
@@ -1672,16 +1648,15 @@ export function createHub({
           threadId: resolvedThreadId,
           inReplyTo,
           title,
-          subtitle: `[${kind}${wake ? '' : ' · quiet'}] → ${target.name} (${target.conversationId.slice(0, 8)}…)`,
+          subtitle: `[${kind}] → ${target.name} (${target.conversationId.slice(0, 8)}…)`,
           message,
-          ...(wake ? {} : { quiet: true, agentUnread: true }),
-          payload: msgPayload,
+          payload: extraPayload,
           delivery,
           read: true,
         });
         addLog(
-          `Message [${kind}${wake ? '' : '/quiet'}] ${from} → ${target.name}: ${
-            wake ? (delivery.ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')') : 'LOGGED (wake=false)'
+          `Message [${kind}] ${from} → ${target.name}: ${
+            delivery.ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')'
           }`
         );
         return {
@@ -1689,10 +1664,9 @@ export function createHub({
           target: target.name,
           conversationId: target.conversationId,
           sessionId: target.conversationId,
-          ...(runtimeUsed ? { runtime: runtimeUsed } : {}),
+          runtime: runtimeUsed,
           kind,
           topic,
-          wake,
           threadId: resolvedThreadId,
           inReplyTo,
           delivery,
@@ -1730,7 +1704,6 @@ export function createHub({
           inReplyTo,
           kind,
           topic,
-          wake,
           total: results.length,
           sent,
           failed,
@@ -2096,16 +2069,11 @@ export function createHub({
     inbox(params = {}) {
       const limit = Math.min(200, Math.max(1, Number(params.limit || 40)));
       const unreadOnly = Boolean(params.unreadOnly);
-      const quietOnly = Boolean(params.quietOnly);
-      const agentUnreadOnly = Boolean(params.agentUnreadOnly);
-      const markRead = Boolean(params.markRead);
       const kindFilter = String(params.kind || '').trim().toLowerCase();
       const threadFilter = String(params.threadId || '').trim();
       const participantFilter = String(params.participant || '').trim().replace(/^@+/, '').toLowerCase();
       let items = state.notifications;
       if (unreadOnly) items = items.filter((n) => !n.read);
-      if (quietOnly) items = items.filter(isQuietAgentMessage);
-      if (agentUnreadOnly) items = items.filter((n) => n.agentUnread === true);
       if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
       if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
       if (participantFilter) {
@@ -2116,29 +2084,11 @@ export function createHub({
           return fields.some((f) => f === participantFilter || f.split(/[\s,]+/).includes(participantFilter));
         });
       }
-      const sliced = items.slice(0, limit);
-      if (markRead && sliced.length) {
-        const changedItems = [];
-        for (const n of sliced) {
-          let dirty = false;
-          if (n.agentUnread === true) {
-            n.agentUnread = false;
-            dirty = true;
-          }
-          if (n.kind !== 'user_notification' && n.read !== true) {
-            n.read = true;
-            dirty = true;
-          }
-          if (dirty) changedItems.push(n);
-        }
-        if (changedItems.length) store.updateNotificationsBatch(changedItems);
-      }
       return {
         ok: true,
         unreadCount: state.notifications.filter((n) => !n.read).length,
-        unreadQuietCount: state.notifications.filter((n) => isQuietAgentMessage(n) && n.agentUnread === true).length,
         total: items.length,
-        items: sliced,
+        items: items.slice(0, limit),
       };
     },
 

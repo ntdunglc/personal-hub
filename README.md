@@ -48,7 +48,7 @@ personal-hub/
 - **Persistent Scheduler**: Supports 5-field `cron` expressions (IANA timezones), one-shot ISO timestamps (`once`), and wildcard `event` triggers (`*`). Both `cron` and `once` default to `catchUp: true` (coalescing missed cron windows on wake/boot) with bounded wake-retry backoff.
 - **Collaborative Team Registry (`chief-of-staff` · `lead` · `worker`) & Durable `homeDir`**:
   - Keeps delegation shallow (max depth **4** nodes, e.g. `chief-of-staff` → `lead` → `worker` → `helper-worker`, cycle-checked): `chief-of-staff` works at top level (`reportsTo` empty); `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently); `worker` agents report to `chief-of-staff`, a `lead`, or another `worker`.
-  - **Lean Registry Principle**: Personal Hub's registry is for durable agent communication (discoverability, Inbox threads, schedules, `/handoff`). Isolated ephemeral child sessions omit `registerAs`, report their spawned `sessionId` upward (e.g. `wake: false`), and archive via `hub_archive_session` when done.
+  - **Lean Registry Principle**: Personal Hub's registry is for durable agent communication (discoverability, Inbox threads, schedules, `/handoff`). Isolated ephemeral child sessions omit `registerAs`, report their spawned `sessionId` upward via `hub_send_to_agent`, and archive via `hub_archive_session` when done.
   - `chief-of-staff` and `lead` agents automatically receive a lean persistent directory at `<DATA_DIR>/agents/<name>/` (`mandate.md`, `rules.md`, `state.json`, `notes.md`/`docs/`, optional `scripts/`, `handoff.md`; strict No-Data Rule).
 - **Per-Agent Multi-Runtime Adapter Routing**: One Personal Hub daemon can host agents across multiple runtimes simultaneously (`noop`, `antigravity`, `command`, plus any named `PERSONAL_HUB_RUNTIME_<NAME>_*` CLI runtimes such as `claude`, `codex`, or `pi`), routing spawns, wakes, schedules, metadata lookups, and archiving automatically by `agent.runtime` (exposed via `hub_status` `availableRuntimes`).
 - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across 3-phase confirmed session rotations (`kind: "handoff"`), atomically migrates schedules, and supports historical stretch queries (`kind: "query"`).
@@ -66,7 +66,7 @@ personal-hub/
 | `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` (optional `archive: true`) |
 | `hub_archive_session` | Archive or unarchive a session via its runtime adapter (optional `unregister: true`) |
 | `hub_discover_agents` | Search, filter, and paginate registered agents (`compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
-| `hub_send_to_agent` | Send to one agent (`target`) or multicast (`targets`, shared `threadId`); supports `wake: false` quiet reports |
+| `hub_send_to_agent` | Wake and message one agent (`target`) or multicast (`targets`, shared `threadId`) |
 | `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
 | `hub_schedule_create` | Create a persistent `cron`, `once`, or `event` schedule |
