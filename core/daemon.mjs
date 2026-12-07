@@ -32,7 +32,7 @@ Usage:
   node core/daemon.mjs [options]
 
 Options:
-  --data-dir <path>      Data directory for state.json & hub.sock (default: ~/.personal-hub)
+  --data-dir <path>      Data directory for state.db (SQLite WAL) & hub.sock (default: ~/.personal-hub)
   --adapter <name>       Runtime adapter: noop | command | antigravity | auto (auto-detected if omitted)
   --http-port <port>     Enable localhost Web UI & REST API on port (0 for ephemeral)
   --http-host <host>     Bind host for HTTP dashboard (default: 127.0.0.1)

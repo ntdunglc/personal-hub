@@ -1576,6 +1576,7 @@ function renderLogs() {
 function renderStore() {
   $('#runtime-kv').innerHTML = `
     <dt>Status</dt><dd class="mono">${hubState.running ? 'running' : 'offline'}</dd>
+    <dt>Storage</dt><dd class="mono">${esc(hubState.storage || 'sqlite')} (${esc(hubState.storagePath || '—')})</dd>
     <dt>Adapter</dt><dd class="mono">${esc(hubState.adapter || '—')}</dd>
     <dt>Available Runtimes</dt><dd class="mono">${esc((hubState.availableRuntimes || [hubState.adapter].filter(Boolean)).join(', ') || '—')}</dd>
     <dt>Boot ID</dt><dd class="mono">${esc(hubState.bootId || '—')}</dd>
@@ -1597,6 +1598,8 @@ async function loadState(force = false) {
     const next = await r.json();
     const sig = JSON.stringify({
       running: next.running,
+      storage: next.storage,
+      storagePath: next.storagePath,
       adapter: next.adapter,
       availableRuntimes: next.availableRuntimes,
       counts: next.counts,

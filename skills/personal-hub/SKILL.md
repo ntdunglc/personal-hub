@@ -5,7 +5,7 @@ description: Use the always-on Personal Hub daemon and MCP server (personal_hub_
 
 # Personal Hub
 
-Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_mcp`) that persists state across restarts in `<DATA_DIR>/state.json` (defaulting to `~/.personal-hub` or your host's configured `PERSONAL_HUB_DATA_DIR`).
+Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_mcp`) that persists state across restarts in `<DATA_DIR>/state.db` (zero-dependency SQLite WAL, defaulting to `~/.personal-hub` or your host's configured `PERSONAL_HUB_DATA_DIR`).
 
 ## Core Workflows
 

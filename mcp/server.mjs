@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { matchTopic } from '../core/cron.mjs';
+import { readStoreSnapshot } from '../core/store.mjs';
 
 const PKG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 const AGY_DEFAULT_DIR = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
@@ -61,7 +62,7 @@ Usage:
   node mcp/server.mjs [options]
 
 Options:
-  --data-dir <path>   Data directory containing hub.sock & state.json
+  --data-dir <path>   Data directory containing hub.sock & state.db (SQLite WAL)
   -v, --version       Print version and exit
   -h, --help          Show this help message and exit
 
@@ -104,16 +105,18 @@ function resolveDataDir() {
   if (host === 'antigravity') {
     return AGY_DEFAULT_DIR;
   }
-  // Standalone default: keep using ~/.personal-hub if hub.sock OR state.json exists
+  // Standalone default: keep using ~/.personal-hub if hub.sock, state.db, OR legacy state.json exists
   // so a stopped standalone daemon never silently falls back to the AGY directory.
   if (
     existsSync(join(STANDALONE_DEFAULT_DIR, 'hub.sock')) ||
+    existsSync(join(STANDALONE_DEFAULT_DIR, 'state.db')) ||
     existsSync(join(STANDALONE_DEFAULT_DIR, 'state.json'))
   ) {
     return STANDALONE_DEFAULT_DIR;
   }
   if (
     existsSync(join(AGY_DEFAULT_DIR, 'hub.sock')) ||
+    existsSync(join(AGY_DEFAULT_DIR, 'state.db')) ||
     existsSync(join(AGY_DEFAULT_DIR, 'state.json'))
   ) {
     return AGY_DEFAULT_DIR;
@@ -124,7 +127,6 @@ function resolveDataDir() {
 const DATA_DIR = resolveDataDir();
 const IS_ISOLATED_NON_AGY_DIR = resolve(DATA_DIR) !== resolve(AGY_DEFAULT_DIR);
 const SOCK_PATH = join(DATA_DIR, 'hub.sock');
-const STATE_FILE = join(DATA_DIR, 'state.json');
 
 const TOOLS = [
   {
@@ -561,9 +563,9 @@ function enrichOfflineAgents(agentsObj) {
 
 function offlineFallback(toolName, args = {}) {
   let snapshot = null;
-  if (existsSync(STATE_FILE)) {
-    try { snapshot = JSON.parse(readFileSync(STATE_FILE, 'utf8')); } catch {}
-  }
+  try {
+    snapshot = readStoreSnapshot(DATA_DIR);
+  } catch {}
   const hint =
     'Personal Hub daemon is not currently running. Start the standalone daemon (e.g. "node core/daemon.mjs") or enable the Personal Hub plugin/sidecar in your host.';
 
@@ -571,6 +573,8 @@ function offlineFallback(toolName, args = {}) {
     return {
       ok: true,
       running: false,
+      storage: snapshot?.storage || 'sqlite',
+      storagePath: snapshot?.storagePath || join(DATA_DIR, 'state.db'),
       dataDir: DATA_DIR,
       socketPath: SOCK_PATH,
       hint,

@@ -15,7 +15,7 @@ node scripts/test-isolated.mjs
 ```
 
 What `scripts/test-isolated.mjs` verifies:
-- **Syntax**: `node --check` across all 18 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **Syntax**: `node --check` across all 19 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
 - **All 14 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, and `hub_inbox` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
@@ -25,7 +25,7 @@ What `scripts/test-isolated.mjs` verifies:
 
 ## 2b. Zero-Quota Real-CLI Interop Testing (`@copilotkit/aimock`)
 
-Personal Hub includes an opt-in zero-quota interop harness backed by **`@copilotkit/aimock`** (MIT, zero runtime dependencies, Node `>= 20.15`, invoked via `npx -y @copilotkit/aimock` while keeping `npm test` 100% offline & Node `>= 18`):
+Personal Hub includes an opt-in zero-quota interop harness backed by **`@copilotkit/aimock`** (MIT, zero runtime dependencies, invoked via `npx -y @copilotkit/aimock` while keeping `npm test` 100% offline & zero-dependency on Node `>= 22.5`):
 
 ```bash
 # Start a standalone local mock LLM server (prints copy-paste env/config for Claude Code, Codex, Pi & agy):
@@ -60,8 +60,8 @@ Open `http://127.0.0.1:3777` in a browser.
 - **Console & network cleanliness**: Zero console errors and zero `404` requests (standalone mode must **not** request `/preload.js`).
 - **Form cancellation & Enter submit**: Opening modals (`+ Register`, `+ New Schedule`, `✉ New Message`, `🔔 Notify Test`, `⚡ Emit Event`) and clicking `Cancel` or `✕` (or pressing `Esc`) closes cleanly even when required fields are empty, while pressing `Enter` inside a text input validates and submits the modal form.
 - **Agent registration & Quick-Switch**: Registering an agent updates the Quick-Switch table and Agents card list immediately.
-- **Email-style Threaded Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab (`?v=26`, bump `?v=N` on UI changes) grouping related messages into chronological threads (`threadId` / `inReplyTo`, collapsing middle read messages on >3-message threads); sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), quiet reports (`wake: false`) show a `quiet` badge, multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply stays in-thread, and operational events/schedules/spawns appear under **Logs & Events**.
-- **Store / Runtime Inspector**: Store tab displays `Adapter: noop` alongside your temporary `Data Dir` and `IPC Socket`.
+- **Email-style Threaded Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab (`?v=27`, bump `?v=N` on UI changes) grouping related messages into chronological threads (`threadId` / `inReplyTo`, collapsing middle read messages on >3-message threads); sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), quiet reports (`wake: false`) show a `quiet` badge, multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply stays in-thread, and operational events/schedules/spawns appear under **Logs & Events**.
+- **Store / Runtime Inspector**: Store tab displays `Storage: sqlite (.../state.db)` and `Adapter: noop` alongside your temporary `Data Dir` and `IPC Socket`.
 - **Responsive layout**: Verify narrow sidebar/mobile layout (`~320px`) stacks cleanly without horizontal overflow, and desktop width (`>= 760px`) renders the side-by-side Inbox list + Reader split.
 
 ### Clean Shutdown

@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_CRON_MJS = join(ROOT, 'core', 'cron.mjs');
+const CORE_STORE_MJS = join(ROOT, 'core', 'store.mjs');
 const CORE_HUB_MJS = join(ROOT, 'core', 'hub.mjs');
 const CORE_HTTP_MJS = join(ROOT, 'core', 'http.mjs');
 const DAEMON_MJS = join(ROOT, 'core', 'daemon.mjs');
@@ -34,6 +35,7 @@ const CLI_INTEROP_MJS = join(ROOT, 'scripts', 'test-cli-interop.mjs');
 
 const ALL_JS_FILES = [
   CORE_CRON_MJS,
+  CORE_STORE_MJS,
   CORE_HUB_MJS,
   CORE_HTTP_MJS,
   DAEMON_MJS,
@@ -60,6 +62,7 @@ for (const file of ALL_JS_FILES) {
 console.log(`[test-isolated] Syntax check passed for all ${ALL_JS_FILES.length} JS/MJS files.`);
 
 const { computeNextCronRun, isValidTimeZone, parseCron } = await import(pathToFileURL(CORE_CRON_MJS).href);
+const { createStore, loadDatabaseSync, readStoreSnapshot } = await import(pathToFileURL(CORE_STORE_MJS).href);
 const { createHub } = await import(pathToFileURL(CORE_HUB_MJS).href);
 const { createNoopAdapter } = await import(pathToFileURL(ADAPTER_NOOP_MJS).href);
 const { createAntigravityAdapter } = await import(pathToFileURL(ADAPTER_AGY_MJS).href);
@@ -68,7 +71,7 @@ const { resolveAdapterName } = await import(pathToFileURL(ADAPTER_INDEX_MJS).hre
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'personal-hub-isolated-'));
 const sockPath = join(tmpDir, 'hub.sock');
-const stateFile = join(tmpDir, 'state.json');
+const dbFile = join(tmpDir, 'state.db');
 const agentApiLog = join(tmpDir, 'agentapi-calls.jsonl');
 const failFlagPath = join(tmpDir, 'fail-agentapi.flag');
 
@@ -499,8 +502,11 @@ try {
   assert.equal(rel1.ok, true);
   assert.equal(await exit1, 0);
 
-  const seededState = JSON.parse(readFileSync(stateFile, 'utf8'));
-  seededState.schedules = [
+  const seedStore = createStore({ dataDir: tmpDir });
+  for (const existing of seedStore.loadAll().schedules) {
+    seedStore.deleteSchedule(existing.id);
+  }
+  const seededSchedules = [
     {
       id: 'catchup-missed',
       name: 'Missed Cron CatchUp',
@@ -631,7 +637,8 @@ try {
       createdAt: baseNowMs - 12 * 60000,
     },
   ];
-  writeFileSync(stateFile, JSON.stringify(seededState, null, 2));
+  seedStore.syncSchedulesBatch(seededSchedules);
+  seedStore.close({ checkpoint: true });
 
   // Boot sidecar2 against seeded state and trigger deterministic tick
   sidecar = spawn(
@@ -1014,13 +1021,16 @@ try {
   const exitCode = await exitPromise;
   assert.equal(exitCode, 0, 'Sidecar should exit 0 after graceful reload');
   assert.ok(!existsSync(sockPath), 'hub.sock should be unlinked on clean exit');
-  const flushedState = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.ok(existsSync(dbFile), 'state.db should exist after reload');
+  const flushedState = readStoreSnapshot(tmpDir);
+  assert.equal(flushedState.storage, 'sqlite');
   assert.ok(flushedState.logs[0].includes('Graceful reload requested'));
 
-  // 14. Verify MCP offlineFallback while sidecar is stopped
+  // 14. Verify MCP offlineFallback while sidecar is stopped (reading state.db)
   const offStatus = await mcp.callTool('hub_status');
   assert.equal(offStatus.data.ok, true);
   assert.equal(offStatus.data.running, false);
+  assert.equal(offStatus.data.storage, 'sqlite');
 
   const offDiscover = await mcp.callTool('hub_discover_agents', { reportsTo: 'chief-of-staff' });
   assert.equal(offDiscover.data.ok, true);
@@ -1120,7 +1130,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=26') && uiHtml.includes('/app.js?v=26'));
+      assert.ok(uiHtml.includes('/styles.css?v=27') && uiHtml.includes('/app.js?v=27'));
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
@@ -1148,7 +1158,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=26`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=27`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1165,13 +1175,14 @@ try {
           uiJsText.includes('isStoreTabActive') &&
           uiJsText.includes('isQuietMessage') &&
           uiJsText.includes('availableRuntimes') &&
+          uiJsText.includes('storagePath') &&
           uiJsText.includes('showPopover()') &&
           uiJsText.includes('hidePopover()')
       );
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=26`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=27`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -2491,10 +2502,14 @@ if (op === 'spawn') {
   }));
   const migratedHub = createHub({ dataDir: legacyDir, adapter: createNoopAdapter() });
   const migratedState = migratedHub.ops.getState();
+  assert.equal(migratedState.storage, 'sqlite');
   assert.equal(migratedState.agents[0].agentType, 'lead', 'Legacy state.json must auto-migrate to lead on load');
-  const persistedLegacy = JSON.parse(readFileSync(legacyStatePath, 'utf8'));
+  migratedHub.stop({ flush: true });
+  assert.ok(!existsSync(legacyStatePath), 'Legacy state.json must be moved to backup after atomic SQLite migration');
+  assert.ok(existsSync(join(legacyDir, 'state.json.pre-sqlite.bak')), 'Pre-SQLite backup must be preserved');
+  assert.ok(existsSync(join(legacyDir, 'state.db')), 'Migrated state.db must exist');
+  const persistedLegacy = readStoreSnapshot(legacyDir);
   assert.equal(persistedLegacy.agents['domain-lead'].agentType, 'lead');
-  migratedHub.stop({ flush: false });
 
   const legacyRe = new RegExp('long[-_]running', 'i');
   const cleanCheckDirs = [
@@ -2585,10 +2600,16 @@ if (op === 'spawn') {
         return { ok: true, result: { sendMessage: { ok: true, args: ['C'.repeat(25000)] } } };
       },
     };
-    const scaleHub = createHub({ dataDir: scaleDir, adapter: scaleAdapter });
+    const scaleHub = createHub({ dataDir: scaleDir, adapter: scaleAdapter, retention: { maxEvents: 200 } });
     try {
-      const compactedSizeAfter = statSync(bloatedStatePath).size;
-      assert.ok(compactedSizeAfter < 5000, `Expected legacy state.json compaction < 5 KB, got ${compactedSizeAfter} bytes`);
+      assert.ok(!existsSync(bloatedStatePath), 'Legacy bloated state.json must be moved to backup after SQLite migration');
+      assert.ok(existsSync(join(scaleDir, 'state.json.pre-sqlite.bak')), 'Pre-SQLite backup must exist');
+      const migratedBloatedMsg = scaleHub.ops.inbox({ kind: 'agent_message' }).items[0];
+      assert.ok(migratedBloatedMsg, 'Migrated agent_message must exist in SQLite');
+      assert.ok(
+        JSON.stringify(migratedBloatedMsg.delivery || {}).length < 1600,
+        `Expected legacy bloated delivery compacted < 1600 chars in SQLite, got ${JSON.stringify(migratedBloatedMsg.delivery || {}).length}`
+      );
 
       // Register fresh subscriber + fallback target + 2 extra agents for pagination/compact testing
       scaleHub.ops.registerAgent({
@@ -2937,7 +2958,7 @@ if (op === 'spawn') {
           logs: [],
         }),
       );
-      const h1Hub = createHub({ dataDir: h1Dir, adapter: createNoopAdapter() });
+      const h1Hub = createHub({ dataDir: h1Dir, adapter: createNoopAdapter(), retention: { maxInbox: 400 } });
       try {
         // Legacy v25 quiet agent_message auto-migrated on load
         const afterLoadStatus = h1Hub.ops.status();
@@ -2989,6 +3010,193 @@ if (op === 'spawn') {
       else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE = savedMockArchive;
     }
     console.log('[test-isolated] Phase B scaling architecture verified (worker->worker, wake:false, multicast, multi-runtime, notifyUser aliases).');
+  }
+
+  // 26. SQLite (node:sqlite, WAL) persistence, 0600 perms, restart durability, atomic legacy migration, and offline state.db reads
+  {
+    const sqlDir = join(tmpDir, 'sqlite-fresh-test');
+    mkdirSync(sqlDir, { recursive: true });
+    const sqlHub1 = createHub({ dataDir: sqlDir, adapter: createNoopAdapter() });
+    try {
+      const st1 = sqlHub1.ops.status();
+      assert.equal(st1.storage, 'sqlite');
+      assert.equal(st1.storagePath, join(sqlDir, 'state.db'));
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(join(sqlDir, 'state.db')).mode & 0o777, 0o600, 'state.db must have 0600 permissions');
+      }
+
+      // Verify WAL mode and required indexed tables
+      const DatabaseSync = loadDatabaseSync();
+      const inspectDb = new DatabaseSync(join(sqlDir, 'state.db'), { readOnly: true });
+      try {
+        const jm = inspectDb.prepare('PRAGMA journal_mode').get();
+        assert.equal(String(jm?.journal_mode || '').toLowerCase(), 'wal', 'state.db must run in WAL mode');
+        const tables = inspectDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+          .all()
+          .map((r) => r.name);
+        for (const t of ['meta', 'agents', 'schedules', 'notifications', 'events', 'logs']) {
+          assert.ok(tables.includes(t), `Expected SQLite table "${t}" in state.db`);
+        }
+      } finally {
+        inspectDb.close();
+      }
+
+      // Perform CRUD across agents, schedules, notifications, events, and rethread
+      assert.equal(
+        sqlHub1.ops.registerAgent({ name: 'chief-of-staff', agentType: 'chief-of-staff', role: 'Chief of Staff' }).ok,
+        true
+      );
+      assert.equal(
+        sqlHub1.ops.registerAgent({ name: 'sql-lead', agentType: 'lead', reportsTo: 'chief-of-staff', runtime: 'noop' }).ok,
+        true
+      );
+      const schedRes = sqlHub1.ops.createSchedule({
+        name: 'SQLite Durable Job',
+        triggerType: 'cron',
+        cron: '0 9 * * *',
+        timezone: 'UTC',
+        action: 'wake_agent',
+        targetAgent: 'sql-lead',
+        prompt: 'Verify restart persistence',
+      });
+      assert.equal(schedRes.ok, true);
+      const notifRes = await sqlHub1.ops.notifyUser({
+        title: 'SQLite Decision Card',
+        from: 'sql-lead',
+        macos: false,
+        items: [{ title: 'Keep WAL', suggestions: ['Yes', 'No'] }],
+      });
+      assert.equal(notifRes.ok, true);
+      await sqlHub1.ops.emitEvent({ topic: 'sqlite.verified', from: 'sql-lead', title: 'SQLite Event' });
+    } finally {
+      sqlHub1.stop({ flush: true });
+    }
+
+    // Reopen against state.db and verify full restart durability
+    const sqlHub2 = createHub({ dataDir: sqlDir, adapter: createNoopAdapter() });
+    try {
+      const st2 = sqlHub2.ops.status();
+      assert.equal(st2.storage, 'sqlite');
+      assert.equal(st2.counts.agents, 2);
+      assert.equal(st2.counts.schedules, 1);
+      assert.equal(st2.counts.needsReply, 1);
+      const lead = sqlHub2.ops.discoverAgents({ query: 'sql-lead' }).agents[0];
+      assert.equal(lead?.runtime, 'noop');
+      assert.equal(lead?.reportsTo, 'chief-of-staff');
+      const evs = sqlHub2.ops.inbox({ kind: 'event' }).items;
+      assert.ok(evs.some((e) => e.topic === 'sqlite.verified'), 'Event row must survive SQLite restart');
+    } finally {
+      sqlHub2.stop({ flush: true });
+    }
+
+    // Verify MCP server resolves state.db (without state.json) and serves offlineFallback cleanly
+    const sqlHome = join(tmpDir, 'sql-only-home');
+    const sqlStandaloneDir = join(sqlHome, '.personal-hub');
+    mkdirSync(sqlStandaloneDir, { recursive: true });
+    const seedOnlyDbHub = createHub({ dataDir: sqlStandaloneDir, adapter: createNoopAdapter() });
+    seedOnlyDbHub.ops.registerAgent({ name: 'offline-sql-agent', agentType: 'lead' });
+    seedOnlyDbHub.stop({ flush: true });
+    assert.ok(existsSync(join(sqlStandaloneDir, 'state.db')));
+    assert.ok(!existsSync(join(sqlStandaloneDir, 'state.json')));
+
+    const sqlOfflineMcp = createMcpClient(
+      { HOME: sqlHome, PERSONAL_HUB_HOST: '', PERSONAL_HUB_DATA_DIR: '' },
+      null,
+      MCP_MJS
+    );
+    try {
+      const offSt = await sqlOfflineMcp.callTool('hub_status');
+      assert.equal(offSt.data.ok, true);
+      assert.equal(offSt.data.running, false);
+      assert.equal(offSt.data.storage, 'sqlite');
+      assert.equal(offSt.data.dataDir, sqlStandaloneDir);
+      assert.equal(offSt.data.counts.agents, 1);
+
+      const offDisc = await sqlOfflineMcp.callTool('hub_discover_agents', { query: 'offline-sql-agent' });
+      assert.equal(offDisc.data.ok, true);
+      assert.equal(offDisc.data.count, 1);
+      assert.equal(offDisc.data.agents[0].name, 'offline-sql-agent');
+    } finally {
+      await sqlOfflineMcp.close();
+    }
+
+    // Verify one-time atomic legacy state.json -> state.db migration preserves exact counts & 0600 backup
+    const migDir = join(tmpDir, 'sqlite-atomic-mig');
+    mkdirSync(migDir, { recursive: true });
+    const migJson = join(migDir, 'state.json');
+    const migBak = join(migDir, 'state.json.pre-sqlite.bak');
+    writeFileSync(
+      migJson,
+      JSON.stringify({
+        version: 1,
+        agents: {
+          'chief-of-staff': { name: 'chief-of-staff', conversationId: randomUUID(), agentType: 'chief-of-staff', status: 'online' },
+          'mig-lead': { name: 'mig-lead', conversationId: randomUUID(), agentType: 'lead', reportsTo: 'chief-of-staff', status: 'online' },
+        },
+        schedules: [
+          {
+            id: 'mig-sched-1',
+            name: 'Migrated Cron',
+            enabled: true,
+            triggerType: 'cron',
+            cron: '0 8 * * *',
+            timezone: 'UTC',
+            action: 'wake_agent',
+            targetAgent: 'mig-lead',
+            prompt: 'Hello migrated',
+            createdAt: Date.now() - 1000,
+          },
+        ],
+        notifications: [
+          {
+            id: randomUUID(),
+            kind: 'user_notification',
+            from: 'chief-of-staff',
+            to: 'user',
+            title: 'Migrated User Prompt',
+            message: 'Please review',
+            items: [{ id: 'i1', title: 'Approve', body: 'Ship?', suggestions: ['Yes'] }],
+            userResponse: null,
+            read: false,
+            createdAt: Date.now() - 500,
+          },
+          {
+            id: randomUUID(),
+            kind: 'event',
+            topic: 'mig.event',
+            from: 'mig-lead',
+            to: 'all',
+            title: 'Migrated Event',
+            message: 'Event payload',
+            read: true,
+            createdAt: Date.now() - 400,
+          },
+        ],
+        logs: ['2026-01-01T00:00:02.000Z newest log', '2026-01-01T00:00:01.000Z older log'],
+      })
+    );
+    const migHub = createHub({ dataDir: migDir, adapter: createNoopAdapter() });
+    try {
+      const stMig = migHub.ops.status();
+      assert.equal(stMig.storage, 'sqlite');
+      assert.equal(stMig.counts.agents, 2);
+      assert.equal(stMig.counts.schedules, 1);
+      assert.equal(stMig.counts.notifications, 2);
+      assert.equal(stMig.counts.needsReply, 1);
+      assert.ok(!existsSync(migJson), 'Legacy state.json must be renamed after successful migration');
+      assert.ok(existsSync(migBak), 'state.json.pre-sqlite.bak must be created');
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(migBak).mode & 0o777, 0o600, 'state.json.pre-sqlite.bak must have 0600 permissions');
+        assert.equal(statSync(join(migDir, 'state.db')).mode & 0o777, 0o600, 'Migrated state.db must have 0600 permissions');
+      }
+      const migState = migHub.ops.getState();
+      assert.ok(migState.logs.some((l) => l.includes('newest log')));
+      assert.ok(migState.logs.some((l) => l.includes('older log')));
+    } finally {
+      migHub.stop({ flush: true });
+    }
+    console.log('[test-isolated] SQLite WAL store, 0600 perms, restart durability, atomic legacy migration, and offline state.db reads verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

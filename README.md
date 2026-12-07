@@ -6,8 +6,9 @@ An always-on, runtime-agnostic personal agent hub structured as a clean multi-ho
 
 ```text
 personal-hub/
-├── core/                      # 100% runtime-agnostic Hub engine, cron parser, HTTP UI/API, daemon
+├── core/                      # 100% runtime-agnostic Hub engine, SQLite store, cron parser, HTTP UI/API, daemon
 │   ├── hub.mjs                # createHub() engine, registry, scheduler, IPC, ops.spawnSession
+│   ├── store.mjs              # Zero-dependency node:sqlite (WAL) persistence & legacy state.json migration
 │   ├── cron.mjs               # Zero-dependency 5-field cron & wildcard topic matcher
 │   ├── http.mjs               # Shared REST API route table & UI loader (for daemon & host wrappers)
 │   └── daemon.mjs             # Standalone Node.js daemon (optional --http-port localhost Web UI)
@@ -42,6 +43,7 @@ personal-hub/
 
 ## Key Features
 
+- **Zero-Dependency SQLite Persistence (`state.db`, WAL Mode)**: Uses Node's built-in `node:sqlite` (`DatabaseSync`) with indexed `agents`, `schedules`, `notifications`, `events`, `logs`, and `meta` tables, targeted row-level upserts/updates, `0600` file permissions, WAL checkpoint on clean shutdown/reload, deeper retention (`2,000` Inbox items + `1,000` ops + `1,000` events + `1,000` logs), and automatic one-time atomic migration from legacy `state.json` (preserving `state.json.pre-sqlite.bak`).
 - **Persistent Scheduler**: Supports 5-field `cron` expressions (IANA timezones), one-shot ISO timestamps (`once`), and wildcard `event` triggers (`*`). Both `cron` and `once` default to `catchUp: true` (coalescing missed cron windows on wake/boot) with bounded wake-retry backoff.
 - **Collaborative Team Registry (`chief-of-staff` · `lead` · `worker`) & Durable `homeDir`**:
   - Keeps delegation shallow (max depth **4** nodes, e.g. `chief-of-staff` → `lead` → `worker` → `helper-worker`, cycle-checked): `chief-of-staff` works at top level (`reportsTo` empty); `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently); `worker` agents report to `chief-of-staff`, a `lead`, or another `worker`.
@@ -75,7 +77,7 @@ personal-hub/
 
 ### 1. Standalone / Any MCP Host (Claude Desktop, Claude Code, Cursor, Codex, Gemini CLI)
 
-Zero external dependencies — requires only Node.js >= 18. Start the daemon (defaults to `~/.personal-hub`; supports leading `~/` in `--data-dir` / `PERSONAL_HUB_DATA_DIR`, optional `--timezone` / `PERSONAL_HUB_TIMEZONE` for cron defaults, and auto-detects `command` if `PERSONAL_HUB_CMD_SPAWN`/`PERSONAL_HUB_CMD_SEND` is set, else `antigravity` if `agentapi` is installed on the host, else `noop` — override anytime with `--adapter=noop|command|antigravity|auto`):
+Zero external dependencies — requires only Node.js >= 22.5 (with built-in `node:sqlite`). Start the daemon (defaults to `~/.personal-hub`; supports leading `~/` in `--data-dir` / `PERSONAL_HUB_DATA_DIR`, optional `--timezone` / `PERSONAL_HUB_TIMEZONE` for cron defaults, and auto-detects `command` if `PERSONAL_HUB_CMD_SPAWN`/`PERSONAL_HUB_CMD_SEND` is set, else `antigravity` if `agentapi` is installed on the host, else `noop` — override anytime with `--adapter=noop|command|antigravity|auto`):
 
 ```bash
 # Quick start with localhost Web UI & REST API on http://127.0.0.1:3777:
@@ -244,7 +246,7 @@ When enabled in Antigravity (`customization://personal-hub`), the encapsulated p
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 18 JS/MJS files, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 19 JS/MJS files, `core/store.mjs` SQLite WAL persistence & legacy `state.json` atomic migration, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test
@@ -263,6 +265,6 @@ See **[docs/testing.md](docs/testing.md)** for full step-by-step guides covering
 ## Requirements
 
 - **OS**: **macOS & Linux** (IPC uses `0600` Unix domain sockets; Windows named pipes are not yet supported)
-- **Node.js**: >= 18 (`node` / `agy-node`)
+- **Node.js**: >= 22.5 (`node` / `agy-node` with built-in `node:sqlite`)
 - **Desktop notifications**: Optional — native macOS Notification Center via `osascript` on macOS, best-effort `notify-send` on Linux; skipped gracefully elsewhere
 - **Runtime adapter**: `adapters/command.mjs`, `adapters/noop.mjs`, or Antigravity `agentapi`

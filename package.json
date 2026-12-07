@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Runtime-agnostic personal agent hub (core daemon, MCP server, pluggable adapters, portable skills) with an Antigravity Aux-Pane plugin wrapper.",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.5.0"
   },
   "bin": {
     "personal-hub": "./core/daemon.mjs",

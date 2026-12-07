@@ -1,5 +1,5 @@
 // Runtime-agnostic Personal Hub core engine:
-//   1. Atomic state persistence (state.json) and durable agent homeDir support
+//   1. Zero-dependency SQLite persistence (state.db, WAL mode) and durable agent homeDir support
 //   2. Persistent cron, one-shot, and event-triggered scheduler (catchUp + bounded retry)
 //   3. Collaborative agent registry (chief-of-staff, lead, worker), linked handoffHistory, and peer discovery
 //   4. Pluggable runtime adapter delegation (spawnSession, sendMessage, getSessionMetadata)
@@ -10,10 +10,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
@@ -28,6 +25,7 @@ import {
   matchTopic,
   parseCron,
 } from './cron.mjs';
+import { createStore } from './store.mjs';
 
 const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
 const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
@@ -220,11 +218,11 @@ export function createHub({
   defaultDataDir = join(homedir(), '.personal-hub'),
   adapter,
   timezone,
+  retention,
   tickIntervalMs = 15000,
   onExit,
 } = {}) {
   const DATA_DIR = dataDir || process.env.PERSONAL_HUB_DATA_DIR || defaultDataDir;
-  const STATE_FILE = join(DATA_DIR, 'state.json');
   const SOCK_PATH = join(DATA_DIR, 'hub.sock');
   const DEFAULT_TZ = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York';
   const STARTED_AT = Date.now();
@@ -252,34 +250,8 @@ export function createHub({
   try { chmodSync(DATA_DIR, 0o700); } catch {}
 
   // -------------------------------------------------------------------------
-  // State persistence (atomic rename writes)
+  // State persistence (SQLite WAL via core/store.mjs)
   // -------------------------------------------------------------------------
-  function defaultState() {
-    const now = Date.now();
-    return {
-      version: 1,
-      agents: {},
-      schedules: [],
-      notifications: [
-        {
-          id: randomUUID(),
-          kind: 'event',
-          topic: 'hub.boot',
-          from: 'personal-hub',
-          to: 'user',
-          title: 'Personal Hub initialized',
-          subtitle: 'Ready for agents, schedules & notifications',
-          message: 'Personal Hub initialized.',
-          read: false,
-          createdAt: now,
-        },
-      ],
-      logs: [],
-    };
-  }
-
-  const MAX_INBOX_NOTIFICATIONS = 400;
-  const MAX_OPS_NOTIFICATIONS = 200;
   const MAX_DELIVERY_PREVIEW_CHARS = 1000;
   const BOUNDED_CONCURRENCY = 4;
 
@@ -305,6 +277,23 @@ export function createHub({
   function isProtectedInboxItem(n) {
     if (!n || n.kind !== 'user_notification') return false;
     return !n.read || (Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
+  }
+
+  function computeNextScheduleRun(s) {
+    if (!s || !s.enabled) return null;
+    if (s.maxRuns && s.runCount >= s.maxRuns) return null;
+    try {
+      if (s.triggerType === 'once') {
+        const ts = Date.parse(s.runAt);
+        return Number.isNaN(ts) ? null : ts;
+      }
+      if (s.triggerType === 'cron') {
+        return computeNextCronRun(s.cron, s.timezone || DEFAULT_TZ, Date.now());
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   function truncateStr(val, maxLen = MAX_DELIVERY_PREVIEW_CHARS) {
@@ -381,29 +370,33 @@ export function createHub({
     return sanitizeDeliveryEntry(delivery);
   }
 
-  function pruneNotifications(list) {
+  function pruneNotifications(list, limits = store.retention) {
     const all = Array.isArray(list) ? list : [];
     const inbox = [];
+    const events = [];
     const opsLog = [];
     for (const n of all) {
       if (!n || typeof n !== 'object') continue;
       if (isInboxKind(n.kind)) inbox.push(n);
+      else if (n.kind === 'event') events.push(n);
       else opsLog.push(n);
     }
     inbox.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    events.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     opsLog.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
     const keptInbox = [];
-    const readInbox = [];
+    const unprotectedInbox = [];
     for (const n of inbox) {
       if (isProtectedInboxItem(n)) keptInbox.push(n);
-      else readInbox.push(n);
+      else unprotectedInbox.push(n);
     }
-    const readBudget = Math.max(0, MAX_INBOX_NOTIFICATIONS - keptInbox.length);
-    const finalInbox = keptInbox.concat(readInbox.slice(0, readBudget));
-    const finalOps = opsLog.slice(0, MAX_OPS_NOTIFICATIONS);
+    const readBudget = Math.max(0, limits.maxInbox - keptInbox.length);
+    const finalInbox = keptInbox.concat(unprotectedInbox.slice(0, readBudget));
+    const finalEvents = events.slice(0, limits.maxEvents);
+    const finalOps = opsLog.slice(0, limits.maxOps);
 
-    const merged = finalInbox.concat(finalOps);
+    const merged = finalInbox.concat(finalEvents, finalOps);
     merged.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     return merged;
   }
@@ -424,111 +417,66 @@ export function createHub({
     return results;
   }
 
-  function writeStateNow(s) {
-    const tmp = STATE_FILE + '.tmp';
-    writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
-    renameSync(tmp, STATE_FILE);
-  }
-
-  function loadState() {
-    try {
-      const rawText = readFileSync(STATE_FILE, 'utf8');
-      const parsed = JSON.parse(rawText);
-      const agents = parsed.agents || {};
-      let migrated = false;
-      for (const a of Object.values(agents)) {
-        if (a && (a.agentType === 'long-running' || a.agentType === 'long_running')) {
-          a.agentType = 'lead';
-          migrated = true;
-        }
+  function normalizeLegacyJsonState(parsed, limits) {
+    const agents = {};
+    for (const [k, rawAgent] of Object.entries(parsed?.agents || {})) {
+      if (!rawAgent || typeof rawAgent !== 'object') continue;
+      const a = { ...rawAgent };
+      if (!a.name) a.name = k;
+      if (a.agentType === 'long-running' || a.agentType === 'long_running') {
+        a.agentType = 'lead';
       }
-      const rawNotifs = Array.isArray(parsed.notifications) ? parsed.notifications : [];
-      const sanitizedNotifs = rawNotifs.map((n) => {
-        if (!n || typeof n !== 'object') return n;
-        const next = { ...n };
-        if (isQuietAgentMessage(next)) {
-          if (next.read !== true) {
-            next.read = true;
-            migrated = true;
-          }
-          if (next.quiet !== true) {
-            next.quiet = true;
-            migrated = true;
-          }
-          if (next.agentUnread === undefined) {
-            next.agentUnread = true;
-            migrated = true;
-          }
-        }
-        if (next.delivery !== undefined && next.delivery !== null) {
-          const prevStr = JSON.stringify(next.delivery);
-          const clean = sanitizeDelivery(next.delivery);
-          const cleanStr = JSON.stringify(clean);
-          if (cleanStr !== prevStr) {
-            next.delivery = clean;
-            migrated = true;
-          }
-        }
-        if (next.userResponse && typeof next.userResponse === 'object' && next.userResponse.delivery) {
-          const prevStr = JSON.stringify(next.userResponse.delivery);
-          const clean = sanitizeDelivery(next.userResponse.delivery);
-          const cleanStr = JSON.stringify(clean);
-          if (cleanStr !== prevStr) {
-            next.userResponse = { ...next.userResponse, delivery: clean };
-            migrated = true;
-          }
-        }
-        return next;
-      });
-      const prunedNotifs = pruneNotifications(sanitizedNotifs);
-      if (prunedNotifs.length !== rawNotifs.length) migrated = true;
-
-      const loaded = {
-        version: 1,
-        agents,
-        schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
-        notifications: prunedNotifs,
-        logs: Array.isArray(parsed.logs) ? parsed.logs : [],
-      };
-      if (migrated) writeStateNow(loaded);
-      return loaded;
-    } catch {
-      const init = defaultState();
-      writeStateNow(init);
-      return init;
+      agents[a.name] = a;
     }
-  }
-
-  const state = loadState();
-  let saveTimer = null;
-
-  function saveState() {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      try {
-        writeStateNow(state);
-      } catch (e) {
-        console.error('[personal-hub] failed to save state:', e);
+    const rawNotifs = Array.isArray(parsed?.notifications) ? parsed.notifications : [];
+    const sanitizedNotifs = rawNotifs.map((n) => {
+      if (!n || typeof n !== 'object') return n;
+      const next = { ...n };
+      if (isQuietAgentMessage(next)) {
+        next.read = true;
+        next.quiet = true;
+        if (next.agentUnread === undefined) next.agentUnread = true;
       }
-    }, 120);
+      if (next.delivery !== undefined && next.delivery !== null) {
+        next.delivery = sanitizeDelivery(next.delivery);
+      }
+      if (next.userResponse && typeof next.userResponse === 'object' && next.userResponse.delivery) {
+        next.userResponse = { ...next.userResponse, delivery: sanitizeDelivery(next.userResponse.delivery) };
+      }
+      return next;
+    });
+    const prunedNotifs = pruneNotifications(sanitizedNotifs, limits);
+    return {
+      version: 1,
+      agents,
+      schedules: Array.isArray(parsed?.schedules) ? parsed.schedules : [],
+      notifications: prunedNotifs,
+      logs: Array.isArray(parsed?.logs) ? parsed.logs.slice(0, limits.maxLogs) : [],
+    };
   }
 
-  function flushStateNow() {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    try {
-      writeStateNow(state);
-    } catch (e) {
-      console.error('[personal-hub] failed to flush state:', e);
-    }
-  }
+  const store = createStore({
+    dataDir: DATA_DIR,
+    retention,
+    normalizeLegacyState: normalizeLegacyJsonState,
+    computeNextRun: computeNextScheduleRun,
+    isNeedsUserReply,
+    isProtectedInboxItem,
+  });
+
+  const state = store.loadAll();
 
   function addLog(msg) {
     const line = `${new Date().toISOString()} ${msg}`;
     console.log(`[personal-hub] ${line}`);
-    state.logs = [line, ...(state.logs || [])].slice(0, 250);
-    saveState();
+    state.logs = [line, ...(state.logs || [])].slice(0, store.retention.maxLogs);
+    store.appendLog(line);
+  }
+
+  if (store.migratedFromJson) {
+    addLog(
+      `Migrated legacy state.json -> state.db (${Object.keys(state.agents).length} agent(s), ${state.schedules.length} schedule(s), ${state.notifications.length} notification(s); backup: ${store.backupPath})`
+    );
   }
 
   function pushNotification(entry) {
@@ -556,7 +504,7 @@ export function createHub({
       createdAt: Date.now(),
     };
     state.notifications = pruneNotifications([item, ...(state.notifications || [])]);
-    saveState();
+    store.upsertNotification(item);
     return item;
   }
 
@@ -609,23 +557,6 @@ export function createHub({
   // -------------------------------------------------------------------------
   // Scheduler helpers
   // -------------------------------------------------------------------------
-  function computeNextScheduleRun(s) {
-    if (!s || !s.enabled) return null;
-    if (s.maxRuns && s.runCount >= s.maxRuns) return null;
-    try {
-      if (s.triggerType === 'once') {
-        const ts = Date.parse(s.runAt);
-        return Number.isNaN(ts) ? null : ts;
-      }
-      if (s.triggerType === 'cron') {
-        return computeNextCronRun(s.cron, s.timezone || DEFAULT_TZ, Date.now());
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
   const runningSchedules = new Set();
   const RETRY_DELAYS_MS = (() => {
     const raw = process.env.PERSONAL_HUB_RETRY_DELAYS_MS;
@@ -712,7 +643,7 @@ export function createHub({
     const prevRunCount = Number(sched.runCount) || 0;
     sched.lastStatus = 'running';
     sched.lastError = null;
-    saveState();
+    store.upsertSchedule(sched, computeNextScheduleRun(sched));
 
     try {
       let promptText = sched.prompt;
@@ -775,6 +706,7 @@ export function createHub({
                     status: 'online',
                     lastHeartbeatAt: now,
                   };
+                  store.upsertAgent(state.agents[target.name]);
                   addLog(`Synced @${target.name} to fallback session ${spawnedId.slice(0, 8)}… (Gen ${chain.generation})`);
                 }
               }
@@ -844,7 +776,7 @@ export function createHub({
           now,
         });
       }
-      saveState();
+      store.upsertSchedule(sched, computeNextScheduleRun(sched));
       addLog(`Schedule "${sched.name}" executed (${reason}) → ${sched.lastStatus}`);
       return result;
     } catch (err) {
@@ -859,7 +791,7 @@ export function createHub({
         scheduledBucket,
         now,
       });
-      saveState();
+      store.upsertSchedule(sched, computeNextScheduleRun(sched));
       addLog(`Schedule "${sched.name}" error: ${errorMsg}`);
       return { ok: false, error: errorMsg };
     } finally {
@@ -879,6 +811,7 @@ export function createHub({
         if (runningSchedules.has(s.id)) continue;
         if (s.maxRuns && s.runCount >= s.maxRuns) {
           s.enabled = false;
+          store.upsertSchedule(s, null);
           continue;
         }
         const isRetrying = s.lastStatus === 'retrying' && s.nextRetryAt != null;
@@ -920,6 +853,7 @@ export function createHub({
           } catch (e) {
             s.lastStatus = 'error';
             s.lastError = e.message;
+            store.upsertSchedule(s, null);
           }
         }
       }
@@ -962,6 +896,8 @@ export function createHub({
       return {
         ok: true,
         running: true,
+        storage: store.storage,
+        storagePath: store.dbPath,
         adapter: activeAdapter.name,
         availableRuntimes: adapterRegistry.listRuntimes(),
         capabilities: getCapabilities(),
@@ -1264,7 +1200,7 @@ export function createHub({
         lastHeartbeatAt: now,
       };
       state.agents[name] = agent;
-      saveState();
+      store.upsertAgent(agent);
       addLog(`Agent registered/heartbeat: "${name}" (${conversationId.slice(0, 8)}…) [${agent.agentType}/${agent.status}]`);
       return {
         ok: true,
@@ -1413,8 +1349,10 @@ export function createHub({
         status: 'online',
       };
       state.agents[slug] = updated;
+      store.upsertAgent(updated);
 
       const migratedSchedules = [];
+      const migratedScheduleObjs = [];
       if (migrateSchedules) {
         for (const s of state.schedules) {
           const matchesConv = Boolean(oldId && s.conversationId === oldId);
@@ -1427,7 +1365,11 @@ export function createHub({
             promptUpdated = true;
           }
           migratedSchedules.push({ id: s.id, name: s.name, promptUpdated });
+          migratedScheduleObjs.push(s);
         }
+      }
+      if (migratedScheduleObjs.length) {
+        store.syncSchedulesBatch(migratedScheduleObjs);
       }
 
       pushNotification({
@@ -1449,7 +1391,7 @@ export function createHub({
         read: false,
       });
       addLog(`Agent handoff: "${slug}" Gen ${chain.entry.generation}→${chain.generation} (${oldId.slice(0, 8)}… → ${newConversationId.slice(0, 8)}…, ${migratedSchedules.length} schedule(s) migrated)`);
-      flushStateNow();
+      store.checkpoint();
       return {
         ok: true,
         agent: enrichAgent(updated),
@@ -1519,7 +1461,7 @@ export function createHub({
           res?.ok ? 'OK' : `FAILED (${res?.error || 'error'})`
         }${unregistered ? ` [unregistered:${unregistered}]` : ''}`
       );
-      if (unregistered) saveState();
+      if (unregistered) store.deleteAgent(unregistered);
 
       return {
         ok: Boolean(res?.ok),
@@ -1544,7 +1486,7 @@ export function createHub({
       const sessionId = String(found.conversationId || '').trim();
       const agentRuntime = found.runtime || '';
       delete state.agents[found.name];
-      saveState();
+      store.deleteAgent(found.name);
       addLog(`Agent unregistered: "${found.name}"`);
 
       if (parseBool(params.archive, false) && sessionId) {
@@ -1933,7 +1875,7 @@ export function createHub({
         note,
         delivery: sanitizeDelivery(sendRes.delivery),
       };
-      flushStateNow();
+      store.updateNotification(notif);
       return { ok: true, notification: notif, delivery: sendRes };
     },
 
@@ -2101,7 +2043,7 @@ export function createHub({
       };
 
       state.schedules.unshift(sched);
-      saveState();
+      store.upsertSchedule(sched, computeNextScheduleRun(sched));
       addLog(`Schedule created: "${sched.name}" (${triggerType} → ${action})`);
       return { ok: true, schedule: { ...sched, nextRunAt: computeNextScheduleRun(sched) } };
     },
@@ -2126,19 +2068,19 @@ export function createHub({
         sched.enabledAt = Date.now();
         sched.retryCount = 0;
         sched.nextRetryAt = null;
-        saveState();
+        store.upsertSchedule(sched, computeNextScheduleRun(sched));
         addLog(`Schedule enabled: "${sched.name}"`);
         return { ok: true, schedule: sched };
       }
       if (op === 'disable') {
         sched.enabled = false;
-        saveState();
+        store.upsertSchedule(sched, null);
         addLog(`Schedule disabled: "${sched.name}"`);
         return { ok: true, schedule: sched };
       }
       if (op === 'delete') {
         state.schedules.splice(idx, 1);
-        saveState();
+        store.deleteSchedule(sched.id);
         addLog(`Schedule deleted: "${sched.name}"`);
         return { ok: true, deleted: sched.id };
       }
@@ -2176,18 +2118,20 @@ export function createHub({
       }
       const sliced = items.slice(0, limit);
       if (markRead && sliced.length) {
-        let changed = false;
+        const changedItems = [];
         for (const n of sliced) {
+          let dirty = false;
           if (n.agentUnread === true) {
             n.agentUnread = false;
-            changed = true;
+            dirty = true;
           }
           if (n.kind !== 'user_notification' && n.read !== true) {
             n.read = true;
-            changed = true;
+            dirty = true;
           }
+          if (dirty) changedItems.push(n);
         }
-        if (changed) saveState();
+        if (changedItems.length) store.updateNotificationsBatch(changedItems);
       }
       return {
         ok: true,
@@ -2203,14 +2147,19 @@ export function createHub({
         ? new Set(params.ids.map((x) => String(x || '').trim()).filter(Boolean))
         : null;
       const id = params.id ? String(params.id) : null;
+      const changedItems = [];
       for (const n of state.notifications) {
         if (idsSet) {
-          if (idsSet.has(n.id)) n.read = true;
-        } else if (!id || n.id === id) {
+          if (idsSet.has(n.id) && !n.read) {
+            n.read = true;
+            changedItems.push(n);
+          }
+        } else if ((!id || n.id === id) && !n.read) {
           n.read = true;
+          changedItems.push(n);
         }
       }
-      saveState();
+      if (changedItems.length) store.updateNotificationsBatch(changedItems);
       return { ok: true };
     },
 
@@ -2221,6 +2170,7 @@ export function createHub({
       }
       const byId = new Map(state.notifications.map((n) => [n.id, n]));
       let updated = 0;
+      const changedItems = [];
       const missing = [];
       for (const entry of assignments) {
         if (!entry || typeof entry !== 'object') continue;
@@ -2236,20 +2186,21 @@ export function createHub({
         if (entry.inReplyTo !== undefined) {
           notif.inReplyTo = String(entry.inReplyTo || '').trim();
         }
+        changedItems.push(notif);
         updated++;
       }
       if (updated > 0) {
+        store.updateNotificationsBatch(changedItems);
         addLog(`Rethreaded ${updated} notification(s)${missing.length ? ` (${missing.length} missing)` : ''}`);
-        flushStateNow();
       }
       return { ok: true, updated, missing };
     },
 
     reload() {
-      addLog('Graceful reload requested; flushing state and exiting for supervisor restart');
-      flushStateNow();
+      addLog('Graceful reload requested; checkpointing SQLite WAL and exiting for supervisor restart');
+      store.checkpoint();
       setTimeout(() => {
-        stop({ flush: false });
+        stop({ flush: true });
         if (onExit) onExit(0);
         else process.exit(0);
       }, 100);
@@ -2386,15 +2337,10 @@ export function createHub({
       clearTimeout(initialTickTimerRef);
       initialTickTimerRef = null;
     }
-    if (flush) {
-      flushStateNow();
-    } else if (saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-    }
     try { ipcServerRef?.close(); } catch {}
     ipcServerRef = null;
     try { if (existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}
+    try { store.close({ checkpoint: flush }); } catch {}
   }
 
   return {
@@ -2407,6 +2353,8 @@ export function createHub({
     addLog,
     getDataDir: () => DATA_DIR,
     getSocketPath: () => SOCK_PATH,
+    getStorage: () => store.storage,
+    getStoragePath: () => store.dbPath,
     getAdapter: () => activeAdapter,
     getAvailableRuntimes: () => adapterRegistry.listRuntimes(),
   };
