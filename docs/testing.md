@@ -15,7 +15,7 @@ node scripts/test-isolated.mjs
 ```
 
 What `scripts/test-isolated.mjs` verifies:
-- **Syntax**: `node --check` across all 19 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **Syntax**: `node --check` across all 20 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
 - **All 14 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, and `hub_inbox` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.

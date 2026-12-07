@@ -30,6 +30,7 @@ const CRON_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'cron.m
 const AGY_MCP_MJS = join(ROOT, 'plugins', 'antigravity', 'mcp', 'server.mjs');
 const MCP_MJS = join(ROOT, 'mcp', 'server.mjs');
 const SELF_TEST_MJS = join(ROOT, 'scripts', 'test-isolated.mjs');
+const MIGRATE_SCRIPT_MJS = join(ROOT, 'scripts', 'migrate-json-to-sqlite.mjs');
 const MOCK_LLM_MJS = join(ROOT, 'scripts', 'mock-llm-server.mjs');
 const CLI_INTEROP_MJS = join(ROOT, 'scripts', 'test-cli-interop.mjs');
 
@@ -51,6 +52,7 @@ const ALL_JS_FILES = [
   AGY_MCP_MJS,
   MCP_MJS,
   SELF_TEST_MJS,
+  MIGRATE_SCRIPT_MJS,
   MOCK_LLM_MJS,
   CLI_INTEROP_MJS,
 ];
@@ -3197,6 +3199,128 @@ if (op === 'spawn') {
       migHub.stop({ flush: true });
     }
     console.log('[test-isolated] SQLite WAL store, 0600 perms, restart durability, atomic legacy migration, and offline state.db reads verified.');
+
+    // 26b. Standalone scripts/migrate-json-to-sqlite.mjs CLI tests (--help, --dry-run, live-daemon refusal, migration, --keep-json, --force)
+    const migHelpOut = execFileSync(process.execPath, [MIGRATE_SCRIPT_MJS, '--help'], { encoding: 'utf8' });
+    assert.match(migHelpOut, /--dry-run/);
+    assert.match(migHelpOut, /--force/);
+    assert.match(migHelpOut, /--keep-json/);
+
+    const cliMigDir = join(tmpDir, 'cli-mig-test');
+    mkdirSync(cliMigDir, { recursive: true });
+    const cliMigJson = join(cliMigDir, 'state.json');
+    const cliMigDb = join(cliMigDir, 'state.db');
+    const cliMigPayload = {
+      version: 1,
+      agents: {
+        'chief-of-staff': { name: 'chief-of-staff', conversationId: randomUUID(), agentType: 'chief-of-staff', status: 'online' },
+        'cli-worker': { name: 'cli-worker', conversationId: randomUUID(), agentType: 'worker', reportsTo: 'chief-of-staff', status: 'online' },
+      },
+      schedules: [
+        {
+          id: 'cli-sched-1',
+          name: 'CLI Migrated Job',
+          enabled: true,
+          triggerType: 'cron',
+          cron: '0 7 * * *',
+          timezone: 'UTC',
+          action: 'wake_agent',
+          targetAgent: 'cli-worker',
+          prompt: 'Run CLI check',
+          createdAt: Date.now() - 2000,
+        },
+      ],
+      notifications: [
+        {
+          id: randomUUID(),
+          kind: 'agent_message',
+          messageKind: 'report',
+          from: 'cli-worker',
+          to: 'chief-of-staff',
+          title: 'CLI Migrated Msg',
+          message: 'All good',
+          read: true,
+          createdAt: Date.now() - 1000,
+        },
+        {
+          id: randomUUID(),
+          kind: 'event',
+          topic: 'cli.test',
+          from: 'cli-worker',
+          to: 'all',
+          title: 'CLI Event',
+          message: 'Event ok',
+          read: true,
+          createdAt: Date.now() - 900,
+        },
+      ],
+      logs: ['2026-01-01T00:00:00.000Z cli log line'],
+    };
+    writeFileSync(cliMigJson, JSON.stringify(cliMigPayload, null, 2));
+
+    // --dry-run must report exact counts without touching disk
+    const dryOut = JSON.parse(
+      execFileSync(process.execPath, [MIGRATE_SCRIPT_MJS, '--data-dir', cliMigDir, '--dry-run'], { encoding: 'utf8' })
+    );
+    assert.equal(dryOut.ok, true);
+    assert.equal(dryOut.dryRun, true);
+    assert.deepEqual(dryOut.counts, { agents: 2, schedules: 1, notifications: 1, events: 1, totalNotifications: 2, logs: 1 });
+    assert.ok(!existsSync(cliMigDb), '--dry-run must not create state.db');
+    assert.ok(existsSync(cliMigJson), '--dry-run must not touch state.json');
+
+    // --keep-json migration preserves state.json and creates state.db with exact counts
+    const keepOut = JSON.parse(
+      execFileSync(process.execPath, [MIGRATE_SCRIPT_MJS, '--data-dir', cliMigDir, '--keep-json'], { encoding: 'utf8' })
+    );
+    assert.equal(keepOut.ok, true);
+    assert.equal(keepOut.keepJson, true);
+    assert.equal(keepOut.backupPath, null);
+    assert.ok(existsSync(cliMigDb), 'state.db must be created');
+    assert.ok(existsSync(cliMigJson), '--keep-json must preserve state.json');
+    const cliSnap = readStoreSnapshot(cliMigDir);
+    assert.equal(Object.keys(cliSnap.agents).length, 2);
+    assert.equal(cliSnap.schedules.length, 1);
+    assert.equal(cliSnap.notifications.length, 2);
+
+    // Without --force, re-running against existing state.db must fail cleanly (exit 1)
+    const noForceProc = spawn(process.execPath, [MIGRATE_SCRIPT_MJS, '--data-dir', cliMigDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let noForceErr = '';
+    noForceProc.stderr.on('data', (c) => { noForceErr += c.toString(); });
+    const noForceCode = await new Promise((r) => noForceProc.once('exit', r));
+    assert.equal(noForceCode, 1, 'Migration without --force when state.db exists must exit 1');
+    assert.match(noForceErr, /already exists/i);
+
+    // With --force, backs up prior state.db, re-imports, and renames state.json -> state.json.pre-sqlite.bak
+    const forceOut = JSON.parse(
+      execFileSync(process.execPath, [MIGRATE_SCRIPT_MJS, '--data-dir', cliMigDir, '--force'], { encoding: 'utf8' })
+    );
+    assert.equal(forceOut.ok, true);
+    assert.ok(forceOut.priorDbBackupPath && existsSync(forceOut.priorDbBackupPath), '--force must back up prior state.db');
+    assert.ok(forceOut.backupPath && existsSync(forceOut.backupPath), 'Default migration must back up state.json');
+    assert.ok(!existsSync(cliMigJson), 'Default migration must rename state.json');
+
+    // Live daemon guard: must refuse cleanly while a live Personal Hub daemon listens on hub.sock
+    const liveGuardDir = join(tmpDir, 'cli-live-guard');
+    mkdirSync(liveGuardDir, { recursive: true });
+    const liveGuardHub = createHub({ dataDir: liveGuardDir, adapter: createNoopAdapter() });
+    await liveGuardHub.startIpcServer();
+    try {
+      const altInput = join(liveGuardDir, 'incoming.json');
+      writeFileSync(altInput, JSON.stringify(cliMigPayload));
+      const liveRefuseProc = spawn(
+        process.execPath,
+        [MIGRATE_SCRIPT_MJS, '--data-dir', liveGuardDir, '--input', altInput, '--force'],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let liveRefuseErr = '';
+      liveRefuseProc.stderr.on('data', (c) => { liveRefuseErr += c.toString(); });
+      const liveRefuseCode = await new Promise((r) => liveRefuseProc.once('exit', r));
+      assert.equal(liveRefuseCode, 1, 'Migration CLI must refuse with exit 1 while live daemon is running');
+      assert.match(liveRefuseErr, /live Personal Hub daemon is running/i);
+    } finally {
+      liveGuardHub.stop({ flush: true });
+    }
+    console.log('[test-isolated] Standalone scripts/migrate-json-to-sqlite.mjs CLI verified (--help, --dry-run, --keep-json, --force, live-daemon guard).');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

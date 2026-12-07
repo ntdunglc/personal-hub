@@ -38,7 +38,8 @@ personal-hub/
 │       ├── skills -> ../../skills
 │       └── sidecars/hub/      # Thin SidecarApp wrapper serving ../../../../ui/ + /preload.js
 └── scripts/
-    └── test-isolated.mjs      # Zero-dependency isolated E2E, symlink, & portability test harness
+    ├── test-isolated.mjs          # Zero-dependency isolated E2E, symlink, & portability test harness
+    └── migrate-json-to-sqlite.mjs # Standalone CLI tool for legacy state.json -> state.db migration
 ```
 
 ## Key Features
@@ -86,6 +87,10 @@ npm start
 node core/daemon.mjs --adapter noop --http-port 3777 --data-dir ~/.personal-hub
 node core/daemon.mjs --help
 node mcp/server.mjs --help
+
+# Optional standalone migration CLI (legacy state.json -> state.db with --dry-run / --force / --keep-json):
+npm run migrate:sqlite -- --data-dir ~/.personal-hub --dry-run
+npm run migrate:sqlite -- --data-dir ~/.personal-hub
 ```
 
 > **Security note**: The HTTP dashboard binds to `127.0.0.1` by default and enforces localhost-only `Host`, same-origin `Origin`/`Referer`, and `Content-Type: application/json` checks on mutating requests.
@@ -246,7 +251,7 @@ When enabled in Antigravity (`customization://personal-hub`), the encapsulated p
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 19 JS/MJS files, `core/store.mjs` SQLite WAL persistence & legacy `state.json` atomic migration, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 20 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test

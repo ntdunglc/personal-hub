@@ -2,10 +2,10 @@
 // Requires Node.js >= 22.5.0 with built-in node:sqlite and provides one-time atomic
 // migration from legacy state.json -> state.db (preserving state.json.pre-sqlite.bak).
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const DEFAULT_RETENTION = {
   maxInbox: 2000,
@@ -63,6 +63,342 @@ function defaultNeedsUserReply(n) {
 function defaultIsProtectedInbox(n) {
   if (!n || n.kind !== 'user_notification') return false;
   return !n.read || (Array.isArray(n.items) && n.items.length > 0 && !n.userResponse);
+}
+
+function defaultIsQuietAgentMessage(n) {
+  return Boolean(
+    n &&
+    n.kind === 'agent_message' &&
+    (n.quiet === true || n.payload?.wake === false || (n.delivery?.skipped && /wake=false/i.test(String(n.delivery?.reason || ''))))
+  );
+}
+
+function resolveRetentionLimits(retention = {}) {
+  return {
+    maxInbox: Number(retention.maxInbox) > 0 ? Math.floor(Number(retention.maxInbox)) : DEFAULT_RETENTION.maxInbox,
+    maxOps: Number(retention.maxOps) > 0 ? Math.floor(Number(retention.maxOps)) : DEFAULT_RETENTION.maxOps,
+    maxEvents: Number(retention.maxEvents) > 0 ? Math.floor(Number(retention.maxEvents)) : DEFAULT_RETENTION.maxEvents,
+    maxLogs: Number(retention.maxLogs) > 0 ? Math.floor(Number(retention.maxLogs)) : DEFAULT_RETENTION.maxLogs,
+  };
+}
+
+function normalizeLegacyStateDefault(parsed, limits) {
+  const agents = {};
+  for (const [k, rawAgent] of Object.entries(parsed?.agents || {})) {
+    if (!rawAgent || typeof rawAgent !== 'object') continue;
+    const a = { ...rawAgent };
+    if (!a.name) a.name = k;
+    if (a.agentType === 'long-running' || a.agentType === 'long_running') {
+      a.agentType = 'lead';
+    }
+    agents[a.name] = a;
+  }
+  const notifications = (Array.isArray(parsed?.notifications) ? parsed.notifications : [])
+    .filter((n) => n && typeof n === 'object')
+    .map((n) => {
+      const next = { ...n };
+      if (defaultIsQuietAgentMessage(next)) {
+        next.read = true;
+        next.quiet = true;
+        if (next.agentUnread === undefined) next.agentUnread = true;
+      }
+      return next;
+    });
+  return {
+    version: 1,
+    agents,
+    schedules: Array.isArray(parsed?.schedules) ? parsed.schedules : [],
+    notifications,
+    logs: Array.isArray(parsed?.logs) ? parsed.logs.slice(0, limits.maxLogs) : [],
+  };
+}
+
+function prepareLegacyImportData(parsed, limits, normalizeLegacyState) {
+  const normalized =
+    typeof normalizeLegacyState === 'function'
+      ? normalizeLegacyState(parsed, limits)
+      : normalizeLegacyStateDefault(parsed, limits);
+
+  const agentsList = Object.values(normalized.agents || {}).filter((a) => a && a.name);
+  const schedulesList = (normalized.schedules || []).filter((s) => s && s.id);
+  const notifsList = (normalized.notifications || []).filter((n) => n && typeof n === 'object');
+  const seenNotifIds = new Set();
+  const dedupedNotifs = [];
+  let nonEventCount = 0;
+  let eventCount = 0;
+  for (const n of notifsList) {
+    const id = String(n.id || randomUUID()).trim();
+    if (seenNotifIds.has(id)) continue;
+    seenNotifIds.add(id);
+    const entry = { ...n, id };
+    dedupedNotifs.push(entry);
+    if (entry.kind === 'event') eventCount++;
+    else nonEventCount++;
+  }
+  const logsList = (normalized.logs || []).slice(0, limits.maxLogs);
+  return {
+    agentsList,
+    schedulesList,
+    dedupedNotifs,
+    logsList,
+    counts: {
+      agents: agentsList.length,
+      schedules: schedulesList.length,
+      notifications: nonEventCount,
+      events: eventCount,
+      totalNotifications: dedupedNotifs.length,
+      logs: logsList.length,
+    },
+  };
+}
+
+function importPreparedDataIntoDb(db, prepared, { computeNextRun, isNeedsUserReply = defaultNeedsUserReply, isProtectedInboxItem = defaultIsProtectedInbox } = {}) {
+  const stmtSetMeta = db.prepare(`
+    INSERT INTO meta (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `);
+  const stmtUpsertAgent = db.prepare(`
+    INSERT INTO agents (name, conversation_id, agent_type, reports_to, runtime, status, last_heartbeat_at, data_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      conversation_id = excluded.conversation_id,
+      agent_type = excluded.agent_type,
+      reports_to = excluded.reports_to,
+      runtime = excluded.runtime,
+      status = excluded.status,
+      last_heartbeat_at = excluded.last_heartbeat_at,
+      data_json = excluded.data_json
+  `);
+  const stmtUpsertSchedule = db.prepare(`
+    INSERT INTO schedules (id, enabled, trigger_type, target_agent, next_run_at, data_json)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      enabled = excluded.enabled,
+      trigger_type = excluded.trigger_type,
+      target_agent = excluded.target_agent,
+      next_run_at = excluded.next_run_at,
+      data_json = excluded.data_json
+  `);
+  const stmtUpsertNotification = db.prepare(`
+    INSERT INTO notifications (id, kind, message_kind, thread_id, from_agent, to_agent, read, needs_reply, created_at, data_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      kind = excluded.kind,
+      message_kind = excluded.message_kind,
+      thread_id = excluded.thread_id,
+      from_agent = excluded.from_agent,
+      to_agent = excluded.to_agent,
+      read = excluded.read,
+      needs_reply = excluded.needs_reply,
+      created_at = excluded.created_at,
+      data_json = excluded.data_json
+  `);
+  const stmtUpsertEvent = db.prepare(`
+    INSERT INTO events (id, topic, from_agent, created_at, data_json)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      topic = excluded.topic,
+      from_agent = excluded.from_agent,
+      created_at = excluded.created_at,
+      data_json = excluded.data_json
+  `);
+  const stmtInsertLog = db.prepare('INSERT INTO logs (created_at, line) VALUES (?, ?)');
+  const stmtCountAgents = db.prepare('SELECT COUNT(*) AS n FROM agents');
+  const stmtCountSchedules = db.prepare('SELECT COUNT(*) AS n FROM schedules');
+  const stmtCountNotifications = db.prepare('SELECT COUNT(*) AS n FROM notifications');
+  const stmtCountEvents = db.prepare('SELECT COUNT(*) AS n FROM events');
+  const stmtCountLogs = db.prepare('SELECT COUNT(*) AS n FROM logs');
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    stmtSetMeta.run('version', '1');
+    stmtSetMeta.run('schema_version', '1');
+    stmtSetMeta.run('migrated_from_json_at', String(Date.now()));
+    stmtSetMeta.run('initialized', '1');
+
+    for (const agent of prepared.agentsList) {
+      stmtUpsertAgent.run(
+        String(agent.name),
+        String(agent.conversationId || ''),
+        String(agent.agentType || 'lead'),
+        String(agent.reportsTo || ''),
+        String(agent.runtime || ''),
+        String(agent.status || 'online'),
+        Number(agent.lastHeartbeatAt || agent.registeredAt || 0),
+        JSON.stringify(agent),
+      );
+    }
+
+    for (const sched of prepared.schedulesList) {
+      const nextRun = typeof computeNextRun === 'function' ? computeNextRun(sched) : null;
+      stmtUpsertSchedule.run(
+        String(sched.id),
+        sched.enabled ? 1 : 0,
+        String(sched.triggerType || 'cron'),
+        String(sched.targetAgent || ''),
+        Number.isFinite(Number(nextRun)) ? Number(nextRun) : null,
+        JSON.stringify(sched),
+      );
+    }
+
+    for (const item of prepared.dedupedNotifs) {
+      const createdAt = Number(item.createdAt) || Date.now();
+      if (item.kind === 'event') {
+        stmtUpsertEvent.run(
+          String(item.id),
+          String(item.topic || 'event'),
+          String(item.from || 'personal-hub'),
+          createdAt,
+          JSON.stringify(item),
+        );
+      } else {
+        const needsReply =
+          isNeedsUserReply(item) ||
+          (item.kind === 'user_notification' &&
+            isProtectedInboxItem(item) &&
+            Array.isArray(item.items) &&
+            item.items.length > 0 &&
+            !item.userResponse);
+        stmtUpsertNotification.run(
+          String(item.id),
+          String(item.kind || 'user_notification'),
+          item.messageKind ? String(item.messageKind) : null,
+          item.threadId ? String(item.threadId) : '',
+          String(item.from || 'personal-hub'),
+          String(item.to || 'user'),
+          item.read ? 1 : 0,
+          needsReply ? 1 : 0,
+          createdAt,
+          JSON.stringify(item),
+        );
+      }
+    }
+
+    const baseTs = Date.now();
+    for (let i = prepared.logsList.length - 1; i >= 0; i--) {
+      stmtInsertLog.run(baseTs - i, String(prepared.logsList[i]));
+    }
+
+    const insertedAgents = Number(stmtCountAgents.get()?.n || 0);
+    const insertedSchedules = Number(stmtCountSchedules.get()?.n || 0);
+    const insertedNotifications = Number(stmtCountNotifications.get()?.n || 0);
+    const insertedEvents = Number(stmtCountEvents.get()?.n || 0);
+    const insertedLogs = Number(stmtCountLogs.get()?.n || 0);
+
+    if (
+      insertedAgents !== prepared.counts.agents ||
+      insertedSchedules !== prepared.counts.schedules ||
+      insertedNotifications !== prepared.counts.notifications ||
+      insertedEvents !== prepared.counts.events ||
+      insertedLogs !== prepared.counts.logs
+    ) {
+      throw new Error(
+        `Legacy state.json migration count mismatch (agents ${insertedAgents}/${prepared.counts.agents}, schedules ${insertedSchedules}/${prepared.counts.schedules}, notifications ${insertedNotifications}/${prepared.counts.notifications}, events ${insertedEvents}/${prepared.counts.events}, logs ${insertedLogs}/${prepared.counts.logs})`
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+function backupLegacyJsonFile(legacyJsonPath) {
+  const dir = dirname(legacyJsonPath);
+  const defaultBak = join(dir, 'state.json.pre-sqlite.bak');
+  const targetBak = existsSync(defaultBak)
+    ? join(dir, `state.json.pre-sqlite.${Date.now()}.bak`)
+    : defaultBak;
+  renameSync(legacyJsonPath, targetBak);
+  enforceFileMode(targetBak, 0o600);
+  return targetBak;
+}
+
+/** Standalone shared helper to migrate a legacy state.json file into a WAL SQLite state.db file. */
+export function migrateJsonToSqlite({
+  inputPath,
+  outputPath,
+  dryRun = false,
+  force = false,
+  keepJson = false,
+  retention = {},
+  normalizeLegacyState,
+  computeNextRun,
+  isNeedsUserReply = defaultNeedsUserReply,
+  isProtectedInboxItem = defaultIsProtectedInbox,
+} = {}) {
+  if (!inputPath) return { ok: false, error: 'inputPath is required' };
+  if (!outputPath) return { ok: false, error: 'outputPath is required' };
+  if (!existsSync(inputPath)) {
+    return { ok: false, error: `Input JSON file not found: ${inputPath}` };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(inputPath, 'utf8'));
+  } catch (err) {
+    return { ok: false, error: `Failed to parse JSON at ${inputPath}: ${err.message}` };
+  }
+
+  const limits = resolveRetentionLimits(retention);
+  const prepared = prepareLegacyImportData(parsed, limits, normalizeLegacyState);
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      inputPath,
+      outputPath,
+      targetExists: existsSync(outputPath),
+      counts: prepared.counts,
+    };
+  }
+
+  const DatabaseSync = loadDatabaseSync();
+  const outDir = dirname(outputPath);
+  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  try { chmodSync(outDir, 0o700); } catch {}
+
+  let priorDbBackupPath = null;
+  if (existsSync(outputPath)) {
+    if (!force) {
+      return {
+        ok: false,
+        error: `Target SQLite database already exists: ${outputPath} (pass --force to back up and re-import)`,
+      };
+    }
+    priorDbBackupPath = `${outputPath}.pre-migrate.${Date.now()}.bak`;
+    renameSync(outputPath, priorDbBackupPath);
+    enforceFileMode(priorDbBackupPath, 0o600);
+    rmSync(`${outputPath}-wal`, { force: true });
+    rmSync(`${outputPath}-shm`, { force: true });
+  }
+
+  const db = new DatabaseSync(outputPath);
+  try {
+    db.exec(SCHEMA_SQL);
+    importPreparedDataIntoDb(db, prepared, { computeNextRun, isNeedsUserReply, isProtectedInboxItem });
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
+  } finally {
+    try { db.close(); } catch {}
+  }
+  enforceDbPermissions(outputPath);
+
+  let backupPath = null;
+  if (!keepJson) {
+    backupPath = backupLegacyJsonFile(inputPath);
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    inputPath,
+    outputPath,
+    backupPath,
+    priorDbBackupPath,
+    keepJson: Boolean(keepJson),
+    counts: prepared.counts,
+  };
 }
 
 const SCHEMA_SQL = `
@@ -150,12 +486,7 @@ export function createStore({
   const DatabaseSync = loadDatabaseSync();
   const dbPath = join(dataDir, 'state.db');
   const legacyJsonPath = join(dataDir, 'state.json');
-  const limits = {
-    maxInbox: Number(retention.maxInbox) > 0 ? Math.floor(Number(retention.maxInbox)) : DEFAULT_RETENTION.maxInbox,
-    maxOps: Number(retention.maxOps) > 0 ? Math.floor(Number(retention.maxOps)) : DEFAULT_RETENTION.maxOps,
-    maxEvents: Number(retention.maxEvents) > 0 ? Math.floor(Number(retention.maxEvents)) : DEFAULT_RETENTION.maxEvents,
-    maxLogs: Number(retention.maxLogs) > 0 ? Math.floor(Number(retention.maxLogs)) : DEFAULT_RETENTION.maxLogs,
-  };
+  const limits = resolveRetentionLimits(retention);
 
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA_SQL);
@@ -389,71 +720,11 @@ export function createStore({
       } catch (err) {
         throw new Error(`Failed to parse legacy state.json at ${legacyJsonPath}: ${err.message}`);
       }
-      const normalized =
-        typeof normalizeLegacyState === 'function'
-          ? normalizeLegacyState(parsed, limits)
-          : {
-              version: 1,
-              agents: parsed?.agents || {},
-              schedules: Array.isArray(parsed?.schedules) ? parsed.schedules : [],
-              notifications: Array.isArray(parsed?.notifications) ? parsed.notifications : [],
-              logs: Array.isArray(parsed?.logs) ? parsed.logs : [],
-            };
+      const prepared = prepareLegacyImportData(parsed, limits, normalizeLegacyState);
+      importPreparedDataIntoDb(db, prepared, { computeNextRun, isNeedsUserReply, isProtectedInboxItem });
 
-      const agentsList = Object.values(normalized.agents || {}).filter((a) => a && a.name);
-      const schedulesList = (normalized.schedules || []).filter((s) => s && s.id);
-      const notifsList = (normalized.notifications || []).filter((n) => n && typeof n === 'object');
-      const seenNotifIds = new Set();
-      const dedupedNotifs = [];
-      for (const n of notifsList) {
-        const id = String(n.id || randomUUID()).trim();
-        if (seenNotifIds.has(id)) continue;
-        seenNotifIds.add(id);
-        dedupedNotifs.push({ ...n, id });
-      }
-      const logsList = (normalized.logs || []).slice(0, limits.maxLogs);
-
-      runInTransaction(() => {
-        stmtSetMeta.run('version', '1');
-        stmtSetMeta.run('schema_version', '1');
-        stmtSetMeta.run('migrated_from_json_at', String(Date.now()));
-        stmtSetMeta.run('initialized', '1');
-
-        for (const a of agentsList) writeAgentRow(a);
-        for (const s of schedulesList) writeScheduleRow(s);
-        for (const n of dedupedNotifs) writeNotificationOrEventRow(n);
-
-        const baseTs = Date.now();
-        // Insert oldest first so ORDER BY id DESC returns newest first
-        for (let i = logsList.length - 1; i >= 0; i--) {
-          stmtInsertLog.run(baseTs - i, String(logsList[i]));
-        }
-
-        const insertedAgents = Number(stmtCountAgents.get()?.n || 0);
-        const insertedSchedules = Number(stmtCountSchedules.get()?.n || 0);
-        const insertedNotifs = Number(stmtCountNotifications.get()?.n || 0) + Number(stmtCountEvents.get()?.n || 0);
-        const insertedLogs = Number(stmtCountLogs.get()?.n || 0);
-
-        if (
-          insertedAgents !== agentsList.length ||
-          insertedSchedules !== schedulesList.length ||
-          insertedNotifs !== dedupedNotifs.length ||
-          insertedLogs !== logsList.length
-        ) {
-          throw new Error(
-            `Legacy state.json migration count mismatch (agents ${insertedAgents}/${agentsList.length}, schedules ${insertedSchedules}/${schedulesList.length}, notifications ${insertedNotifs}/${dedupedNotifs.length}, logs ${insertedLogs}/${logsList.length})`
-          );
-        }
-      });
-
-      const defaultBak = join(dataDir, 'state.json.pre-sqlite.bak');
-      const targetBak = existsSync(defaultBak)
-        ? join(dataDir, `state.json.pre-sqlite.${Date.now()}.bak`)
-        : defaultBak;
-      renameSync(legacyJsonPath, targetBak);
-      enforceFileMode(targetBak, 0o600);
+      backupPath = backupLegacyJsonFile(legacyJsonPath);
       migratedFromJson = true;
-      backupPath = targetBak;
 
       try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
       enforceDbPermissions(dbPath);
