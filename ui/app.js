@@ -706,6 +706,7 @@ function renderSchedules() {
           ${isWatcher && s.minIntervalSeconds ? `<span class="badge">cooldown:${esc(String(s.minIntervalSeconds))}s</span>` : ''}
           ${isWatcher && w?.suppressedCount ? `<span class="badge">suppressed:${esc(String(w.suppressedCount))}</span>` : ''}
           ${s.nextRunAt ? `<span class="badge accent">Next: ${esc(fmtTime(s.nextRunAt))}</span>` : ''}
+          ${s.expiresAt ? `<span class="badge warn">Expires: ${esc(fmtTime(s.expiresAt))}</span>` : ''}
           <span class="badge">${isWatcher ? 'Events' : 'Runs'}: ${s.runCount || 0}${s.maxRuns ? '/' + s.maxRuns : ''}</span>
           ${s.targetAgent ? `<span class="badge ok">→ @${esc(s.targetAgent)}</span>` : ''}
           ${s.conversationId ? `<span class="badge mono">conv: ${esc(s.conversationId.slice(0, 8))}…</span>` : ''}

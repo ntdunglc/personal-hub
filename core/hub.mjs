@@ -365,13 +365,19 @@ export function createHub({
   function computeNextScheduleRun(s) {
     if (!s || !s.enabled) return null;
     if (s.maxRuns && s.runCount >= s.maxRuns) return null;
+    const expiresMs = s.expiresAt ? Date.parse(s.expiresAt) : NaN;
+    if (!Number.isNaN(expiresMs) && Date.now() >= expiresMs) return null;
     try {
       if (s.triggerType === 'once') {
         const ts = Date.parse(s.runAt);
-        return Number.isNaN(ts) ? null : ts;
+        if (Number.isNaN(ts)) return null;
+        if (!Number.isNaN(expiresMs) && ts >= expiresMs) return null;
+        return ts;
       }
       if (s.triggerType === 'cron') {
-        return computeNextCronRun(s.cron, s.timezone || DEFAULT_TZ, Date.now());
+        const nextTs = computeNextCronRun(s.cron, s.timezone || DEFAULT_TZ, Date.now());
+        if (nextTs !== null && !Number.isNaN(expiresMs) && nextTs >= expiresMs) return null;
+        return nextTs;
       }
     } catch {
       return null;
@@ -640,7 +646,85 @@ export function createHub({
     store.deleteSchedule(schedId);
   }
 
+  function isScheduleExpired(s, nowMs = Date.now()) {
+    if (!s || !s.expiresAt) return false;
+    const expiresMs = Date.parse(s.expiresAt);
+    return !Number.isNaN(expiresMs) && nowMs >= expiresMs;
+  }
+
+  function expireSchedule(s, { reason = 'tick' } = {}) {
+    if (!s) return;
+    if (s.triggerType === 'watcher') {
+      watcherManager.stop(s.id, { remove: true }).catch(() => {});
+    }
+    removeScheduleFromState(s.id);
+    pushNotification({
+      kind: 'event',
+      topic: 'schedule.expired',
+      from: `schedule:${s.name}`,
+      to: s.targetAgent || 'user',
+      title: `Schedule expired: ${s.name}`,
+      subtitle: `${s.triggerType} · expiresAt ${s.expiresAt} (${Number(s.runCount) || 0} run(s))`,
+      message: `Schedule "${s.name}" (${s.id}) reached expiresAt (${s.expiresAt}) and was automatically deleted.`,
+      payload: {
+        scheduleId: s.id,
+        name: s.name,
+        triggerType: s.triggerType,
+        targetAgent: s.targetAgent || '',
+        expiresAt: s.expiresAt,
+        runCount: Number(s.runCount) || 0,
+      },
+      read: true,
+    });
+    addLog(`Schedule "${s.name}" reached expiresAt (${s.expiresAt}) and auto-deleted (${reason}).`);
+  }
+
+  async function cleanupSchedulesForAgent(agent, { from = 'personal-hub' } = {}) {
+    if (!agent) return [];
+    const agentSlug = slugify(agent.name);
+    const agentConvId = String(agent.conversationId || '').trim();
+    const matched = state.schedules.filter((s) => {
+      if (!s) return false;
+      const matchesName = Boolean(agentSlug && s.targetAgent && slugify(s.targetAgent) === agentSlug);
+      const matchesConv = Boolean(agentConvId && s.conversationId && s.conversationId === agentConvId);
+      return matchesName || matchesConv;
+    });
+    if (!matched.length) return [];
+    const removedSchedules = [];
+    for (const s of matched) {
+      if (s.triggerType === 'watcher') {
+        await watcherManager.stop(s.id, { remove: true }).catch(() => {});
+      }
+      removeScheduleFromState(s.id);
+      removedSchedules.push({ id: s.id, name: s.name, triggerType: s.triggerType });
+    }
+    pushNotification({
+      kind: 'event',
+      topic: 'agent.unregistered',
+      from,
+      to: agent.name,
+      title: `Unregistered @${agent.name} (${removedSchedules.length} schedule(s) removed)`,
+      subtitle: `Cascade-cleaned: ${removedSchedules.map((r) => r.name).join(', ')}`,
+      message: `Agent @${agent.name} was unregistered and ${removedSchedules.length} linked schedule(s) were automatically removed.`,
+      payload: {
+        agent: agent.name,
+        conversationId: agentConvId,
+        removedSchedules,
+      },
+      read: true,
+    });
+    addLog(
+      `Cascade-removed ${removedSchedules.length} schedule(s) for unregistered agent "${agent.name}": ${removedSchedules.map((r) => r.id).join(', ')}`
+    );
+    return removedSchedules;
+  }
+
   function pruneCompletedOnceSchedulesOnStartup() {
+    const nowMs = Date.now();
+    const expired = state.schedules.filter((s) => isScheduleExpired(s, nowMs));
+    for (const s of expired) {
+      expireSchedule(s, { reason: 'startup' });
+    }
     const toRemove = state.schedules.filter(
       (s) =>
         s &&
@@ -651,12 +735,13 @@ export function createHub({
         Boolean(s.maxRuns) &&
         (Number(s.runCount) || 0) >= Number(s.maxRuns)
     );
-    if (!toRemove.length) return 0;
     for (const s of toRemove) {
       removeScheduleFromState(s.id);
     }
-    addLog(`Auto-pruned ${toRemove.length} completed one-time schedule(s) on startup`);
-    return toRemove.length;
+    if (toRemove.length > 0) {
+      addLog(`Auto-pruned ${toRemove.length} completed one-time schedule(s) on startup`);
+    }
+    return toRemove.length + expired.length;
   }
 
   pruneCompletedOnceSchedulesOnStartup();
@@ -1810,9 +1895,13 @@ export function createHub({
       const now = new Date();
       const nowMs = now.getTime();
       const dueTasks = [];
-      for (const s of state.schedules) {
-        if (!s.enabled) continue;
+      for (const s of [...state.schedules]) {
         if (runningSchedules.has(s.id)) continue;
+        if (isScheduleExpired(s, nowMs)) {
+          expireSchedule(s, { reason: 'tick' });
+          continue;
+        }
+        if (!s.enabled) continue;
         if (s.maxRuns && s.runCount >= s.maxRuns) {
           s.enabled = false;
           store.upsertSchedule(s, null);
@@ -2458,9 +2547,14 @@ export function createHub({
 
       const res = await chosenAdapter.archiveSession(sessionId, { archived });
       let unregistered = '';
+      let removedSchedules = [];
       if (res?.ok && unregister && agentName && state.agents[agentName]) {
+        const unregAgent = state.agents[agentName];
         delete state.agents[agentName];
         unregistered = agentName;
+        if (parseBool(params.cleanupSchedules, true)) {
+          removedSchedules = await cleanupSchedulesForAgent(unregAgent, { from });
+        }
       }
 
       const verb = archived ? 'Archived' : 'Unarchived';
@@ -2501,7 +2595,7 @@ export function createHub({
         adapter: chosenAdapter.name,
         runtime: chosenAdapter.name,
         ...(agentName ? { agent: agentName } : {}),
-        ...(unregistered ? { unregistered } : {}),
+        ...(unregistered ? { unregistered, removedSchedules } : {}),
         ...(res?.noop ? { noop: true } : {}),
         ...(res?.unsupported ? { unsupported: true } : {}),
         ...(res?.error ? { error: res.error } : {}),
@@ -2584,9 +2678,13 @@ export function createHub({
       if (!found || found.unregistered) return { ok: false, error: `Agent "${target}" not found` };
       const sessionId = String(found.conversationId || '').trim();
       const agentRuntime = found.runtime || '';
+      const cleanupSchedules = parseBool(params.cleanupSchedules, true);
       delete state.agents[found.name];
       store.deleteAgent(found.name);
       addLog(`Agent unregistered: "${found.name}"`);
+      const removedSchedules = cleanupSchedules
+        ? await cleanupSchedulesForAgent(found, { from: params.from || 'personal-hub' })
+        : [];
 
       if (parseBool(params.archive, false) && sessionId) {
         const archRes = await ops.archiveSession({
@@ -2600,12 +2698,13 @@ export function createHub({
           ok: true,
           removed: found.name,
           sessionId,
+          removedSchedules,
           archived: Boolean(archRes.ok),
           archiveResult: archRes,
           ...(archRes.ok ? {} : { archiveError: archRes.error }),
         };
       }
-      return { ok: true, removed: found.name };
+      return { ok: true, removed: found.name, removedSchedules };
     },
 
     discoverAgents(params = {}) {
@@ -3172,8 +3271,9 @@ export function createHub({
         if (d) deliveries.push(d);
       }
 
+      const eventNowMs = Date.now();
       const eventSchedules = state.schedules.filter(
-        (s) => s.enabled && s.triggerType === 'event' && matchTopic(s.eventTopic, topic)
+        (s) => s.enabled && s.triggerType === 'event' && !isScheduleExpired(s, eventNowMs) && matchTopic(s.eventTopic, topic)
       );
       const schedDeliveries = await runWithConcurrency(eventSchedules, BOUNDED_CONCURRENCY, async (sched) => {
         const res = await executeSchedule(sched, {
@@ -3302,6 +3402,16 @@ export function createHub({
         return { ok: false, error: 'wake_agent requires targetAgent (registered agent name) or conversationId/sessionId' };
       }
 
+      let expiresAt = '';
+      const rawExpires = params.expiresAt !== undefined ? params.expiresAt : params.endAt;
+      if (rawExpires !== undefined && rawExpires !== null && String(rawExpires).trim() !== '') {
+        const expTs = Date.parse(String(rawExpires).trim());
+        if (Number.isNaN(expTs)) {
+          return { ok: false, statusCode: 400, error: `Invalid ISO timestamp for expiresAt: "${rawExpires}"` };
+        }
+        expiresAt = new Date(expTs).toISOString();
+      }
+
       const sched = {
         id: params.id ? slugify(params.id) : `${slugify(name)}-${randomUUID().slice(0, 6)}`,
         name,
@@ -3310,6 +3420,7 @@ export function createHub({
         cron,
         timezone: timezoneValue,
         runAt,
+        ...(expiresAt ? { expiresAt } : {}),
         eventTopic,
         ...(triggerType === 'watcher'
           ? {

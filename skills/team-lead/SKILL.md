@@ -129,6 +129,7 @@ When scheduling recurring, delayed, or event-driven wakes for this session:
   - `conversationId: "<your-session-id>"` (or `sessionId`)
   - `fallbackNewConversation: false`
 - Keep `catchUp: true` (the default) unless missed windows should be skipped.
+- For finite-event recurring schedules (e.g. a tournament, sprint, or bounded campaign), set `expiresAt` (ISO 8601 timestamp) on `hub_schedule_create` so the schedule auto-deletes cleanly with a `schedule.expired` Inbox event when the event window ends.
 - Follow any host-specific scheduling or UI rules configured by your host runtime.
 
 ---
@@ -171,5 +172,5 @@ Reporting norms:
 
 - **Proactive self-rotation**: When a session grows long (~40–50 turns or noticeable context bloat), flush `homeDir`, record the rotation timestamp and reason in `state.json` / `notes.md`, and run `/handoff` (`../handoff/SKILL.md`) for a 3-phase confirmed takeover (`hub_handoff_agent` preserves the linked `handoffHistory` chain for `kind: "query"` lookups).
 - Clean up large temporary files once deliverables are verified, and keep `homeDir` free of data/outputs (store actual deliverables in workspace project paths).
-- If a domain is permanently retired, set `status: "offline"` (or call `hub_unregister_agent`) and disable obsolete schedules via `hub_schedule_manage`.
+- **Finite-event retirement**: When a bounded event or temporary domain finishes, **delete** its recurring schedules via `hub_schedule_manage({ op: "delete" })` (do not merely pause them), flush final notes to `homeDir`, and send `[ready-to-retire]` to `chief-of-staff` (`kind: "report"`) so `chief-of-staff` can cleanly retire both the agent and any remaining linked schedules via `hub_unregister_agent({ name, archive: true })`.
 - Verify changes before reporting: confirm generated files exist, scripts exit cleanly, and Personal Hub reflects your updated heartbeat.

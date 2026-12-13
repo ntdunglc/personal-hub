@@ -299,6 +299,10 @@ try {
   assert.ok(handoffSchema?.properties?.newSessionId, 'hub_handoff_agent schema must expose newSessionId alias');
   const unregSchema = tools.find((t) => t.name === 'hub_unregister_agent')?.inputSchema;
   assert.ok(unregSchema?.properties?.archive, 'hub_unregister_agent schema must expose optional archive boolean');
+  assert.ok(unregSchema?.properties?.cleanupSchedules, 'hub_unregister_agent schema must expose optional cleanupSchedules boolean');
+  const schedCreateSchema = tools.find((t) => t.name === 'hub_schedule_create')?.inputSchema;
+  assert.ok(schedCreateSchema?.properties?.deleteOnComplete, 'hub_schedule_create schema must expose deleteOnComplete');
+  assert.ok(schedCreateSchema?.properties?.expiresAt, 'hub_schedule_create schema must expose expiresAt');
   const archiveSchema = tools.find((t) => t.name === 'hub_archive_session')?.inputSchema;
   assert.ok(archiveSchema?.properties?.target && archiveSchema?.properties?.archived && archiveSchema?.properties?.unregister, 'hub_archive_session schema must exist');
   const renameSchema = tools.find((t) => t.name === 'hub_rename_session')?.inputSchema;
@@ -1172,7 +1176,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=36') && uiHtml.includes('/app.js?v=36'));
+      assert.ok(uiHtml.includes('/styles.css?v=37') && uiHtml.includes('/app.js?v=37'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -4787,7 +4791,7 @@ if (op === 'spawn') {
       assert.match(appJsSrc, /addEventListener\(['"]visibilitychange['"]/, 'ui/app.js must pause/resume polling on visibilitychange');
       assert.match(appJsSrc, /document\.hidden/, 'ui/app.js must check document.hidden to pause polling');
       assert.match(appJsSrc, /clearInterval\(/, 'ui/app.js must clear poll interval when hidden');
-      assert.match(indexHtmlSrc, /\/app\.js\?v=36/, 'ui/index.html must bump app.js cache-bust version');
+      assert.match(indexHtmlSrc, /\/app\.js\?v=37/, 'ui/index.html must bump app.js cache-bust version');
       const stylesCssSrc = readFileSync(join(ROOT, 'ui', 'styles.css'), 'utf8');
       assert.match(stylesCssSrc, /\.card-row > :first-child\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-inline-size:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/, 'card-row left column must shrink and wrap long paths');
       assert.match(stylesCssSrc, /\.card-row > \.badge\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?white-space:\s*nowrap;[\s\S]*?width:\s*max-content;/, 'card-row status pill must never shrink or overflow its border');
@@ -5049,6 +5053,256 @@ if (op === 'spawn') {
       try { hubOnce.stop({ flush: false }); } catch {}
       if (prevRetryEnv === undefined) delete process.env.PERSONAL_HUB_RETRY_DELAYS_MS;
       else process.env.PERSONAL_HUB_RETRY_DELAYS_MS = prevRetryEnv;
+    }
+  }
+
+  // 24. Cascade schedule cleanup on unregisterAgent & optional expiresAt/endAt for finite-event recurring schedules
+  {
+    const dirHygiene = join(tmpDir, 'audit-lifecycle-hygiene');
+    mkdirSync(dirHygiene, { recursive: true });
+
+    // Seed an already-expired cron in SQLite to verify startup expiry auto-deletion
+    const hygieneSeedStore = createStore({ dataDir: dirHygiene });
+    const nowMs = Date.now();
+    hygieneSeedStore.syncSchedulesBatch([
+      {
+        id: 'startup-expired-cron',
+        name: 'Startup Expired Tournament Cron',
+        enabled: true,
+        triggerType: 'cron',
+        cron: '* * * * *',
+        timezone: 'UTC',
+        runAt: '',
+        expiresAt: new Date(nowMs - 60000).toISOString(),
+        eventTopic: '',
+        action: 'wake_agent',
+        targetAgent: 'staying-lead',
+        conversationId: randomUUID(),
+        fallbackNewConversation: false,
+        model: '',
+        title: 'Expired Tournament',
+        prompt: 'Should expire on boot.',
+        sound: 'Glass',
+        maxRuns: null,
+        deleteOnComplete: false,
+        runCount: 4,
+        catchUp: true,
+        retryCount: 0,
+        nextRetryAt: null,
+        lastRunAt: nowMs - 120000,
+        lastBucket: null,
+        lastStatus: 'ok',
+        lastError: null,
+        createdAt: nowMs - 3600000,
+      },
+    ]);
+    hygieneSeedStore.close({ checkpoint: true });
+
+    const sentHygiene = [];
+    const hygieneAdapter = {
+      name: 'mock-hygiene',
+      async sendMessage(cid, body) {
+        sentHygiene.push({ cid, body });
+        return { ok: true, adapter: 'mock-hygiene' };
+      },
+      async spawnSession() {
+        return { ok: true, sessionId: randomUUID(), conversationId: randomUUID() };
+      },
+      async archiveSession(sid, { archived = true } = {}) {
+        return { ok: true, adapter: 'mock-hygiene', sessionId: sid, archived };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    };
+
+    const hubHygiene = createHub({ dataDir: dirHygiene, adapter: hygieneAdapter });
+    try {
+      // 24a. Startup expiry pruned startup-expired-cron and emitted schedule.expired Inbox event
+      assert.ok(
+        !hubHygiene.ops.listSchedules().schedules.some((s) => s.id === 'startup-expired-cron'),
+        'Startup must auto-delete recurring schedule past expiresAt'
+      );
+      assert.ok(
+        hubHygiene.ops.inbox({ kind: 'event', limit: 20 }).items.some(
+          (n) => n.topic === 'schedule.expired' && n.payload?.scheduleId === 'startup-expired-cron'
+        ),
+        'Startup schedule expiry must emit schedule.expired Inbox event'
+      );
+
+      // 24b. Cascade cleanup on unregisterAgent (active cron, paused cron, conversationId-matched once; unrelated preserved)
+      const retiringConv = randomUUID();
+      const stayingConv = randomUUID();
+      hubHygiene.ops.registerAgent({ name: 'retiring-lead', conversationId: retiringConv, agentType: 'lead', status: 'online' });
+      hubHygiene.ops.registerAgent({ name: 'staying-lead', conversationId: stayingConv, agentType: 'lead', status: 'online' });
+
+      const sActiveCron = hubHygiene.ops.createSchedule({
+        name: 'Retiring Active Cron',
+        triggerType: 'cron',
+        cron: '0 9 * * *',
+        action: 'wake_agent',
+        targetAgent: 'retiring-lead',
+        fallbackNewConversation: false,
+        prompt: 'Active daily check.',
+      });
+      const sPausedCron = hubHygiene.ops.createSchedule({
+        name: 'Retiring Paused Cron',
+        triggerType: 'cron',
+        cron: '0 10 * * *',
+        enabled: false,
+        action: 'wake_agent',
+        targetAgent: 'retiring-lead',
+        fallbackNewConversation: false,
+        prompt: 'Paused daily check.',
+      });
+      const sByConv = hubHygiene.ops.createSchedule({
+        name: 'Retiring Conv Once',
+        triggerType: 'once',
+        runAt: new Date(Date.now() + 3600000).toISOString(),
+        action: 'wake_agent',
+        conversationId: retiringConv,
+        fallbackNewConversation: false,
+        prompt: 'Matched by conversationId only.',
+      });
+      const sStaying = hubHygiene.ops.createSchedule({
+        name: 'Staying Lead Cron',
+        triggerType: 'cron',
+        cron: '0 11 * * *',
+        action: 'wake_agent',
+        targetAgent: 'staying-lead',
+        fallbackNewConversation: false,
+        prompt: 'Must remain untouched.',
+      });
+
+      const unregRes = await hubHygiene.ops.unregisterAgent({ name: 'retiring-lead', archive: true });
+      assert.equal(unregRes.ok, true);
+      assert.equal(unregRes.archived, true);
+      assert.equal(unregRes.removedSchedules.length, 3, 'unregisterAgent must cascade-delete all 3 linked schedules (active, paused, convId-matched)');
+      const removedIds = unregRes.removedSchedules.map((r) => r.id).sort();
+      assert.deepEqual(
+        removedIds,
+        [sActiveCron.schedule.id, sPausedCron.schedule.id, sByConv.schedule.id].sort()
+      );
+      const remainingIds = hubHygiene.ops.listSchedules().schedules.map((s) => s.id);
+      assert.ok(remainingIds.includes(sStaying.schedule.id), 'Unrelated agent schedule must remain intact');
+      assert.ok(!remainingIds.includes(sActiveCron.schedule.id));
+      assert.ok(!remainingIds.includes(sPausedCron.schedule.id));
+      assert.ok(!remainingIds.includes(sByConv.schedule.id));
+      assert.ok(
+        hubHygiene.ops.inbox({ kind: 'event', limit: 20 }).items.some(
+          (n) => n.topic === 'agent.unregistered' && n.payload?.agent === 'retiring-lead' && n.payload?.removedSchedules?.length === 3
+        ),
+        'Cascade cleanup must log agent.unregistered Inbox audit event'
+      );
+
+      // 24c. Opt-out cleanupSchedules: false preserves linked schedules
+      const keepConv = randomUUID();
+      hubHygiene.ops.registerAgent({ name: 'keep-sched-agent', conversationId: keepConv, agentType: 'worker', status: 'online' });
+      const sOptOut = hubHygiene.ops.createSchedule({
+        name: 'Preserved Cron On Unregister',
+        triggerType: 'cron',
+        cron: '0 12 * * *',
+        action: 'wake_agent',
+        targetAgent: 'keep-sched-agent',
+        fallbackNewConversation: false,
+        prompt: 'Keep me.',
+      });
+      const unregOptOut = await hubHygiene.ops.unregisterAgent({ name: 'keep-sched-agent', cleanupSchedules: false });
+      assert.equal(unregOptOut.ok, true);
+      assert.deepEqual(unregOptOut.removedSchedules, []);
+      assert.ok(
+        hubHygiene.ops.listSchedules().schedules.some((s) => s.id === sOptOut.schedule.id),
+        'cleanupSchedules: false must keep linked schedules'
+      );
+
+      // 24d. archiveSession({ unregister: true }) also cascade-cleans linked schedules
+      const archConv = randomUUID();
+      hubHygiene.ops.registerAgent({ name: 'arch-cascade-agent', conversationId: archConv, agentType: 'worker', status: 'online' });
+      const sArchCron = hubHygiene.ops.createSchedule({
+        name: 'Archive Cascade Cron',
+        triggerType: 'cron',
+        cron: '0 13 * * *',
+        action: 'wake_agent',
+        targetAgent: 'arch-cascade-agent',
+        fallbackNewConversation: false,
+        prompt: 'Delete on archive+unregister.',
+      });
+      const archCascadeRes = await hubHygiene.ops.archiveSession({ target: 'arch-cascade-agent', archived: true, unregister: true });
+      assert.equal(archCascadeRes.ok, true);
+      assert.equal(archCascadeRes.unregistered, 'arch-cascade-agent');
+      assert.equal(archCascadeRes.removedSchedules.length, 1);
+      assert.equal(archCascadeRes.removedSchedules[0].id, sArchCron.schedule.id);
+      assert.ok(!hubHygiene.ops.listSchedules().schedules.some((s) => s.id === sArchCron.schedule.id));
+
+      // 24e. expiresAt validation + tick auto-expiry without firing (including endAt alias & paused expired cron)
+      const badExp = hubHygiene.ops.createSchedule({
+        name: 'Bad ExpiresAt',
+        triggerType: 'cron',
+        cron: '* * * * *',
+        expiresAt: 'not-a-date',
+        action: 'wake_agent',
+        targetAgent: 'staying-lead',
+        prompt: 'Should fail validation.',
+      });
+      assert.equal(badExp.ok, false);
+      assert.equal(badExp.statusCode, 400);
+
+      const futureExp = hubHygiene.ops.createSchedule({
+        name: 'Future Finite Cron',
+        triggerType: 'cron',
+        cron: '* * * * *',
+        expiresAt: new Date(Date.now() + 3600000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'staying-lead',
+        fallbackNewConversation: false,
+        prompt: 'Still active before expiry.',
+      });
+      assert.equal(futureExp.ok, true);
+      assert.ok(futureExp.schedule.expiresAt && futureExp.schedule.nextRunAt, 'Future expiresAt cron must expose expiresAt and nextRunAt');
+
+      const sentBeforeTick = sentHygiene.length;
+      const pastExp = hubHygiene.ops.createSchedule({
+        name: 'Past Finite Cron',
+        triggerType: 'cron',
+        cron: '* * * * *',
+        endAt: new Date(Date.now() - 1000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'staying-lead',
+        fallbackNewConversation: false,
+        prompt: 'EXPIRED_MUST_NOT_FIRE',
+      });
+      assert.equal(pastExp.ok, true);
+      assert.equal(pastExp.schedule.nextRunAt, null, 'Expired schedule must report nextRunAt=null');
+
+      const pausedPastExp = hubHygiene.ops.createSchedule({
+        name: 'Paused Expired Cron',
+        triggerType: 'cron',
+        cron: '0 9 * * *',
+        enabled: false,
+        expiresAt: new Date(Date.now() - 1000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'staying-lead',
+        fallbackNewConversation: false,
+        prompt: 'Paused expired cron must still auto-delete.',
+      });
+      assert.equal(pausedPastExp.ok, true);
+
+      await hubHygiene.schedulerTick();
+      const postTickIds = hubHygiene.ops.listSchedules().schedules.map((s) => s.id);
+      assert.ok(!postTickIds.includes(pastExp.schedule.id), 'Expired cron must auto-delete on schedulerTick');
+      assert.ok(!postTickIds.includes(pausedPastExp.schedule.id), 'Paused expired cron must auto-delete on schedulerTick');
+      assert.ok(postTickIds.includes(futureExp.schedule.id), 'Unexpired cron must remain active');
+      assert.ok(
+        !sentHygiene.slice(sentBeforeTick).some((m) => m.body.includes('EXPIRED_MUST_NOT_FIRE')),
+        'Expired cron must NOT execute after expiresAt'
+      );
+      const expiredEvents = hubHygiene.ops.inbox({ kind: 'event', limit: 20 }).items.filter((n) => n.topic === 'schedule.expired');
+      assert.ok(expiredEvents.some((n) => n.payload?.scheduleId === pastExp.schedule.id), 'Tick expiry must emit schedule.expired Inbox event');
+      assert.ok(expiredEvents.some((n) => n.payload?.scheduleId === pausedPastExp.schedule.id), 'Paused tick expiry must emit schedule.expired Inbox event');
+
+      console.log('[test-isolated] Cascade schedule cleanup on unregisterAgent/archiveSession & expiresAt/endAt auto-expiry verified.');
+    } finally {
+      try { hubHygiene.stop({ flush: false }); } catch {}
     }
   }
 

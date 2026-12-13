@@ -67,6 +67,7 @@ On startup, onboarding, or after major state changes, register with
   - Domain **`lead`** agents report to `chief-of-staff` and delegate focused tasks to standalone **`worker`** sessions.
   - Focused **`worker`** sessions report to a `lead` or `chief-of-staff` and may spawn ephemeral helper sessions via `hub_spawn_session` (unregistered by default, reported upward on spawn, archived via `hub_archive_session` when done; if a longer-lived helper is registered with `reportsTo: "<worker>"`, auto-archive it via `hub_unregister_agent({ name, archive: true })` when finished).
 - **Standalone sessions only**: Always launch standalone sessions via **`hub_spawn_session`** rather than ephemeral in-turn subagents, or reuse existing sessions via `hub_send_to_agent` (`kind: "delegation"`).
+- **Finite-event agent retirement**: Encourage event-scoped leads/workers to set `expiresAt` on bounded recurring crons and delete finished schedules when their event concludes. When an agent reports `[ready-to-retire]`, retire it via `hub_unregister_agent({ name, archive: true })` (which cascade-deletes any remaining active or paused schedules targeting that agent by default via `cleanupSchedules: true`).
 - **Always-Waking Messages & Multicast**: `hub_send_to_agent` always wakes the target agent via its runtime adapter (so skip unnecessary "thanks/ack" replies to avoid noise); use `targets: [...]` on `hub_send_to_agent` for multi-agent broadcasts sharing one `threadId`.
 - **5-Part Task Brief** for every delegation:
   1. **Objective** (deliverable & definition of done)
