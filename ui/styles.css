@@ -439,15 +439,28 @@ body {
   gap: 0.5rem;
   min-inline-size: 0;
 }
-.card-row > * { min-inline-size: 0; }
+.card-row > :first-child {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.card-row > .badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  width: max-content;
+}
 .card-title { margin: 0; font-size: 0.92rem; font-weight: 700; overflow-wrap: anywhere; color: var(--hub-text); }
-.muted { color: var(--hub-muted-fg); font-size: 0.76rem; margin: 0; }
+.muted { color: var(--hub-muted-fg); font-size: 0.76rem; margin: 0; overflow-wrap: anywhere; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem; }
 
 .badge-row { display: flex; flex-wrap: wrap; flex-wrap: balance; gap: 0.35rem; }
 .badge {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  width: max-content;
+  max-inline-size: 100%;
   gap: 0.25rem;
   padding: 0.14rem 0.48rem;
   border-radius: 999px;
