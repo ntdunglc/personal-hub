@@ -15,8 +15,8 @@ node scripts/test-isolated.mjs
 ```
 
 What `scripts/test-isolated.mjs` verifies:
-- **Syntax**: `node --check` across all 22 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
-- **All 16 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_rename_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, `hub_inbox`, and `hub_memory_search` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
+- **Syntax**: `node --check` across all 23 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **All 17 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_rename_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, `hub_inbox`, `hub_memory_search`, and `hub_peers` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
 - **Registry, Lineage & Security**: Team depth validation (`chief-of-staff` → `lead` → `worker` → `helper-worker`, max depth `4` + cycle checks), always-waking `hub_send_to_agent` & multicast `targets`, multi-runtime adapter routing (`PERSONAL_HUB_RUNTIME_<NAME>_*` + `availableRuntimes`), legacy `state.json` migration, `homeDir` containment & normalization, linked `handoffHistory` cutovers, offline state fallback, macOS 104-byte socket path guard, and programmatic zero-host-string portability assertions across `skills/` and `ui/`.
@@ -37,7 +37,7 @@ npm run test:cli-interop -- --only claude,codex,pi --tools-dir /path/to/cli-tool
 ```
 
 Each detected CLI is tested in an isolated temp directory for:
-- **Direction A (MCP & Schemas)**: Verifies all 16 MCP tools (including `anyOf`, `properties: {}`, and tool `annotations`) appear in `/__aimock/journal` and complete a real 2-turn `hub_status` + `hub_register_agent` roundtrip.
+- **Direction A (MCP & Schemas)**: Verifies all 17 MCP tools (including `anyOf`, `properties: {}`, and tool `annotations`) appear in `/__aimock/journal` and complete a real 2-turn `hub_status` + `hub_register_agent` roundtrip.
 - **Direction B (`--adapter=command`)**: Spawns a real CLI session through `core/daemon.mjs --adapter=command`, extracts its native JSON/JSONL session/thread ID, and verifies wake/resume via `hub_send_to_agent`.
 
 ---
@@ -60,7 +60,7 @@ Open `http://127.0.0.1:3777` in a browser.
 - **Console & network cleanliness**: Zero console errors and zero `404` requests (standalone mode must **not** request `/preload.js`).
 - **Form cancellation & Enter submit**: Opening modals (`+ Register`, `+ New Schedule`, `✉ New Message`, `🔔 Notify Test`, `⚡ Emit Event`) and clicking `Cancel` or `✕` (or pressing `Esc`) closes cleanly even when required fields are empty, while pressing `Enter` inside a text input validates and submits the modal form.
 - **Agent registration & Quick-Switch**: Registering an agent updates the Quick-Switch table and Agents card list immediately.
-- **Email-style Threaded Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab (`?v=31`, bump `?v=N` on UI changes) grouping related messages into chronological threads (`threadId` / `inReplyTo`, collapsing middle read messages on >3-message threads); sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply stays in-thread, and operational events/schedules/spawns appear under **Logs & Events**.
+- **Email-style Threaded Inbox, Markdown & Decision Cards**: Inbox opens as the default primary tab (`?v=32`, bump `?v=N` on UI changes) grouping related messages into chronological threads (`threadId` / `inReplyTo`, collapsing middle read messages on >3-message threads); sending an agent message renders clean Markdown (headings, lists, tables, fenced code, safe links — never raw HTML), multi-item `hub_notify_user` prompts render up to 3 toggleable suggestions + custom input per item with single-click batch reply (`POST /api/notifications/reply`), inline quick-reply stays in-thread, and operational events/schedules/spawns appear under **Logs & Events**.
 - **Store / Runtime Inspector**: Store tab displays `Storage: sqlite (.../state.db)` and `Adapter: noop` alongside your temporary `Data Dir` and `IPC Socket`.
 - **Responsive layout**: Verify narrow sidebar/mobile layout (`~320px`) stacks cleanly without horizontal overflow, and desktop width (`>= 760px`) renders the side-by-side Inbox list + Reader split.
 

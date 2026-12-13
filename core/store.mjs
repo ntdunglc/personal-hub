@@ -458,6 +458,18 @@ const SCHEMA_SQL = `
     created_at INTEGER NOT NULL,
     line TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS peers (
+    name TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    token TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    remote_node_name TEXT,
+    last_seen_at INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `;
 
 /** Create a WAL-mode SQLite store for Personal Hub with targeted row-level persistence and legacy state.json migration. */
@@ -521,6 +533,45 @@ export function createStore({
       data_json = excluded.data_json
   `);
   const stmtDeleteSchedule = db.prepare('DELETE FROM schedules WHERE id = ?');
+
+  const stmtAllPeers = db.prepare(`
+    SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at
+    FROM peers
+    ORDER BY name ASC
+  `);
+  const stmtGetPeer = db.prepare(`
+    SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at
+    FROM peers
+    WHERE name = ?
+  `);
+  const stmtUpsertPeer = db.prepare(`
+    INSERT INTO peers (name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      url = excluded.url,
+      token = excluded.token,
+      enabled = excluded.enabled,
+      remote_node_name = excluded.remote_node_name,
+      last_seen_at = excluded.last_seen_at,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at
+  `);
+  const stmtDeletePeer = db.prepare('DELETE FROM peers WHERE name = ?');
+
+  function rowToPeer(row) {
+    if (!row) return null;
+    return {
+      name: String(row.name),
+      url: String(row.url),
+      token: String(row.token || ''),
+      enabled: Boolean(row.enabled),
+      remoteNodeName: row.remote_node_name ? String(row.remote_node_name) : '',
+      lastSeenAt: row.last_seen_at !== null && row.last_seen_at !== undefined ? Number(row.last_seen_at) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdAt: Number(row.created_at) || 0,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
 
   const stmtAllNotifications = db.prepare('SELECT data_json FROM notifications ORDER BY created_at DESC');
   const stmtUpsertNotification = db.prepare(`
@@ -784,7 +835,40 @@ export function createStore({
       notifications.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
       const logs = stmtAllLogs.all(limits.maxLogs).map((r) => String(r.line));
-      return { version: 1, agents, schedules, notifications, logs };
+      const peers = stmtAllPeers.all().map(rowToPeer).filter(Boolean);
+      return { version: 1, agents, schedules, notifications, logs, peers };
+    },
+
+    listPeers() {
+      if (closed) return [];
+      return stmtAllPeers.all().map(rowToPeer).filter(Boolean);
+    },
+
+    getPeer(name) {
+      if (closed || !name) return null;
+      return rowToPeer(stmtGetPeer.get(String(name)));
+    },
+
+    upsertPeer(peer) {
+      if (closed || !peer || !peer.name) return;
+      const now = Date.now();
+      stmtUpsertPeer.run(
+        String(peer.name),
+        String(peer.url || ''),
+        String(peer.token || ''),
+        peer.enabled === false ? 0 : 1,
+        peer.remoteNodeName ? String(peer.remoteNodeName) : null,
+        peer.lastSeenAt !== null && peer.lastSeenAt !== undefined ? Number(peer.lastSeenAt) : null,
+        peer.lastError ? String(peer.lastError) : null,
+        Number(peer.createdAt) || now,
+        Number(peer.updatedAt) || now
+      );
+      enforceDbPermissions(dbPath);
+    },
+
+    deletePeer(name) {
+      if (closed || !name) return;
+      stmtDeletePeer.run(String(name));
     },
 
     getMeta(key) {
@@ -938,6 +1022,29 @@ export function readStoreSnapshot(dataDir) {
         }
       } catch {}
 
+      const peers = [];
+      try {
+        for (const row of db.prepare('SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at FROM peers ORDER BY name ASC').all()) {
+          peers.push({
+            name: String(row.name),
+            url: String(row.url),
+            token: String(row.token || ''),
+            enabled: Boolean(row.enabled),
+            remoteNodeName: row.remote_node_name ? String(row.remote_node_name) : '',
+            lastSeenAt: row.last_seen_at !== null && row.last_seen_at !== undefined ? Number(row.last_seen_at) : null,
+            lastError: row.last_error ? String(row.last_error) : null,
+            createdAt: Number(row.created_at) || 0,
+            updatedAt: Number(row.updated_at) || 0,
+          });
+        }
+      } catch {}
+
+      let federation = null;
+      try {
+        const fedRow = db.prepare('SELECT value FROM meta WHERE key = ?').get('federation_config');
+        if (fedRow?.value) federation = safeJsonParse(fedRow.value);
+      } catch {}
+
       return {
         storage: 'sqlite',
         storagePath: dbPath,
@@ -946,6 +1053,8 @@ export function readStoreSnapshot(dataDir) {
         schedules,
         notifications,
         logs,
+        peers,
+        federation,
       };
     } finally {
       try { db.close(); } catch {}

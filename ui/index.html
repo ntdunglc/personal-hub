@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ffffff'/%3E%3Ccircle cx='8' cy='9' r='2.5' fill='%2393c5fd'/%3E%3Ccircle cx='24' cy='9' r='2.5' fill='%2393c5fd'/%3E%3Ccircle cx='16' cy='25' r='2.5' fill='%2393c5fd'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=31">
+  <link rel="stylesheet" href="/styles.css?v=32">
 </head>
 <body>
   <header class="topbar">
@@ -101,6 +101,7 @@
             <button type="button" class="pill" data-afilter="online" aria-pressed="false">Online</button>
           </div>
           <div id="agents-quick-switch" class="quick-switch-wrap" hidden></div>
+          <div id="peers-section" class="peers-card" hidden></div>
           <div id="agents-list" class="stack"></div>
         </div>
       </section>
@@ -168,7 +169,7 @@
               <code>hub_status</code> · <code>hub_register_agent</code> · <code>hub_spawn_session</code> · <code>hub_handoff_agent</code> ·
               <code>hub_unregister_agent</code> · <code>hub_archive_session</code> · <code>hub_rename_session</code> · <code>hub_discover_agents</code> · <code>hub_send_to_agent</code> ·
               <code>hub_notify_user</code> · <code>hub_emit_event</code> · <code>hub_schedule_create</code> ·
-              <code>hub_schedule_list</code> · <code>hub_schedule_manage</code> · <code>hub_inbox</code> · <code>hub_memory_search</code>
+              <code>hub_schedule_list</code> · <code>hub_schedule_manage</code> · <code>hub_inbox</code> · <code>hub_memory_search</code> · <code>hub_peers</code>
             </p>
           </div>
           <details open class="details-card">
@@ -433,7 +434,78 @@
     </form>
   </dialog>
 
+  <!-- MODAL: Pair New Machine (TV-style 6-digit PIN) -->
+  <dialog id="dlg-pair-pin" closedby="any" aria-labelledby="dlg-pair-pin-title">
+    <div class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-pair-pin-title">Pair New Machine</h2>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <p class="muted">Enter this single-use 6-digit PIN on the other machine (Join Nearby Hub or <code>personal-hub peer join</code>) to mutually exchange 256-bit tokens.</p>
+        <div class="pair-pin-box">
+          <div class="pair-pin-code mono" id="pair-pin-code">--- ---</div>
+          <div class="muted" id="pair-pin-meta">Opening pairing window…</div>
+        </div>
+        <div class="pair-cmd-row">
+          <code class="mono" id="pair-pin-cli"></code>
+        </div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn" id="btn-pair-cancel">Close Window</button>
+        <button type="button" class="btn btn-primary" id="btn-pair-refresh">New PIN</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL: Join Nearby Hub (LAN Scan + 6-digit PIN) -->
+  <dialog id="dlg-join-peer" closedby="any" aria-labelledby="dlg-join-peer-title">
+    <form id="form-join-peer" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-join-peer-title">Join Nearby Hub</h2>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <div class="panel-toolbar">
+          <span class="section-label">Nearby Hubs (LAN)</span>
+          <button type="button" class="btn btn-xs" id="btn-rescan-hubs">↻ Scan</button>
+        </div>
+        <div id="nearby-hubs-list" class="nearby-list"></div>
+        <div class="grid-2">
+          <label>Target Host or URL *<input name="url" id="join-peer-url" required placeholder="e.g. host.local:4189 or 100.x.y.z:4189"></label>
+          <label>6-Digit PIN *<input name="pin" id="join-peer-pin" required inputmode="numeric" maxlength="7" placeholder="482 917"></label>
+        </div>
+        <label>Optional Alias<input name="name" placeholder="Defaults to remote node name"></label>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-join-peer">Pair</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Manual Add Peer Hub -->
+  <dialog id="dlg-add-peer" closedby="any" aria-labelledby="dlg-add-peer-title">
+    <form id="form-add-peer" class="dlg-form">
+      <div class="dlg-head">
+        <h2 id="dlg-add-peer-title">Add Peer Hub</h2>
+        <button type="button" data-close-dialog class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dlg-fields">
+        <div class="grid-2">
+          <label>Peer Name *<input name="name" required placeholder="e.g. work-station" autofocus></label>
+          <label>Peer URL *<input name="url" required placeholder="http://host.local:4189"></label>
+        </div>
+        <label>Peer Bearer Token *<input name="token" type="password" required placeholder="Paste 64-char hex token from the remote hub"></label>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" data-close-dialog class="btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="submit-add-peer">Save &amp; Ping</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" popover="manual" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=31"></script>
+  <script src="/app.js?v=32"></script>
 </body>
 </html>

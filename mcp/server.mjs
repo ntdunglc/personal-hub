@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { matchTopic } from '../core/cron.mjs';
+import { maskToken } from '../core/federation.mjs';
 import { createMemoryIndex } from '../core/memory.mjs';
 import { readStoreSnapshot } from '../core/store.mjs';
 
@@ -265,6 +266,8 @@ const TOOLS = [
         status: { type: 'string', description: 'Filter by effective status (online, idle, busy, stale, offline).' },
         subscription: { type: 'string', description: 'Filter to agents whose subscriptions match this topic.' },
         query: { type: 'string', description: 'Free-text search across name, agentType, reportsTo, role, description, capabilities, tags, subscriptions, workspace, projectId, and previousConversationId.' },
+        includePeers: { type: 'boolean', description: 'Include discoverable agents from paired remote peer hubs (defaults to true when peers are configured; pass false for local-only discovery).' },
+        peer: { type: 'string', description: 'Filter discovery strictly to a specific paired peer hub slug.' },
         compact: { type: 'boolean', description: 'Omit bulky handoffHistory and metadata arrays/objects for concise context-efficient discovery (default: false).' },
         limit: { type: 'number', description: 'Optional maximum number of agent records to return.' },
         offset: { type: 'number', description: 'Optional zero-based offset for pagination (default: 0).' },
@@ -293,17 +296,17 @@ const TOOLS = [
   },
   {
     name: 'hub_send_to_agent',
-    description: 'Send a message to wake one agent (`target`) or multicast to multiple agents (`targets`, sharing one threadId) via their runtime adapter and log it in Hub Inbox.',
+    description: 'Send a message to wake one agent (`target`) or multicast to multiple agents (`targets`, sharing one threadId) via their runtime adapter — supports cross-hub `<peer>:<agent>` addressing for paired remote hubs — and log it in Hub Inbox.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['message'],
       properties: {
-        target: { type: 'string', description: 'Target agent name (from hub_discover_agents), sessionId, or conversation UUID (required unless targets is provided).' },
+        target: { type: 'string', description: 'Target local agent name, remote `<peer>:<agent>`, sessionId, or conversation UUID (required unless targets is provided).' },
         targets: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional list of target agent names or session IDs for bounded-concurrency multicast sharing one threadId.',
+          description: 'Optional list of local agent names, remote `<peer>:<agent>` addresses, or session IDs for bounded-concurrency multicast sharing one threadId.',
         },
         message: { type: 'string', description: 'Message content / task handoff / report / notification.' },
         from: { type: 'string', description: 'Sender agent name.' },
@@ -472,6 +475,26 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_peers',
+    description:
+      'Inspect federation status or manage paired remote Personal Hub peers (status, list, add, remove, ping). Never returns raw peer or local Bearer tokens.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['status', 'list', 'add', 'remove', 'ping'],
+          description: 'Operation: "status" (local federation node status + masked peers), "list" (default), "add", "remove", or "ping".',
+        },
+        name: { type: 'string', description: 'Peer hub slug (required for add/remove; optional filter for ping).' },
+        url: { type: 'string', description: 'Remote peer hub federation base URL (e.g. "http://host.local:4189", required for add).' },
+        token: { type: 'string', description: 'Remote peer Bearer token (required for add; stored securely in SQLite, never echoed back).' },
+        ping: { type: 'boolean', description: 'Test connectivity immediately on add (default: true).' },
+      },
+    },
+  },
 ];
 
 const TOOL_TO_OP = {
@@ -491,6 +514,7 @@ const TOOL_TO_OP = {
   hub_schedule_manage: 'manageSchedule',
   hub_inbox: 'inbox',
   hub_memory_search: 'memorySearch',
+  hub_peers: 'peers',
 };
 
 function resolveIpcTimeoutMs() {
@@ -779,6 +803,36 @@ function offlineFallback(toolName, args = {}) {
       return { ...res, running: false };
     } finally {
       mem.close();
+    }
+  }
+  if (toolName === 'hub_peers' && snapshot) {
+    const op = String(args.op || 'list').trim().toLowerCase();
+    if (op === 'list' || op === 'status') {
+      const peers = (snapshot.peers || []).map((p) => ({
+        name: p.name,
+        url: p.url,
+        tokenMasked: maskToken(p.token),
+        enabled: p.enabled !== false,
+        remoteNodeName: p.remoteNodeName || '',
+        lastSeenAt: p.lastSeenAt ?? null,
+        lastError: p.lastError || null,
+      }));
+      const fed = snapshot.federation || {};
+      return {
+        ok: true,
+        running: false,
+        hint,
+        count: peers.length,
+        federation: {
+          enabled: fed.enabled !== false,
+          listening: false,
+          nodeName: fed.nodeName || '',
+          port: fed.port ?? 4189,
+          tokenMasked: maskToken(fed.token),
+          peerCount: peers.length,
+        },
+        peers,
+      };
     }
   }
   return { ok: false, running: false, error: hint };

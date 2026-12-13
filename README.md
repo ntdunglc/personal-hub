@@ -10,6 +10,7 @@ personal-hub/
 │   ├── hub.mjs                # createHub() engine, registry, scheduler, IPC, ops.spawnSession
 │   ├── store.mjs              # Zero-dependency node:sqlite (WAL) persistence & legacy state.json migration
 │   ├── memory.mjs             # Incremental node:sqlite FTS5 Markdown memory indexer & search (headings + content)
+│   ├── federation.mjs         # Dedicated Hub-to-Hub federation server/client, Bearer auth, 6-digit PIN pairing, LAN discovery
 │   ├── cron.mjs               # Zero-dependency 5-field cron & wildcard topic matcher
 │   ├── watcher.mjs            # Managed output-gated watcher subprocess supervisor (NDJSON stdout, backoff, pgid teardown)
 │   ├── http.mjs               # Shared REST API route table & UI loader (for daemon & host wrappers)
@@ -23,7 +24,7 @@ personal-hub/
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
-│   └── server.mjs             # Zero-dependency 16-tool stdio JSON-RPC 2.0 MCP server
+│   └── server.mjs             # Zero-dependency 17-tool stdio JSON-RPC 2.0 MCP server
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
@@ -55,6 +56,7 @@ personal-hub/
 - **Per-Agent Multi-Runtime Adapter Routing**: One Personal Hub daemon can host agents across multiple runtimes simultaneously (`noop`, `antigravity`, `command`, plus any named `PERSONAL_HUB_RUNTIME_<NAME>_*` CLI runtimes such as `claude`, `codex`, or `pi`), routing spawns, wakes, schedules, metadata lookups, and archiving automatically by `agent.runtime` (exposed via `hub_status` `availableRuntimes`).
 - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across 3-phase confirmed session rotations (`kind: "handoff"`), atomically migrates schedules, and supports historical stretch queries (`kind: "query"`).
 - **Peer Learning & External Communications Gate**: Peers in any role share discoveries directly via `hub_send_to_agent` or `learning.*` events, while task completions report cleanly upward and all outbound/external write actions route through `chief-of-staff` for approval.
+- **Native Hub-to-Hub Federation (`core/federation.mjs`)**: Always-on out of the box with zero manual setup—auto-generates a 256-bit Bearer token (`0600` in SQLite) and binds a dedicated dual-stack (`::`, `ipv6Only: false`) federation listener on port `4189` (strictly isolated from the `127.0.0.1` dashboard; exposes only `/api/federation/{info,agents,deliver,pair-pin}` with `crypto.timingSafeEqual` Bearer auth and per-IP rate limiting). Pair two Mac or Linux machines in seconds via TV-style **6-digit single-use PIN mutual handshake** + zero-dep UDP LAN discovery (`personal-hub peer pair` / `peer scan` / `peer join` or UI **Pair New Machine** / **Join Nearby Hub**), then discover and message remote agents seamlessly with `<peer>:<agent>` (including mixed local+remote multicast).
 - **Incremental Markdown Memory Search (`core/memory.mjs`, SQLite FTS5)**: Full-text search (`porter unicode61` + BM25 heading-boosted ranking + excerpts) across headings and section content in registered agents' Markdown memory (`notes.md`, `docs/**/*.md`, `mandate.md`, `rules.md`, `handoff.md` — keeping `state.json` strictly per-agent and excluded) plus optional extra directories (`--dir` / `dirs` / `PERSONAL_HUB_MEMORY_DIRS`). Exposed via `hub_memory_search` (`search` / `outline` / `stats`) and `personal-hub memory` CLI, backed by incremental `(absPath, mtimeMs, size)` syncing in `<DATA_DIR>/memory-index.db` (`0600`).
 - **Primary Threaded Inbox & Logs Split (`ui/`)**: Inbox is the default communication view grouping human↔agent and agent↔agent conversations into Gmail-style chronological threads (`threadId` / `inReplyTo` + fallback participant/subject grouping), with XSS-safe Markdown rendering, multi-item decision cards (up to 3 suggestions + custom typed reply per item + single-click batch reply via `POST /api/notifications/reply`), inline thread quick-reply, and a dedicated **Logs & Events** tab for operational events, schedule runs, spawns, and daemon logs.
 
@@ -69,8 +71,8 @@ personal-hub/
 | `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` (optional `archive: true`) |
 | `hub_archive_session` | Archive or unarchive a session via its runtime adapter (optional `unregister: true`) |
 | `hub_rename_session` | Rename a session's sidebar/conversation title via its runtime adapter |
-| `hub_discover_agents` | Search, filter, and paginate registered agents (`compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
-| `hub_send_to_agent` | Wake and message one agent (`target`) or multicast (`targets`, shared `threadId`) |
+| `hub_discover_agents` | Search, filter, and paginate local and paired remote agents (`includePeers`, `peer`, `compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
+| `hub_send_to_agent` | Wake and message one agent (`target`, local or `<peer>:<agent>`) or multicast (`targets`, shared `threadId`) |
 | `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
 | `hub_schedule_create` | Create a persistent `cron`, `once`, `event`, or managed `watcher` schedule |
@@ -78,6 +80,7 @@ personal-hub/
 | `hub_schedule_manage` | `enable`/`resume`, `disable`/`pause`, `run_now`/`restart`, or `delete` a schedule or watcher |
 | `hub_inbox` | Read recent notifications, events, spawns, and agent messages |
 | `hub_memory_search` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5) |
+| `hub_peers` | Inspect federation status or manage paired peer hubs (`status`, `list`, `add`, `remove`, `ping`; tokens always masked) |
 
 ## Usage
 
@@ -101,7 +104,17 @@ npm run migrate:sqlite -- --data-dir ~/.personal-hub
 node core/daemon.mjs memory search "socket configuration" --limit 5
 node core/daemon.mjs memory outline --agent my-agent
 node core/daemon.mjs memory stats --dir ~/notes --json
+
+# Hub-to-Hub federation (Mac <-> Mac / Linux) — TV-style 6-digit PIN mutual pairing or manual token pairing:
+node core/daemon.mjs peer pair                                  # Machine A: opens 3-min single-use 6-digit PIN window
+node core/daemon.mjs peer scan                                  # Machine B: discovers nearby LAN hubs
+node core/daemon.mjs peer join host.local:4189 482917           # Machine B: mutually exchanges 256-bit tokens
+node core/daemon.mjs peer show-pair                             # Prints manual `peer add` command (Tailscale / SSH tunnels)
+node core/daemon.mjs peer list
+node core/daemon.mjs peer ping
 ```
+
+> **Cross-machine connectivity (Mac ↔ Mac / Linux)**: Federation binds dual-stack `::` `:4189` automatically on boot (override with `PERSONAL_HUB_FEDERATION_PORT`, or set `PERSONAL_HUB_FEDERATION_ENABLED=0` to disable). On the same LAN use `<hostname>.local:4189` (or `peer scan`); across networks use Tailscale (`http://<tailscale-ip-or-magicdns>:4189`) or an SSH tunnel (`ssh -L 4190:127.0.0.1:4189 user@remote-host`).
 
 > **Security note**: The HTTP dashboard binds to `127.0.0.1` by default and enforces localhost-only `Host`, same-origin `Origin`/`Referer`, and `Content-Type: application/json` checks on mutating requests.
 
@@ -258,11 +271,11 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 16 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 17 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 22 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/memory.mjs` FTS5 Markdown memory search/outline/stats & CLI, `core/watcher.mjs` managed output-gated watcher subprocesses, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 23 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/memory.mjs` FTS5 Markdown memory search/outline/stats & CLI, `core/federation.mjs` two-hub federation, 6-digit PIN mutual pairing, Bearer auth & peer CLI/MCP, `core/watcher.mjs` managed output-gated watcher subprocesses, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test

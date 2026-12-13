@@ -16,6 +16,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_CRON_MJS = join(ROOT, 'core', 'cron.mjs');
 const CORE_STORE_MJS = join(ROOT, 'core', 'store.mjs');
 const CORE_MEMORY_MJS = join(ROOT, 'core', 'memory.mjs');
+const CORE_FEDERATION_MJS = join(ROOT, 'core', 'federation.mjs');
 const CORE_WATCHER_MJS = join(ROOT, 'core', 'watcher.mjs');
 const CORE_HUB_MJS = join(ROOT, 'core', 'hub.mjs');
 const CORE_HTTP_MJS = join(ROOT, 'core', 'http.mjs');
@@ -40,6 +41,7 @@ const ALL_JS_FILES = [
   CORE_CRON_MJS,
   CORE_STORE_MJS,
   CORE_MEMORY_MJS,
+  CORE_FEDERATION_MJS,
   CORE_WATCHER_MJS,
   CORE_HUB_MJS,
   CORE_HTTP_MJS,
@@ -60,6 +62,11 @@ const ALL_JS_FILES = [
   MOCK_LLM_MJS,
   CLI_INTEROP_MJS,
 ];
+
+// Disable default port-4189 federation & LAN UDP multicast for unrelated isolated tests
+// (the dedicated Two-Hub Federation E2E section below enables federation explicitly on port 0).
+process.env.PERSONAL_HUB_FEDERATION_ENABLED = '0';
+process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = '0';
 
 // 1. Syntax verification across core/, adapters/, mcp/, sidecars/hub/, scripts/
 for (const file of ALL_JS_FILES) {
@@ -279,7 +286,7 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 16, 'Expected 16 MCP tools');
+  assert.equal(tools.length, 17, 'Expected 17 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
@@ -299,8 +306,12 @@ try {
   const emitSchema = tools.find((t) => t.name === 'hub_emit_event')?.inputSchema;
   const memSchema = tools.find((t) => t.name === 'hub_memory_search')?.inputSchema;
   assert.ok(memSchema?.properties?.mode && memSchema?.properties?.query && memSchema?.properties?.dirs, 'hub_memory_search schema must exist');
+  const peersSchema = tools.find((t) => t.name === 'hub_peers')?.inputSchema;
+  assert.ok(peersSchema?.properties?.op && peersSchema?.properties?.name && peersSchema?.properties?.url && peersSchema?.properties?.token, 'hub_peers schema must exist');
+  const discSchema = tools.find((t) => t.name === 'hub_discover_agents')?.inputSchema;
+  assert.ok(discSchema?.properties?.includePeers && discSchema?.properties?.peer, 'hub_discover_agents must expose includePeers and peer');
 
-  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 16 tools
+  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 17 tools
   assert.deepEqual(regSchema?.properties?.metadata?.properties, {}, 'hub_register_agent.metadata must declare properties: {}');
   assert.deepEqual(spawnSchema?.properties?.registerAs?.anyOf?.[0]?.properties, {}, 'hub_spawn_session.registerAs.anyOf[0] must declare properties: {}');
   assert.deepEqual(emitSchema?.properties?.payload?.properties, {}, 'hub_emit_event.payload must declare properties: {}');
@@ -1160,15 +1171,18 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=31') && uiHtml.includes('/app.js?v=31'));
+      assert.ok(uiHtml.includes('/styles.css?v=32') && uiHtml.includes('/app.js?v=32'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
+      assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
+      assert.ok(uiHtml.includes('id="dlg-pair-pin"') && uiHtml.includes('id="dlg-join-peer"') && uiHtml.includes('id="dlg-add-peer"'), 'Federation pairing modals must exist');
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(uiHtml.includes('<code>hub_rename_session</code>'), 'Store card must list hub_rename_session');
       assert.ok(uiHtml.includes('<code>hub_memory_search</code>'), 'Store card must list hub_memory_search');
+      assert.ok(uiHtml.includes('<code>hub_peers</code>'), 'Store card must list hub_peers');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
-      for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
+      for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event', 'submit-join-peer', 'submit-add-peer']) {
         assert.ok(
           uiHtml.includes(`type="submit" class="btn btn-primary" id="${submitId}"`),
           `Primary modal button #${submitId} must be type="submit"`
@@ -1192,7 +1206,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=31`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=32`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1215,7 +1229,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=31`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=32`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -2790,6 +2804,7 @@ if (op === 'spawn') {
       'hub_schedule_manage',
       'hub_inbox',
       'hub_memory_search',
+      'hub_peers',
     ]) {
       assert.ok(readmeText.includes(`\`${toolName}\``), `README.md must list MCP tool ${toolName}`);
     }
@@ -3927,6 +3942,280 @@ if (op === 'spawn') {
     } finally {
       if (memMcp) await memMcp.close().catch(() => {});
       try { memHub.stop({ flush: false }); } catch {}
+    }
+  }
+
+  // Two-Hub Isolated E2E Federation (Bearer auth, 404 isolation, TV-style 6-digit PIN mutual pairing,
+  // cross-hub discoverAgents, bidirectional sendToAgent, mixed multicast, peer CLI, hub_peers MCP)
+  {
+    const prevFedEnabled = process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+    const prevFedPort = process.env.PERSONAL_HUB_FEDERATION_PORT;
+    const prevFedHost = process.env.PERSONAL_HUB_FEDERATION_HOST;
+    const prevFedName = process.env.PERSONAL_HUB_FEDERATION_NAME;
+    const prevFedDisc = process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+    process.env.PERSONAL_HUB_FEDERATION_ENABLED = '1';
+    process.env.PERSONAL_HUB_FEDERATION_PORT = '0';
+    process.env.PERSONAL_HUB_FEDERATION_HOST = '127.0.0.1';
+    process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = '0';
+
+    const dirA = join(tmpDir, 'fed-hub-a');
+    const dirB = join(tmpDir, 'fed-hub-b');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+
+    const msgsA = [];
+    const msgsB = [];
+    const makeRecAdapter = (bucket) => ({
+      name: 'recording',
+      async sendMessage(conversationId, body, opts = {}) {
+        bucket.push({ conversationId, body, opts, at: Date.now() });
+        return { ok: true, adapter: 'recording', conversationId };
+      },
+      async spawnSession(prompt, opts = {}) {
+        const sid = randomUUID();
+        bucket.push({ spawned: true, conversationId: sid, body: prompt, opts, at: Date.now() });
+        return { ok: true, adapter: 'recording', sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, adapter: 'recording', metadata: {} };
+      },
+    });
+
+    // Pre-initialize distinct nodeNames via `peer init` CLI before booting hub-a and hub-b
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'hub-a', '--port', '0', '--host', '127.0.0.1', '--data-dir', dirA, '--json']);
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'hub-b', '--port', '0', '--host', '127.0.0.1', '--data-dir', dirB, '--json']);
+    delete process.env.PERSONAL_HUB_FEDERATION_NAME;
+
+    const hubA = createHub({ dataDir: dirA, adapter: makeRecAdapter(msgsA) });
+    const startA = await hubA.startFederation();
+    assert.equal(startA.ok, true, `hub-a federation failed to bind: ${startA.error}`);
+    const urlA = `http://127.0.0.1:${startA.port}`;
+
+    const hubB = createHub({ dataDir: dirB, adapter: makeRecAdapter(msgsB) });
+    const startB = await hubB.startFederation();
+    assert.equal(startB.ok, true, `hub-b federation failed to bind: ${startB.error}`);
+    const urlB = `http://127.0.0.1:${startB.port}`;
+
+    let fedMcpA = null;
+    try {
+      const pairInfoA = hubA.ops.getPairInfo();
+      const pairInfoB = hubB.ops.getPairInfo();
+      assert.ok(pairInfoA.token && pairInfoA.token.length === 64, 'Auto-generated 256-bit hex token expected on hub-a');
+      assert.ok(pairInfoB.token && pairInfoB.token.length === 64, 'Auto-generated 256-bit hex token expected on hub-b');
+      assert.notEqual(pairInfoA.token, pairInfoB.token, 'Each hub must generate a distinct 256-bit token');
+
+      // 1. Strict Auth (401) & Route Isolation (404 on non-federation routes)
+      const unauthInfo = await fetch(`${urlA}/api/federation/info`);
+      assert.equal(unauthInfo.status, 401, 'Missing Bearer token must return 401');
+      const wrongAuthAgents = await fetch(`${urlA}/api/federation/agents`, {
+        headers: { Authorization: 'Bearer wrong-token-0000' },
+      });
+      assert.equal(wrongAuthAgents.status, 401, 'Invalid Bearer token must return 401');
+      const rpcOnFed = await fetch(`${urlA}/rpc`, { method: 'POST', headers: { Authorization: `Bearer ${pairInfoA.token}`, 'Content-Type': 'application/json' }, body: '{}' });
+      assert.equal(rpcOnFed.status, 404, '/rpc must return 404 on federation listener');
+      const schedOnFed = await fetch(`${urlA}/api/schedules`, { headers: { Authorization: `Bearer ${pairInfoA.token}` } });
+      assert.equal(schedOnFed.status, 404, '/api/schedules must return 404 on federation listener');
+
+      // 2. Token Masking: raw token must NEVER appear in getState(), status(), peers(list/status), or logs
+      const stateStrA = JSON.stringify(hubA.ops.getState());
+      assert.ok(!stateStrA.includes(pairInfoA.token), 'Raw federation token must never appear in getState()');
+      const peerStatusA = await hubA.ops.peers({ op: 'status' });
+      assert.ok(!JSON.stringify(peerStatusA).includes(pairInfoA.token), 'Raw federation token must never appear in peers(status)');
+
+      // 3. TV-Style 6-Digit PIN Mutual Pairing (closed -> 403, wrong PIN + 5-attempt lockout -> 401 then 403, valid PIN -> mutual exchange + replay 403)
+      const closedPair = await fetch(`${urlA}/api/federation/pair-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '000000', name: 'hub-b', url: urlB, token: pairInfoB.token }),
+      });
+      assert.equal(closedPair.status, 403, 'PIN pairing must return 403 when pairing window is closed');
+
+      const opened1 = hubA.ops.openPairing({ ttlMs: 60000 });
+      assert.equal(opened1.ok, true);
+      assert.match(opened1.pin, /^\d{6}$/);
+      assert.ok(!JSON.stringify(hubA.ops.getState()).includes(opened1.pin), 'Active pairing PIN must never appear in getState()');
+
+      const badPin = opened1.pin === '000000' ? '999999' : '000000';
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const wrongRes = await fetch(`${urlA}/api/federation/pair-pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: badPin, name: 'hub-b', url: urlB, token: pairInfoB.token }),
+        });
+        assert.equal(wrongRes.status, 401, `Wrong PIN attempt ${attempt} must return 401`);
+      }
+      // 6th attempt even with real PIN must fail with 403 because window burned after 5 wrong guesses
+      const lockedRes = await fetch(`${urlA}/api/federation/pair-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: opened1.pin, name: 'hub-b', url: urlB, token: pairInfoB.token }),
+      });
+      assert.equal(lockedRes.status, 403, 'Pairing window must lock & burn after 5 failed PIN attempts');
+
+      // Re-open pairing window on hub-a -> hub-b joins with the 6-digit PIN (mutual exchange in 1 request!)
+      const opened2 = hubA.ops.openPairing({ ttlMs: 60000 });
+      const joinRes = await hubB.ops.joinPeer({
+        url: urlA,
+        pin: opened2.pinFormatted,
+        selfUrl: urlB,
+      });
+      assert.equal(joinRes.ok, true, `joinPeer failed: ${joinRes.error}`);
+      assert.equal(joinRes.paired, true);
+      assert.ok(!JSON.stringify(joinRes).includes(pairInfoA.token), 'joinPeer response must mask peer token');
+
+      // Replay with same PIN must immediately return 403 (single-use burned!)
+      const replayRes = await fetch(`${urlA}/api/federation/pair-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: opened2.pin, name: 'hub-b', url: urlB, token: pairInfoB.token }),
+      });
+      assert.equal(replayRes.status, 403, 'Used PIN must be burned immediately (replay returns 403)');
+
+      // Both hubs now have each other saved in peers!
+      const listA = await hubA.ops.peers({ op: 'list' });
+      const listB = await hubB.ops.peers({ op: 'list' });
+      assert.equal(listA.peers.length, 1);
+      assert.equal(listB.peers.length, 1);
+      const peerNameOnA = listA.peers[0].name;
+      const peerNameOnB = listB.peers[0].name;
+      assert.ok(!JSON.stringify(listA).includes(pairInfoB.token), 'hub-a peer list must mask hub-b token');
+      assert.ok(!JSON.stringify(listB).includes(pairInfoA.token), 'hub-b peer list must mask hub-a token');
+
+      // 4. Register agents on hub-a and hub-b
+      const chiefAConv = randomUUID();
+      const localPeerAConv = randomUUID();
+      const workerBConv = randomUUID();
+      hubA.ops.registerAgent({ name: 'chief', conversationId: chiefAConv, agentType: 'chief-of-staff', role: 'Coordinator A', status: 'online' });
+      hubA.ops.registerAgent({ name: 'local-peer', conversationId: localPeerAConv, agentType: 'worker', role: 'Local Peer A', status: 'online' });
+      hubB.ops.registerAgent({ name: 'worker', conversationId: workerBConv, agentType: 'worker', role: 'Remote Worker B', capabilities: ['gpu-render'], status: 'online' });
+
+      // 5. Cross-hub discoverAgents (default includes peers when paired, includePeers: false skips peers, offline peer yields peerErrors without failing)
+      await hubA.ops.peers({ op: 'add', name: 'hub-offline', url: 'http://127.0.0.1:1', token: 'deadbeef0000111122223333', ping: false });
+      const discWithPeers = await hubA.ops.discoverAgents({ includePeers: true });
+      assert.equal(discWithPeers.ok, true);
+      const remoteWorker = discWithPeers.agents.find((a) => a.name === `${peerNameOnA}:worker`);
+      assert.ok(remoteWorker && remoteWorker.remote === true && remoteWorker.agentName === 'worker', 'Remote agent must appear as <peer>:<agent> with remote: true');
+      assert.ok(discWithPeers.peerErrors?.some((e) => e.peer === 'hub-offline'), 'Offline peer must be reported gracefully in peerErrors');
+
+      const discLocalOnly = hubA.ops.discoverAgents({ includePeers: false });
+      assert.ok(!discLocalOnly.agents.some((a) => a.remote), 'includePeers: false must return local agents only');
+      await hubA.ops.peers({ op: 'remove', name: 'hub-offline' });
+
+      // 6. Full bidirectional sendToAgent round-trip preserving threadId & Inbox records on both hubs
+      const sharedThread = `fed-thread-${randomUUID().slice(0, 8)}`;
+      const sendAtoB = await hubA.ops.sendToAgent({
+        target: `${peerNameOnA}:worker`,
+        from: 'chief',
+        title: 'Cross-hub task',
+        message: 'Run remote job 42.',
+        kind: 'delegation',
+        threadId: sharedThread,
+      });
+      assert.equal(sendAtoB.ok, true, `hub-a -> hub-b send failed: ${sendAtoB.error}`);
+      assert.equal(sendAtoB.remote, true);
+      assert.equal(sendAtoB.threadId, sharedThread);
+      assert.equal(msgsB.length, 1);
+      assert.equal(msgsB[0].conversationId, workerBConv);
+      assert.match(msgsB[0].body, /Run remote job 42\./);
+      assert.match(msgsB[0].body, new RegExp(`Thread: ${sharedThread}`));
+
+      // Reply straight back from hub-b:worker -> hub-a:chief preserving threadId
+      const sendBtoA = await hubB.ops.sendToAgent({
+        target: `${peerNameOnB}:chief`,
+        from: 'worker',
+        title: 'Re: Cross-hub task',
+        message: 'Job 42 completed.',
+        kind: 'report',
+        threadId: sharedThread,
+      });
+      assert.equal(sendBtoA.ok, true, `hub-b -> hub-a reply failed: ${sendBtoA.error}`);
+      assert.equal(msgsA.length, 1);
+      assert.equal(msgsA[0].conversationId, chiefAConv);
+      assert.match(msgsA[0].body, /Job 42 completed\./);
+
+      // Verify Inbox logs on both hubs carry the shared threadId
+      assert.ok(hubA.ops.inbox({ threadId: sharedThread }).items.length >= 2, 'hub-a inbox must log both outbound and inbound federated messages');
+      assert.ok(hubB.ops.inbox({ threadId: sharedThread }).items.length >= 2, 'hub-b inbox must log both inbound and outbound federated messages');
+
+      // 7. Mixed local + remote multicast in one call
+      const multiFed = await hubA.ops.sendToAgent({
+        targets: ['local-peer', `${peerNameOnA}:worker`],
+        from: 'chief',
+        title: 'Fleet broadcast',
+        message: 'Sync check across local and remote nodes.',
+      });
+      assert.equal(multiFed.ok, true);
+      assert.equal(multiFed.sent, 2);
+      assert.equal(multiFed.failed, 0);
+      assert.ok(msgsA.some((m) => m.conversationId === localPeerAConv && m.body.includes('Sync check')));
+      assert.ok(msgsB.some((m) => m.conversationId === workerBConv && m.body.includes('Sync check')));
+
+      // 8. CLI (`personal-hub peer list|ping|add|remove|show-pair`) & MCP (`hub_peers`) against live hub-a
+      await hubA.startIpcServer();
+      fedMcpA = createMcpClient({}, dirA, MCP_MJS);
+      await fedMcpA.request('initialize', { protocolVersion: '2024-11-05' });
+      const mcpPeersStatus = await fedMcpA.callTool('hub_peers', { op: 'status' });
+      assert.equal(mcpPeersStatus.data.ok, true);
+      assert.equal(mcpPeersStatus.data.federation.listening, true);
+      assert.ok(!JSON.stringify(mcpPeersStatus.data).includes(pairInfoA.token), 'hub_peers MCP must never expose raw local token');
+      assert.ok(!JSON.stringify(mcpPeersStatus.data).includes(pairInfoB.token), 'hub_peers MCP must never expose raw peer token');
+      const mcpPeersPing = await fedMcpA.callTool('hub_peers', { op: 'ping' });
+      assert.equal(mcpPeersPing.data.ok, true);
+      assert.equal(mcpPeersPing.data.results[0].ok, true);
+
+      const runCliAsync = (cliArgs) =>
+        new Promise((resolvePromise, rejectPromise) => {
+          const child = spawn(process.execPath, cliArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (c) => { stdout += c.toString(); });
+          child.stderr.on('data', (c) => { stderr += c.toString(); });
+          child.on('error', rejectPromise);
+          child.on('exit', (code) => {
+            if (code !== 0) rejectPromise(new Error(`CLI exited ${code}: ${stderr || stdout}`));
+            else resolvePromise(stdout);
+          });
+        });
+
+      const cliPeerList = JSON.parse(
+        await runCliAsync([DAEMON_MJS, 'peer', 'list', '--data-dir', dirA, '--json'])
+      );
+      assert.equal(cliPeerList.ok, true);
+      assert.equal(cliPeerList.peers.length, 1);
+
+      const cliPeerPing = JSON.parse(
+        await runCliAsync([DAEMON_MJS, 'peer', 'ping', '--data-dir', dirA, '--json'])
+      );
+      assert.equal(cliPeerPing.ok, true);
+      assert.equal(cliPeerPing.results[0].ok, true);
+
+      const cliPeerAdd = JSON.parse(
+        await runCliAsync([DAEMON_MJS, 'peer', 'add', 'manual-peer', '--url', urlB, '--token', pairInfoB.token, '--data-dir', dirA, '--json'])
+      );
+      assert.equal(cliPeerAdd.ok, true);
+      assert.equal(cliPeerAdd.ping.ok, true);
+
+      const cliPeerRemove = JSON.parse(
+        await runCliAsync([DAEMON_MJS, 'peer', 'remove', 'manual-peer', '--data-dir', dirA, '--json'])
+      );
+      assert.equal(cliPeerRemove.ok, true);
+      assert.equal(cliPeerRemove.removed, 'manual-peer');
+
+      console.log('[test-isolated] Two-hub federation verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + 5-attempt lockout + replay protection, cross-hub discovery, bidirectional round-trip, mixed multicast, peer CLI & hub_peers MCP).');
+    } finally {
+      if (fedMcpA) await fedMcpA.close().catch(() => {});
+      try { hubA.stop({ flush: false }); } catch {}
+      try { hubB.stop({ flush: false }); } catch {}
+      if (prevFedEnabled === undefined) delete process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+      else process.env.PERSONAL_HUB_FEDERATION_ENABLED = prevFedEnabled;
+      if (prevFedPort === undefined) delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+      else process.env.PERSONAL_HUB_FEDERATION_PORT = prevFedPort;
+      if (prevFedHost === undefined) delete process.env.PERSONAL_HUB_FEDERATION_HOST;
+      else process.env.PERSONAL_HUB_FEDERATION_HOST = prevFedHost;
+      if (prevFedName === undefined) delete process.env.PERSONAL_HUB_FEDERATION_NAME;
+      else process.env.PERSONAL_HUB_FEDERATION_NAME = prevFedName;
+      if (prevFedDisc === undefined) delete process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+      else process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = prevFedDisc;
     }
   }
 

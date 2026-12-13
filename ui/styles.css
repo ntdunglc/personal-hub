@@ -1539,3 +1539,98 @@ dialog::backdrop {
   gap: 0.25rem;
   flex-shrink: 0;
 }
+
+/* ===== PEER HUBS & TV-STYLE PIN PAIRING ===== */
+.peers-card {
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  border-radius: 10px;
+  padding: 0.65rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.peers-card[hidden] { display: none; }
+.peers-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+.peers-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+.peers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.peer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.4rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+}
+.peer-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+  flex: 1 1 180px;
+}
+.pair-pin-box {
+  text-align: center;
+  padding: 1rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.pair-pin-code {
+  font-size: 2rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--hub-accent);
+  line-height: 1.2;
+}
+.pair-cmd-row {
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  overflow-x: auto;
+  font-size: 0.72rem;
+}
+.nearby-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.nearby-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  color: var(--hub-text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.nearby-row:hover { border-color: var(--hub-accent); }

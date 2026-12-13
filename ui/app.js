@@ -250,10 +250,77 @@ function render() {
 
   renderQuota();
   renderInbox();
+  renderPeers();
   renderAgents();
   renderSchedules();
   renderLogs();
   renderStore();
+}
+
+let pairCountdownTimer = null;
+
+function stopPairCountdown() {
+  if (pairCountdownTimer) {
+    clearInterval(pairCountdownTimer);
+    pairCountdownTimer = null;
+  }
+}
+
+function renderPeers() {
+  const wrap = $('#peers-section');
+  if (!wrap) return;
+  const fed = hubState.federation;
+  const peers = Array.isArray(hubState.peers) ? hubState.peers : [];
+  if (!fed && !peers.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const nodeLabel = fed?.nodeName || 'local';
+  const listenBadge = fed?.listening
+    ? `<span class="badge ok">listening :${esc(String(fed.port))}</span>`
+    : fed?.enabled
+      ? `<span class="badge warn">${esc(fed.lastError ? 'bind error' : 'starting')}</span>`
+      : `<span class="badge">disabled</span>`;
+  const rowsHtml = peers.length
+    ? `<div class="peers-list">${peers.map((p) => {
+        const dotClass = p.lastError ? 'err' : (p.lastSeenAt ? 'ok' : 'warn');
+        const stText = p.lastError
+          ? `err: ${p.lastError}`
+          : (p.lastSeenAt ? `seen ${ago(p.lastSeenAt)}` : 'unverified');
+        return `
+          <div class="peer-row">
+            <div class="peer-info">
+              <span class="dot-sm ${dotClass}" aria-hidden="true"></span>
+              <strong>${esc(p.name)}</strong>
+              <span class="muted mono">${esc(p.url)}</span>
+              ${p.remoteNodeName && p.remoteNodeName !== p.name ? `<span class="badge badge-xs">node:${esc(p.remoteNodeName)}</span>` : ''}
+              <span class="muted">${esc(stText)}</span>
+            </div>
+            <div class="qs-actions">
+              <button type="button" class="btn btn-xs" data-peer-op="ping" data-peer-name="${esc(p.name)}">Ping</button>
+              <button type="button" class="btn btn-xs btn-danger" data-peer-op="remove" data-peer-name="${esc(p.name)}">Remove</button>
+            </div>
+          </div>`;
+      }).join('')}</div>`
+    : `<p class="muted">No peer hubs paired yet. Click <strong>Pair New Machine</strong> on one machine and <strong>Join Nearby Hub</strong> on the other.</p>`;
+
+  wrap.innerHTML = `
+    <div class="peers-head">
+      <div class="peers-title-wrap">
+        <strong class="section-label">Peer Hubs</strong>
+        <span class="badge mono">${esc(nodeLabel)}</span>
+        ${listenBadge}
+        ${fed?.tokenMasked ? `<span class="badge mono" title="Masked local federation token">${esc(fed.tokenMasked)}</span>` : ''}
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn btn-xs btn-primary" data-peer-action="open-pin">Pair New Machine</button>
+        <button type="button" class="btn btn-xs" data-peer-action="open-join">Join Nearby Hub</button>
+        <button type="button" class="btn btn-xs" data-peer-action="open-add">+ Add Peer</button>
+        <button type="button" class="btn btn-xs" data-peer-action="copy-pair">Copy Pairing Cmd</button>
+      </div>
+    </div>
+    ${rowsHtml}`;
 }
 
 function fmtDurationSec(sec) {
@@ -2063,6 +2130,162 @@ $('#form-event').addEventListener('submit', async (e) => {
     if (!res.ok) return showToast(`Error: ${res.error}`);
     $('#dlg-event').close();
     showToast(`Event "${res.topic}" → ${res.deliveries.length} delivery(ies)`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
+});
+
+// Peer Hubs & TV-style 6-digit PIN pairing UI handlers
+async function openPairPinModal() {
+  stopPairCountdown();
+  const dlg = $('#dlg-pair-pin');
+  $('#pair-pin-code').textContent = '--- ---';
+  $('#pair-pin-meta').textContent = 'Opening pairing window…';
+  $('#pair-pin-cli').textContent = '';
+  if (!dlg.open) dlg.showModal();
+  try {
+    const res = await postJson('/api/peers/pair-open', {});
+    if (!res.ok) {
+      $('#pair-pin-meta').textContent = `Error: ${res.error || 'Failed to open pairing window'}`;
+      return;
+    }
+    $('#pair-pin-code').textContent = res.pinFormatted || res.pin;
+    $('#pair-pin-cli').textContent = `personal-hub peer join ${res.host}:${res.port} ${res.pin}`;
+    const updateTimer = () => {
+      const rem = Math.max(0, Math.ceil((res.expiresAt - Date.now()) / 1000));
+      if (rem <= 0) {
+        stopPairCountdown();
+        $('#pair-pin-meta').textContent = 'Pairing window expired. Click New PIN to reopen.';
+        return;
+      }
+      const m = Math.floor(rem / 60);
+      const s = String(rem % 60).padStart(2, '0');
+      $('#pair-pin-meta').textContent = `${res.host}:${res.port} · expires in ${m}:${s} (single-use, max ${res.attemptsRemaining} attempts)`;
+    };
+    updateTimer();
+    pairCountdownTimer = setInterval(updateTimer, 1000);
+  } catch (err) {
+    $('#pair-pin-meta').textContent = `Failed: ${err?.message || err}`;
+  }
+}
+
+async function scanNearbyForJoinModal() {
+  const box = $('#nearby-hubs-list');
+  if (!box) return;
+  box.innerHTML = `<p class="muted">Scanning local LAN…</p>`;
+  try {
+    const res = await postJson('/api/peers/scan', { timeoutMs: 1500 });
+    const hubs = Array.isArray(res.hubs) ? res.hubs : [];
+    if (!hubs.length) {
+      box.innerHTML = `<p class="muted">No nearby hubs discovered on LAN. Enter a hostname or Tailscale IP below.</p>`;
+      return;
+    }
+    box.innerHTML = hubs.map((h) => `
+      <button type="button" class="nearby-row" data-pick-hub-url="${esc(h.url)}" data-pick-hub-name="${esc(h.nodeName)}">
+        <span><strong>${esc(h.nodeName)}</strong> <span class="muted mono">${esc(h.url)}</span></span>
+        <span>${h.pairingOpen ? '<span class="badge ok">Pairing Open</span>' : '<span class="badge">LAN</span>'}</span>
+      </button>`).join('');
+  } catch (err) {
+    box.innerHTML = `<p class="muted">Scan failed: ${esc(err?.message || err)}</p>`;
+  }
+}
+
+$('#peers-section')?.addEventListener('click', async (e) => {
+  const actBtn = e.target.closest('[data-peer-action]');
+  if (actBtn) {
+    const action = actBtn.dataset.peerAction;
+    if (action === 'open-pin') return openPairPinModal();
+    if (action === 'open-join') {
+      $('#form-join-peer').reset();
+      $('#dlg-join-peer').showModal();
+      scanNearbyForJoinModal();
+      return;
+    }
+    if (action === 'open-add') {
+      $('#form-add-peer').reset();
+      $('#dlg-add-peer').showModal();
+      return;
+    }
+    if (action === 'copy-pair') {
+      try {
+        const res = await postJson('/api/peers/pair-info', {});
+        if (!res.ok || !res.pairCommand) return showToast(`Error: ${res.error || 'Unavailable'}`);
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(res.pairCommand);
+          showToast('Copied pairing command');
+        } else {
+          showToast(res.pairCommand);
+        }
+      } catch (err) {
+        showToast(`Failed: ${err?.message || err}`);
+      }
+      return;
+    }
+  }
+  const opBtn = e.target.closest('[data-peer-op]');
+  if (!opBtn) return;
+  const op = opBtn.dataset.peerOp;
+  const name = opBtn.dataset.peerName;
+  try {
+    const res = await postJson('/api/peers/manage', { op, name });
+    if (op === 'ping') {
+      const r = res.results?.[0];
+      showToast(r?.ok ? `Peer "${name}" ok (${r.latencyMs}ms)` : `Ping "${name}" failed: ${r?.error || res.error}`);
+    } else {
+      showToast(res.ok ? `Peer "${name}" ${op} done` : `Error: ${res.error}`);
+    }
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
+});
+
+$('#btn-pair-refresh')?.addEventListener('click', () => openPairPinModal());
+$('#btn-pair-cancel')?.addEventListener('click', async () => {
+  stopPairCountdown();
+  try { await postJson('/api/peers/pair-close', {}); } catch {}
+  $('#dlg-pair-pin').close();
+  loadState();
+});
+$('#dlg-pair-pin')?.addEventListener('close', () => stopPairCountdown());
+
+$('#btn-rescan-hubs')?.addEventListener('click', () => scanNearbyForJoinModal());
+$('#nearby-hubs-list')?.addEventListener('click', (e) => {
+  const row = e.target.closest('[data-pick-hub-url]');
+  if (!row) return;
+  $('#join-peer-url').value = row.dataset.pickHubUrl;
+  $('#join-peer-pin').focus();
+});
+
+$('#form-join-peer')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = $('#form-join-peer');
+  if (!form.reportValidity()) return;
+  const fd = new FormData(form);
+  const body = Object.fromEntries(fd.entries());
+  try {
+    const res = await postJson('/api/peers/join', body);
+    if (!res.ok) return showToast(`Pairing failed: ${res.error}`);
+    $('#dlg-join-peer').close();
+    showToast(`Paired with "${res.peer.name}"`);
+    loadState();
+  } catch (err) {
+    showToast(`Failed: ${err?.message || err}`);
+  }
+});
+
+$('#form-add-peer')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = $('#form-add-peer');
+  if (!form.reportValidity()) return;
+  const fd = new FormData(form);
+  const body = { op: 'add', ...Object.fromEntries(fd.entries()) };
+  try {
+    const res = await postJson('/api/peers/manage', body);
+    if (!res.ok) return showToast(`Error: ${res.error}`);
+    $('#dlg-add-peer').close();
+    showToast(res.ping?.ok ? `Added peer "${res.peer.name}" (${res.ping.latencyMs}ms)` : `Added peer "${res.peer.name}" (ping: ${res.ping?.error || 'pending'})`);
     loadState();
   } catch (err) {
     showToast(`Failed: ${err?.message || err}`);

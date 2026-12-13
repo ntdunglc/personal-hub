@@ -73,6 +73,12 @@ export function getApiRouteTable(ops) {
     { method: 'POST', path: '/api/notifications/rethread', handler: (d) => ops.rethreadNotifications(d) },
     { method: 'POST', path: '/api/events/emit', handler: (d) => ops.emitEvent(d) },
     { method: 'POST', path: '/api/memory/search', handler: (d) => ops.memorySearch(d) },
+    { method: 'POST', path: '/api/peers/manage', handler: (d) => ops.peers(d) },
+    { method: 'POST', path: '/api/peers/pair-info', handler: () => ops.getPairInfo() },
+    { method: 'POST', path: '/api/peers/pair-open', handler: (d) => ops.openPairing(d) },
+    { method: 'POST', path: '/api/peers/pair-close', handler: () => ops.closePairing() },
+    { method: 'POST', path: '/api/peers/join', handler: (d) => ops.joinPeer(d) },
+    { method: 'POST', path: '/api/peers/scan', handler: (d) => ops.scanPeers(d) },
   ];
 }
 

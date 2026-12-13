@@ -14,7 +14,10 @@ import {
 } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { hostname as osHostname } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createAdapter, createAdapterRegistry, normalizeRuntimeName } from '../adapters/index.mjs';
 import { execCommand } from '../adapters/exec.mjs';
 import {
@@ -25,9 +28,41 @@ import {
   matchTopic,
   parseCron,
 } from './cron.mjs';
+import {
+  createFederationServer,
+  createLanDiscoveryResponder,
+  DEFAULT_DISCOVERY_PORT,
+  DEFAULT_FEDERATION_HOST,
+  DEFAULT_FEDERATION_PORT,
+  defaultNodeName,
+  deliverToPeer,
+  fetchPeerAgents,
+  fetchPeerInfo,
+  formatPairingPin,
+  generateFederationToken,
+  generatePairingPin,
+  maskToken,
+  normalizeHostOrUrl,
+  normalizePeerUrl,
+  pairWithPeerPin,
+  parsePeerTarget,
+  sanitizeNodeName,
+  sanitizePeerSlug,
+  scanNearbyHubs,
+  timingSafeStringEqual,
+} from './federation.mjs';
 import { createStore } from './store.mjs';
 import { createMemoryIndex } from './memory.mjs';
 import { createWatcherManager, parseWatcherArgs, parseWatcherEnv } from './watcher.mjs';
+
+const HUB_PKG_VERSION = (() => {
+  try {
+    const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    return JSON.parse(readFileSync(pkgPath, 'utf8')).version || '2.0.0';
+  } catch {
+    return '2.0.0';
+  }
+})();
 
 const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
 const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
@@ -545,6 +580,457 @@ export function createHub({
   }
 
   // -------------------------------------------------------------------------
+  // Hub-to-Hub Federation (core/federation.mjs — always-on default, strict Bearer auth)
+  // -------------------------------------------------------------------------
+  function loadOrInitFederationConfig() {
+    let parsed = null;
+    try {
+      const raw = store.getMeta('federation_config');
+      if (raw) parsed = JSON.parse(raw);
+    } catch {}
+    let changed = false;
+    if (!parsed || typeof parsed !== 'object') {
+      parsed = {};
+      changed = true;
+    }
+    if (typeof parsed.enabled !== 'boolean') {
+      parsed.enabled = true;
+      changed = true;
+    }
+    if (!parsed.nodeName || typeof parsed.nodeName !== 'string') {
+      parsed.nodeName = defaultNodeName();
+      changed = true;
+    } else {
+      const cleanName = sanitizeNodeName(parsed.nodeName);
+      if (cleanName !== parsed.nodeName) {
+        parsed.nodeName = cleanName;
+        changed = true;
+      }
+    }
+    if (!parsed.host || typeof parsed.host !== 'string') {
+      parsed.host = DEFAULT_FEDERATION_HOST;
+      changed = true;
+    }
+    if (!Number.isInteger(Number(parsed.port)) || Number(parsed.port) < 0 || Number(parsed.port) > 65535) {
+      parsed.port = DEFAULT_FEDERATION_PORT;
+      changed = true;
+    } else {
+      parsed.port = Number(parsed.port);
+    }
+    if (!parsed.token || typeof parsed.token !== 'string' || parsed.token.length < 16) {
+      parsed.token = generateFederationToken();
+      changed = true;
+    }
+    if (changed) {
+      parsed.updatedAt = Date.now();
+      store.setMeta('federation_config', JSON.stringify(parsed));
+    }
+    return parsed;
+  }
+
+  let persistedFederation = loadOrInitFederationConfig();
+  if (!Array.isArray(state.peers)) state.peers = [];
+
+  function getEffectiveFederationConfig() {
+    const envEnabled = process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+    const enabled =
+      envEnabled !== undefined && String(envEnabled).trim() !== ''
+        ? parseBool(envEnabled, persistedFederation.enabled)
+        : persistedFederation.enabled;
+    const envPortRaw = process.env.PERSONAL_HUB_FEDERATION_PORT;
+    let port = persistedFederation.port;
+    if (envPortRaw !== undefined && String(envPortRaw).trim() !== '') {
+      const n = Number(envPortRaw);
+      if (Number.isInteger(n) && n >= 0 && n <= 65535) port = n;
+    }
+    const host = String(process.env.PERSONAL_HUB_FEDERATION_HOST || persistedFederation.host || DEFAULT_FEDERATION_HOST).trim() || DEFAULT_FEDERATION_HOST;
+    const nodeName = sanitizeNodeName(process.env.PERSONAL_HUB_FEDERATION_NAME || persistedFederation.nodeName || defaultNodeName());
+    const token = String(process.env.PERSONAL_HUB_FEDERATION_TOKEN || persistedFederation.token || '').trim();
+    const envDisc = process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+    const discoveryEnabled =
+      envDisc !== undefined && String(envDisc).trim() !== ''
+        ? parseBool(envDisc, true)
+        : true;
+    const envDiscPort = Number(process.env.PERSONAL_HUB_FEDERATION_DISCOVERY_PORT);
+    const discoveryPort = Number.isInteger(envDiscPort) && envDiscPort > 0 && envDiscPort <= 65535
+      ? envDiscPort
+      : DEFAULT_DISCOVERY_PORT;
+    return { enabled, host, port, nodeName, token, discoveryEnabled, discoveryPort };
+  }
+
+  function sanitizePeerPublic(peer) {
+    if (!peer) return null;
+    return {
+      name: peer.name,
+      url: peer.url,
+      tokenMasked: maskToken(peer.token),
+      enabled: peer.enabled !== false,
+      remoteNodeName: peer.remoteNodeName || '',
+      lastSeenAt: peer.lastSeenAt ?? null,
+      lastError: peer.lastError || null,
+      createdAt: peer.createdAt || 0,
+      updatedAt: peer.updatedAt || 0,
+    };
+  }
+
+  function findConfiguredPeer(peerIdentifier) {
+    const slug = sanitizePeerSlug(peerIdentifier);
+    if (!slug) return null;
+    const exact = state.peers.find((p) => sanitizePeerSlug(p.name) === slug);
+    if (exact) return exact;
+    const byRemote = state.peers.filter((p) => p.remoteNodeName && sanitizeNodeName(p.remoteNodeName) === slug);
+    return byRemote.length === 1 ? byRemote[0] : null;
+  }
+
+  function upsertPeerState({ name, url, token, enabled = true, remoteNodeName = '', lastSeenAt = null, lastError = null }) {
+    const slug = sanitizePeerSlug(name);
+    const now = Date.now();
+    const existingIdx = state.peers.findIndex((p) => sanitizePeerSlug(p.name) === slug);
+    const prev = existingIdx >= 0 ? state.peers[existingIdx] : null;
+    const peer = {
+      name: slug,
+      url,
+      token,
+      enabled: enabled !== false,
+      remoteNodeName: remoteNodeName || prev?.remoteNodeName || '',
+      lastSeenAt: lastSeenAt ?? prev?.lastSeenAt ?? null,
+      lastError,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+    if (existingIdx >= 0) state.peers[existingIdx] = peer;
+    else state.peers.push(peer);
+    state.peers.sort((a, b) => a.name.localeCompare(b.name));
+    store.upsertPeer(peer);
+    return peer;
+  }
+
+  // TV-style 6-digit single-use PIN pairing window (in-memory only, max 5 attempts, 3-min TTL)
+  const PAIRING_TTL_MS = 3 * 60 * 1000;
+  const PAIRING_MAX_ATTEMPTS = 5;
+  let pairingWindow = null;
+
+  function closePairingWindow() {
+    if (pairingWindow?.timer) {
+      clearTimeout(pairingWindow.timer);
+    }
+    pairingWindow = null;
+  }
+
+  function getActivePairingWindow() {
+    if (!pairingWindow) return null;
+    if (Date.now() >= pairingWindow.expiresAt || pairingWindow.attemptsRemaining <= 0) {
+      closePairingWindow();
+      return null;
+    }
+    return pairingWindow;
+  }
+
+  function getPairingWindowPublic() {
+    const w = getActivePairingWindow();
+    if (!w) return { open: false, expiresAt: null, attemptsRemaining: 0 };
+    return {
+      open: true,
+      expiresAt: w.expiresAt,
+      attemptsRemaining: w.attemptsRemaining,
+    };
+  }
+
+  function resolveAdvertisedHost(cfgHost) {
+    if (cfgHost && cfgHost !== '::' && cfgHost !== '0.0.0.0' && cfgHost !== '::0') {
+      return cfgHost.includes(':') && !cfgHost.startsWith('[') ? `[${cfgHost}]` : cfgHost;
+    }
+    const rawHost = String(osHostname() || 'localhost').trim();
+    if (process.platform === 'darwin') {
+      const base = rawHost.replace(/\.local\.?$/i, '');
+      return `${base}.local`;
+    }
+    return rawHost;
+  }
+
+  function getLocalAdvertisedUrl() {
+    const cfg = getEffectiveFederationConfig();
+    const srv = federationServer.getStatus();
+    const activePort = srv.port ?? cfg.port;
+    const advertisedHost = resolveAdvertisedHost(cfg.host);
+    return { url: `http://${advertisedHost}:${activePort}`, port: activePort, advertisedHost };
+  }
+
+  function openPairingWindow({ ttlMs = PAIRING_TTL_MS } = {}) {
+    closePairingWindow();
+    const effectiveTtl = Math.min(10 * 60 * 1000, Math.max(5000, Number(ttlMs) || PAIRING_TTL_MS));
+    const pin = generatePairingPin();
+    const expiresAt = Date.now() + effectiveTtl;
+    const timer = setTimeout(() => {
+      if (pairingWindow && pairingWindow.pin === pin) {
+        pairingWindow = null;
+        addLog('Federation PIN pairing window expired');
+      }
+    }, effectiveTtl);
+    timer.unref?.();
+    pairingWindow = {
+      pin,
+      expiresAt,
+      attemptsRemaining: PAIRING_MAX_ATTEMPTS,
+      maxAttempts: PAIRING_MAX_ATTEMPTS,
+      timer,
+    };
+    const cfg = getEffectiveFederationConfig();
+    const { url, port, advertisedHost } = getLocalAdvertisedUrl();
+    addLog(`Federation PIN pairing window opened (${Math.round(effectiveTtl / 1000)}s, max ${PAIRING_MAX_ATTEMPTS} attempts)`);
+    return {
+      ok: true,
+      open: true,
+      pin,
+      pinFormatted: formatPairingPin(pin),
+      expiresAt,
+      ttlSeconds: Math.round(effectiveTtl / 1000),
+      attemptsRemaining: PAIRING_MAX_ATTEMPTS,
+      nodeName: cfg.nodeName,
+      host: advertisedHost,
+      port,
+      url,
+    };
+  }
+
+  function handleInboundPairPin(body = {}) {
+    const w = getActivePairingWindow();
+    if (!w) {
+      return { ok: false, statusCode: 403, error: 'Pairing window is closed' };
+    }
+    const submittedPin = String(body.pin || '').replace(/[\s-]+/g, '').trim();
+    if (!submittedPin || !timingSafeStringEqual(submittedPin, w.pin)) {
+      w.attemptsRemaining -= 1;
+      const left = Math.max(0, w.attemptsRemaining);
+      if (left <= 0) {
+        closePairingWindow();
+        addLog('Federation PIN pairing window locked out and closed after max failed attempts');
+      }
+      return {
+        ok: false,
+        statusCode: 401,
+        error: left <= 0 ? 'Invalid pairing PIN; pairing window closed after max attempts' : 'Invalid pairing PIN',
+        attemptsRemaining: left,
+      };
+    }
+
+    // Valid PIN — burn immediately (single-use) before exchanging permanent 256-bit tokens
+    closePairingWindow();
+
+    const peerSlug = sanitizePeerSlug(body.name);
+    if (!peerSlug) {
+      return { ok: false, statusCode: 400, error: 'Valid joining node name is required' };
+    }
+    const urlRes = normalizePeerUrl(body.url);
+    if (!urlRes.ok) {
+      return { ok: false, statusCode: 400, error: urlRes.error };
+    }
+    const remoteToken = String(body.token || '').trim();
+    if (!remoteToken || remoteToken.length < 16) {
+      return { ok: false, statusCode: 400, error: 'Valid joining node Bearer token is required' };
+    }
+
+    const saved = upsertPeerState({
+      name: peerSlug,
+      url: urlRes.url,
+      token: remoteToken,
+      enabled: true,
+      remoteNodeName: peerSlug,
+      lastSeenAt: Date.now(),
+      lastError: null,
+    });
+    const cfg = getEffectiveFederationConfig();
+    const { url: localUrl } = getLocalAdvertisedUrl();
+    addLog(`Federation PIN mutual pairing completed with "${saved.name}" (${saved.url})`);
+    return {
+      ok: true,
+      paired: true,
+      name: cfg.nodeName,
+      url: localUrl,
+      token: cfg.token,
+      peer: sanitizePeerPublic(saved),
+    };
+  }
+
+  function getDiscoverableAgentsSummary() {
+    const cfg = getEffectiveFederationConfig();
+    return Object.values(state.agents)
+      .map(enrichAgent)
+      .filter((a) => a.discoverable !== false)
+      .map((a) => ({
+        name: a.name,
+        displayName: a.displayName || a.name,
+        agentType: a.agentType || 'lead',
+        role: a.role || '',
+        description: a.description || '',
+        capabilities: Array.isArray(a.capabilities) ? a.capabilities : [],
+        tags: Array.isArray(a.tags) ? a.tags : [],
+        status: a.effectiveStatus || a.status || 'online',
+        effectiveStatus: a.effectiveStatus || a.status || 'online',
+        lastHeartbeatAt: a.lastHeartbeatAt || 0,
+        nodeName: cfg.nodeName,
+      }));
+  }
+
+  async function handleInboundFederationDeliver(body = {}) {
+    const rawTarget = String(body.targetAgent || body.target || '').trim().replace(/^@+/, '');
+    const message = String(body.message || '').trim();
+    if (!rawTarget) return { ok: false, statusCode: 400, error: 'targetAgent is required' };
+    if (!message) return { ok: false, statusCode: 400, error: 'message is required' };
+
+    const target = resolveAgentTarget(rawTarget);
+    const cfg = getEffectiveFederationConfig();
+    if (!target) {
+      return {
+        ok: false,
+        statusCode: 404,
+        error: `Target agent "${rawTarget}" not found on node "${cfg.nodeName}"`,
+      };
+    }
+
+    const kindRaw = String(body.kind || 'direct').trim().toLowerCase();
+    const kind = VALID_MESSAGE_KINDS.has(kindRaw) ? kindRaw : 'direct';
+    const topic = String(body.topic || `agent.${kind}`).trim();
+    const fromNode = sanitizeNodeName(body.fromNode || '');
+    let remoteFrom = String(body.from || '').trim() || (fromNode ? `${fromNode}:personal-hub` : 'remote:personal-hub');
+    if (fromNode && !remoteFrom.includes(':')) {
+      remoteFrom = `${fromNode}:${remoteFrom}`;
+    }
+    const title = String(body.title || `Message from ${remoteFrom}`).trim();
+    const inReplyTo = String(body.inReplyTo || '').trim();
+    let threadId = String(body.threadId || '').trim();
+    if (!threadId && inReplyTo) {
+      const parent = state.notifications.find((n) => n.id === inReplyTo);
+      if (parent) threadId = parent.threadId || parent.id;
+    }
+    if (!threadId) threadId = randomUUID();
+
+    const rt = resolveRuntimeAdapter(undefined, target);
+    if (!rt.ok) {
+      return { ok: false, statusCode: rt.statusCode || 400, error: rt.error };
+    }
+    const envelope = [
+      '[Personal Hub Message]',
+      `Kind: ${kind}`,
+      `From: ${remoteFrom}`,
+      `To: ${target.name} (${target.conversationId})`,
+      `Thread: ${threadId}`,
+      `Title: ${title}`,
+      '',
+      message,
+    ].join('\n');
+    const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
+    const delivery = { adapter: rt.adapter.name, federated: true, ...rawDelivery };
+
+    const extraPayload =
+      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+        ? body.payload
+        : null;
+
+    const record = pushNotification({
+      kind: 'agent_message',
+      messageKind: kind,
+      topic,
+      from: remoteFrom,
+      to: target.name,
+      threadId,
+      inReplyTo,
+      title,
+      subtitle: `[federated/${kind}] → ${target.name} (${target.conversationId.slice(0, 8)}…)`,
+      message,
+      payload: extraPayload,
+      delivery,
+      read: true,
+    });
+    addLog(
+      `Federated inbound [${kind}] ${remoteFrom} → ${target.name}: ${
+        delivery.ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')'
+      }`
+    );
+    return {
+      ok: Boolean(delivery.ok),
+      delivered: Boolean(delivery.ok),
+      nodeName: cfg.nodeName,
+      target: target.name,
+      threadId,
+      notificationId: record.id,
+      ...(delivery.ok ? {} : { error: delivery.error || 'Delivery failed' }),
+    };
+  }
+
+  const federationServer = createFederationServer({
+    getConfig: getEffectiveFederationConfig,
+    getInfo: () => {
+      const cfg = getEffectiveFederationConfig();
+      const discoverableCount = Object.values(state.agents).filter((a) => a.discoverable !== false).length;
+      return {
+        nodeName: cfg.nodeName,
+        version: HUB_PKG_VERSION,
+        agentCount: discoverableCount,
+        totalAgents: Object.keys(state.agents).length,
+      };
+    },
+    getDiscoverableAgents: getDiscoverableAgentsSummary,
+    onDeliver: handleInboundFederationDeliver,
+    onPairPin: handleInboundPairPin,
+    onLog: addLog,
+  });
+
+  let lanDiscoveryResponder = null;
+
+  function getPublicFederationStatus() {
+    const cfg = getEffectiveFederationConfig();
+    const srv = federationServer.getStatus();
+    const { url: advertisedUrl } = getLocalAdvertisedUrl();
+    return {
+      enabled: cfg.enabled,
+      nodeName: cfg.nodeName,
+      host: cfg.host,
+      configuredPort: cfg.port,
+      listening: srv.listening,
+      boundHost: srv.host,
+      port: srv.port ?? cfg.port,
+      url: advertisedUrl,
+      tokenMasked: maskToken(cfg.token),
+      lastError: srv.lastError,
+      pairing: getPairingWindowPublic(),
+      peerCount: state.peers.length,
+      enabledPeerCount: state.peers.filter((p) => p.enabled !== false).length,
+    };
+  }
+
+  async function startFederation() {
+    const cfg = getEffectiveFederationConfig();
+    if (!cfg.enabled) {
+      closePairingWindow();
+      try { lanDiscoveryResponder?.stop(); } catch {}
+      lanDiscoveryResponder = null;
+      federationServer.stop();
+      return { ok: true, enabled: false, listening: false };
+    }
+    const res = await federationServer.start({ host: cfg.host, port: cfg.port });
+    if (res.ok && cfg.discoveryEnabled && !lanDiscoveryResponder) {
+      lanDiscoveryResponder = createLanDiscoveryResponder({
+        port: cfg.discoveryPort,
+        getAnnouncement: () => {
+          const cur = getEffectiveFederationConfig();
+          const { url, port } = getLocalAdvertisedUrl();
+          return {
+            nodeName: cur.nodeName,
+            url,
+            port,
+            pairingOpen: Boolean(getActivePairingWindow()),
+            version: HUB_PKG_VERSION,
+          };
+        },
+        onLog: addLog,
+      });
+      lanDiscoveryResponder.start();
+    }
+    return res;
+  }
+
+  // -------------------------------------------------------------------------
   // Markdown memory FTS5 index (core/memory.mjs — opens lazily on first query)
   // -------------------------------------------------------------------------
   const memoryIndex = createMemoryIndex({
@@ -982,6 +1468,7 @@ export function createHub({
         dataDir: DATA_DIR,
         socketPath: SOCK_PATH,
         timezone: DEFAULT_TZ,
+        federation: getPublicFederationStatus(),
         counts: {
           agents: agents.length,
           onlineAgents: agents.filter((a) => a.effectiveStatus === 'online' || a.effectiveStatus === 'idle' || a.effectiveStatus === 'busy').length,
@@ -989,6 +1476,7 @@ export function createHub({
           activeSchedules,
           watchers: state.schedules.filter((s) => s.triggerType === 'watcher').length,
           runningWatchers: watcherManager.getRunningCount(),
+          peers: state.peers.length,
           notifications: state.notifications.length,
           unreadNotifications,
           inboxMessages: inboxItems.length,
@@ -1059,6 +1547,7 @@ export function createHub({
           .map(enrichAgent)
           .sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0)),
         schedules: state.schedules.map(enrichSchedule),
+        peers: state.peers.map(sanitizePeerPublic),
         notifications: visibleNotifs,
         logs: state.logs.slice(0, 60),
       };
@@ -1651,7 +2140,14 @@ export function createHub({
     },
 
     discoverAgents(params = {}) {
-      let list = Object.values(state.agents).map(enrichAgent);
+      const peerFilter = sanitizePeerSlug(params.peer || '');
+      const enabledPeers = state.peers.filter((p) => p.enabled !== false);
+      const hasPeers = enabledPeers.length > 0;
+      const includePeers =
+        params.includePeers !== undefined && params.includePeers !== null
+          ? parseBool(params.includePeers, false)
+          : Boolean(peerFilter || hasPeers);
+
       const includeHidden = parseBool(params.includeHidden, false);
       const agentType = String(params.agentType || '').trim().toLowerCase();
       const reportsToFilter = String(params.reportsTo || '').trim();
@@ -1663,9 +2159,12 @@ export function createHub({
       const sub = String(params.subscription || '').trim().toLowerCase();
       const q = String(params.query || '').trim().toLowerCase();
 
-      if (!includeHidden) list = list.filter((a) => a.discoverable !== false);
-      if (agentType) list = list.filter((a) => (a.agentType || 'lead').toLowerCase() === agentType);
-      if (reportsToFilter) {
+      const filterList = (items, isRemote = false) => {
+        let list = items;
+        if (!isRemote && !includeHidden) list = list.filter((a) => a.discoverable !== false);
+        if (agentType) list = list.filter((a) => (a.agentType || 'lead').toLowerCase() === agentType);
+        if (reportsToFilter) {
+          if (isRemote) return [];
         const cleaned = reportsToFilter.replace(/^@+/, '');
         const targetIds = new Set([cleaned.toLowerCase()]);
         const cleanedSlug = slugify(cleaned);
@@ -1686,18 +2185,25 @@ export function createHub({
         list = list.filter((a) => (a.capabilities || []).some((c) => c.toLowerCase().includes(capability)));
       }
       if (workspaceFilter) {
+        if (isRemote) return [];
         list = list.filter((a) => normalizeWorkspacePath(a.workspace) === workspaceFilter);
       }
       if (projectId) {
+        if (isRemote) return [];
         list = list.filter((a) => String(a.projectId || '').trim() === projectId);
       }
       if (tag) list = list.filter((a) => (a.tags || []).some((t) => t.toLowerCase() === tag));
       if (status) list = list.filter((a) => a.effectiveStatus === status || a.status === status);
-      if (sub) list = list.filter((a) => (a.subscriptions || []).some((pat) => matchTopic(pat, sub)));
+      if (sub) {
+        if (isRemote) return [];
+        list = list.filter((a) => (a.subscriptions || []).some((pat) => matchTopic(pat, sub)));
+      }
       if (q) {
         list = list.filter((a) =>
           [
             a.name,
+            a.agentName,
+            a.peer,
             a.displayName,
             a.agentType,
             a.reportsTo,
@@ -1717,20 +2223,103 @@ export function createHub({
             .includes(q)
         );
       }
-      list.sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0));
-      const total = list.length;
-      const offset = Math.max(0, Number.isFinite(Number(params.offset)) ? Math.floor(Number(params.offset)) : 0);
-      const rawLimit = params.limit !== undefined && params.limit !== null && params.limit !== ''
-        ? Math.floor(Number(params.limit))
-        : null;
-      let paged = offset > 0 ? list.slice(offset) : list;
-      if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit >= 0) {
-        paged = paged.slice(0, rawLimit);
+        return list;
+      };
+
+      const finalize = (combined, peerErrors = []) => {
+        combined.sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0));
+        const total = combined.length;
+        const offset = Math.max(0, Number.isFinite(Number(params.offset)) ? Math.floor(Number(params.offset)) : 0);
+        const rawLimit = params.limit !== undefined && params.limit !== null && params.limit !== ''
+          ? Math.floor(Number(params.limit))
+          : null;
+        let paged = offset > 0 ? combined.slice(offset) : combined;
+        if (rawLimit !== null && Number.isFinite(rawLimit) && rawLimit >= 0) {
+          paged = paged.slice(0, rawLimit);
+        }
+        if (parseBool(params.compact, false)) {
+          paged = paged.map(({ handoffHistory: _hh, metadata: _md, ...rest }) => rest);
+        }
+        return {
+          ok: true,
+          count: paged.length,
+          total,
+          ...(offset ? { offset } : {}),
+          agents: paged,
+          ...(peerErrors.length ? { peerErrors } : {}),
+        };
+      };
+
+      const localFiltered = peerFilter
+        ? []
+        : filterList(Object.values(state.agents).map(enrichAgent), false);
+
+      const peersToQuery = peerFilter
+        ? (() => {
+            const p = findConfiguredPeer(peerFilter);
+            return p ? [p] : [];
+          })()
+        : (includePeers ? enabledPeers : []);
+
+      // Stay synchronous when no remote peers need to be fetched
+      if (!peersToQuery.length) {
+        const peerErrors = peerFilter ? [{ peer: peerFilter, error: `Peer "${peerFilter}" not found` }] : [];
+        return finalize(localFiltered, peerErrors);
       }
-      if (parseBool(params.compact, false)) {
-        paged = paged.map(({ handoffHistory: _hh, metadata: _md, ...rest }) => rest);
-      }
-      return { ok: true, count: paged.length, total, ...(offset ? { offset } : {}), agents: paged };
+
+      return (async () => {
+        const remoteAgents = [];
+        const peerErrors = [];
+        const peerResults = await runWithConcurrency(peersToQuery, BOUNDED_CONCURRENCY, async (peer) => {
+          if (peer.enabled === false) {
+            return { peer, ok: false, error: `Peer "${peer.name}" is disabled` };
+          }
+          const res = await fetchPeerAgents(peer, { timeoutMs: 3000 });
+          const now = Date.now();
+          if (res.ok && res.data?.ok !== false) {
+            peer.lastSeenAt = now;
+            peer.lastError = null;
+            if (res.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(res.data.nodeName);
+            peer.updatedAt = now;
+            store.upsertPeer(peer);
+            const items = Array.isArray(res.data?.agents) ? res.data.agents : [];
+            return {
+              peer,
+              ok: true,
+              agents: items.map((ra) => ({
+                name: `${peer.name}:${ra.name}`,
+                agentName: ra.name,
+                peer: peer.name,
+                remote: true,
+                remoteNodeName: res.data?.nodeName || peer.remoteNodeName || peer.name,
+                displayName: ra.displayName || ra.name,
+                agentType: ra.agentType || 'lead',
+                role: ra.role || '',
+                description: ra.description || '',
+                capabilities: Array.isArray(ra.capabilities) ? ra.capabilities : [],
+                tags: Array.isArray(ra.tags) ? ra.tags : [],
+                status: ra.status || ra.effectiveStatus || 'online',
+                effectiveStatus: ra.effectiveStatus || ra.status || 'online',
+                lastHeartbeatAt: Number(ra.lastHeartbeatAt) || 0,
+              })),
+            };
+          }
+          peer.lastError = res.error || 'Unreachable';
+          peer.updatedAt = now;
+          store.upsertPeer(peer);
+          return { peer, ok: false, error: peer.lastError };
+        });
+
+        for (const pr of peerResults) {
+          if (!pr) continue;
+          if (pr.ok) {
+            remoteAgents.push(...filterList(pr.agents, true));
+          } else {
+            peerErrors.push({ peer: pr.peer.name, url: pr.peer.url, error: pr.error });
+          }
+        }
+        return finalize(localFiltered.concat(remoteAgents), peerErrors);
+      })();
     },
 
     async inspectAgentMetadata(params = {}) {
@@ -1766,6 +2355,105 @@ export function createHub({
       }
 
       const deliverSingle = async (rawTarget, resolvedThreadId) => {
+        const extraPayload =
+          params.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)
+            ? params.payload
+            : null;
+
+        const parsedPeer = parsePeerTarget(rawTarget);
+        if (parsedPeer) {
+          const peer = findConfiguredPeer(parsedPeer.peer);
+          if (!peer) {
+            return {
+              ok: false,
+              target: String(rawTarget || ''),
+              error: `Peer "${parsedPeer.peer}" not found (configure via "personal-hub peer add" or hub_peers)`,
+            };
+          }
+          if (peer.enabled === false) {
+            return {
+              ok: false,
+              target: `${peer.name}:${parsedPeer.agent}`,
+              error: `Peer "${peer.name}" is disabled`,
+            };
+          }
+          const cfg = getEffectiveFederationConfig();
+          const outboundFrom = from.includes(':') ? from : `${cfg.nodeName}:${from}`;
+          const effectiveThreadId = resolvedThreadId || randomUUID();
+          const remoteRes = await deliverToPeer(
+            peer,
+            {
+              targetAgent: parsedPeer.agent,
+              from: outboundFrom,
+              fromNode: cfg.nodeName,
+              kind,
+              topic,
+              title,
+              message,
+              threadId: effectiveThreadId,
+              inReplyTo,
+              payload: extraPayload,
+            },
+            { timeoutMs: 15000 }
+          );
+          const now = Date.now();
+          const ok = Boolean(remoteRes.ok && remoteRes.data?.ok !== false);
+          if (ok) {
+            peer.lastSeenAt = now;
+            peer.lastError = null;
+            if (remoteRes.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(remoteRes.data.nodeName);
+          } else {
+            peer.lastError = remoteRes.error || remoteRes.data?.error || 'Remote delivery failed';
+          }
+          peer.updatedAt = now;
+          store.upsertPeer(peer);
+
+          const targetLabel = `${peer.name}:${parsedPeer.agent}`;
+          const delivery = {
+            adapter: 'federation',
+            ok,
+            peer: peer.name,
+            remoteNode: remoteRes.data?.nodeName || peer.remoteNodeName || peer.name,
+            latencyMs: remoteRes.latencyMs,
+            ...(ok ? {} : { error: peer.lastError }),
+          };
+          const record = pushNotification({
+            kind: 'agent_message',
+            messageKind: kind,
+            topic,
+            from,
+            to: targetLabel,
+            threadId: effectiveThreadId,
+            inReplyTo,
+            title,
+            subtitle: `[${kind}] → ${targetLabel} (remote)`,
+            message,
+            payload: extraPayload,
+            delivery,
+            read: true,
+          });
+          addLog(
+            `Federated outbound [${kind}] ${from} → ${targetLabel}: ${
+              ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')'
+            }`
+          );
+          return {
+            ok,
+            remote: true,
+            peer: peer.name,
+            agentName: parsedPeer.agent,
+            target: targetLabel,
+            runtime: 'federation',
+            kind,
+            topic,
+            threadId: effectiveThreadId,
+            inReplyTo,
+            delivery,
+            notification: record,
+            ...(ok ? {} : { error: delivery.error }),
+          };
+        }
+
         const target = resolveAgentTarget(rawTarget);
         if (!target) {
           return { ok: false, target: String(rawTarget || ''), error: `Target agent "${rawTarget || ''}" not found in registry` };
@@ -1788,11 +2476,6 @@ export function createHub({
         ].join('\n');
         const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
         const delivery = { adapter: rt.adapter.name, ...rawDelivery };
-
-        const extraPayload =
-          params.payload && typeof params.payload === 'object' && !Array.isArray(params.payload)
-            ? params.payload
-            : null;
 
         const record = pushNotification({
           kind: 'agent_message',
@@ -2437,6 +3120,222 @@ export function createHub({
       });
     },
 
+    async peers(params = {}) {
+      const op = String(params.op || 'list').trim().toLowerCase();
+      if (op === 'status') {
+        return {
+          ok: true,
+          federation: getPublicFederationStatus(),
+          peers: state.peers.map(sanitizePeerPublic),
+        };
+      }
+      if (op === 'list') {
+        return {
+          ok: true,
+          count: state.peers.length,
+          federation: getPublicFederationStatus(),
+          peers: state.peers.map(sanitizePeerPublic),
+        };
+      }
+      if (op === 'add') {
+        const slug = sanitizePeerSlug(params.name);
+        if (!slug) return { ok: false, statusCode: 400, error: 'Valid peer name slug is required' };
+        const urlRes = normalizePeerUrl(params.url);
+        if (!urlRes.ok) return { ok: false, statusCode: 400, error: urlRes.error };
+        const token = String(params.token || '').trim();
+        if (!token || token.length < 8) {
+          return { ok: false, statusCode: 400, error: 'A valid peer Bearer token is required (min 8 chars)' };
+        }
+        const peer = upsertPeerState({
+          name: slug,
+          url: urlRes.url,
+          token,
+          enabled: params.enabled !== false,
+        });
+
+        let pingRes = null;
+        if (params.ping !== false) {
+          const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
+          const pingNow = Date.now();
+          if (info.ok && info.data?.ok !== false) {
+            peer.lastSeenAt = pingNow;
+            peer.lastError = null;
+            if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
+            pingRes = {
+              ok: true,
+              latencyMs: info.latencyMs,
+              remoteNodeName: peer.remoteNodeName,
+              version: info.data?.version || null,
+              agentCount: info.data?.agentCount ?? null,
+            };
+          } else {
+            peer.lastError = info.error || 'Unreachable';
+            pingRes = { ok: false, latencyMs: info.latencyMs, error: peer.lastError };
+          }
+          peer.updatedAt = pingNow;
+          store.upsertPeer(peer);
+        }
+        addLog(`Peer "${slug}" saved (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
+        return { ok: true, peer: sanitizePeerPublic(peer), ...(pingRes ? { ping: pingRes } : {}) };
+      }
+      if (op === 'remove' || op === 'delete') {
+        const slug = sanitizePeerSlug(params.name);
+        if (!slug) return { ok: false, statusCode: 400, error: 'Peer name is required' };
+        const idx = state.peers.findIndex((p) => sanitizePeerSlug(p.name) === slug);
+        if (idx === -1) return { ok: false, statusCode: 404, error: `Peer "${slug}" not found` };
+        const [removed] = state.peers.splice(idx, 1);
+        store.deletePeer(removed.name);
+        addLog(`Peer "${removed.name}" removed`);
+        return { ok: true, removed: removed.name };
+      }
+      if (op === 'ping') {
+        const filterName = sanitizePeerSlug(params.name || '');
+        const list = filterName
+          ? (() => {
+              const p = findConfiguredPeer(filterName);
+              return p ? [p] : [];
+            })()
+          : state.peers.filter((p) => p.enabled !== false);
+        if (filterName && !list.length) {
+          return { ok: false, statusCode: 404, error: `Peer "${filterName}" not found` };
+        }
+        const results = await runWithConcurrency(list, BOUNDED_CONCURRENCY, async (peer) => {
+          const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
+          const now = Date.now();
+          if (info.ok && info.data?.ok !== false) {
+            peer.lastSeenAt = now;
+            peer.lastError = null;
+            if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
+            peer.updatedAt = now;
+            store.upsertPeer(peer);
+            return {
+              name: peer.name,
+              url: peer.url,
+              ok: true,
+              latencyMs: info.latencyMs,
+              remoteNodeName: peer.remoteNodeName,
+              version: info.data?.version || null,
+              agentCount: info.data?.agentCount ?? null,
+            };
+          }
+          peer.lastError = info.error || 'Unreachable';
+          peer.updatedAt = now;
+          store.upsertPeer(peer);
+          return {
+            name: peer.name,
+            url: peer.url,
+            ok: false,
+            latencyMs: info.latencyMs,
+            error: peer.lastError,
+          };
+        });
+        const allOk = results.every((r) => r?.ok);
+        return { ok: results.length === 0 ? true : allOk, count: results.length, results };
+      }
+      return { ok: false, statusCode: 400, error: `Unknown peer op "${op}" (use status, list, add, remove, or ping)` };
+    },
+
+    getPairInfo() {
+      const cfg = getEffectiveFederationConfig();
+      const srv = federationServer.getStatus();
+      const { url, port } = getLocalAdvertisedUrl();
+      return {
+        ok: true,
+        enabled: cfg.enabled,
+        listening: srv.listening,
+        nodeName: cfg.nodeName,
+        host: cfg.host,
+        port,
+        url,
+        token: cfg.token,
+        pairCommand: `personal-hub peer add ${cfg.nodeName} --url ${url} --token ${cfg.token}`,
+      };
+    },
+
+    openPairing(params = {}) {
+      return openPairingWindow({ ttlMs: params.ttlMs });
+    },
+
+    closePairing() {
+      closePairingWindow();
+      return { ok: true, open: false };
+    },
+
+    async joinPeer(params = {}) {
+      const rawHost = String(params.url || params.host || '').trim();
+      const rawPin = String(params.pin || '').replace(/[\s-]+/g, '').trim();
+      if (!rawHost) return { ok: false, statusCode: 400, error: 'Target host or URL is required' };
+      if (!/^\d{6}$/.test(rawPin)) {
+        return { ok: false, statusCode: 400, error: 'A 6-digit pairing PIN is required' };
+      }
+      const norm = normalizeHostOrUrl(rawHost);
+      if (!norm.ok) return { ok: false, statusCode: 400, error: norm.error };
+
+      const cfg = getEffectiveFederationConfig();
+      const { url: localUrl } = getLocalAdvertisedUrl();
+      const localSelfUrl = params.selfUrl ? (normalizePeerUrl(params.selfUrl).url || localUrl) : localUrl;
+
+      const res = await pairWithPeerPin(
+        norm.url,
+        {
+          pin: rawPin,
+          name: cfg.nodeName,
+          url: localSelfUrl,
+          token: cfg.token,
+        },
+        { timeoutMs: 8000 }
+      );
+      if (!res.ok || !res.data?.ok) {
+        return {
+          ok: false,
+          statusCode: res.status || 502,
+          error: res.error || res.data?.error || 'PIN pairing failed',
+          ...(res.data?.attemptsRemaining !== undefined ? { attemptsRemaining: res.data.attemptsRemaining } : {}),
+        };
+      }
+      const remoteName = sanitizePeerSlug(params.name || res.data.name || '');
+      const remoteUrlNorm = normalizePeerUrl(res.data.url || norm.url);
+      const remoteToken = String(res.data.token || '').trim();
+      if (!remoteName || !remoteToken) {
+        return { ok: false, statusCode: 502, error: 'Remote hub returned incomplete pairing response' };
+      }
+      const saveUrl = params.preferTargetUrl === false && remoteUrlNorm.ok ? remoteUrlNorm.url : norm.url;
+      const saved = upsertPeerState({
+        name: remoteName,
+        url: saveUrl,
+        token: remoteToken,
+        enabled: true,
+        remoteNodeName: sanitizeNodeName(res.data.name || remoteName),
+        lastSeenAt: Date.now(),
+        lastError: null,
+      });
+      addLog(`Federation PIN mutual pairing joined "${saved.name}" (${saved.url})`);
+      return {
+        ok: true,
+        paired: true,
+        peer: sanitizePeerPublic(saved),
+        latencyMs: res.latencyMs,
+      };
+    },
+
+    async scanPeers(params = {}) {
+      const cfg = getEffectiveFederationConfig();
+      const srv = federationServer.getStatus();
+      const hubs = await scanNearbyHubs({
+        timeoutMs: params.timeoutMs || 1500,
+        port: cfg.discoveryPort,
+        excludeNodeName: cfg.nodeName,
+        excludePort: srv.port ?? cfg.port,
+      });
+      const existingByName = new Set(state.peers.map((p) => sanitizePeerSlug(p.name)));
+      const existingByRemote = new Set(state.peers.map((p) => sanitizeNodeName(p.remoteNodeName)).filter(Boolean));
+      const enriched = hubs.map((h) => ({
+        ...h,
+        alreadyPaired: existingByName.has(h.nodeName) || existingByRemote.has(h.nodeName),
+      }));
+      return { ok: true, count: enriched.length, hubs: enriched };
+    },
+
     reload() {
       addLog('Graceful reload requested; stopping watchers, checkpointing SQLite WAL, and exiting for supervisor restart');
       store.checkpoint();
@@ -2563,6 +3462,7 @@ export function createHub({
 
   function startScheduler({ initialDelayMs = 3000 } = {}) {
     watcherManager.syncSchedules(state.schedules);
+    startFederation().catch(() => {});
     if (!tickTimerRef) {
       tickTimerRef = setInterval(() => {
         schedulerTick().catch((e) => addLog(`Scheduler tick error: ${e.message}`));
@@ -2577,6 +3477,10 @@ export function createHub({
   }
 
   function stop({ flush = true } = {}) {
+    closePairingWindow();
+    try { lanDiscoveryResponder?.stop(); } catch {}
+    lanDiscoveryResponder = null;
+    try { federationServer.stop(); } catch {}
     try { watcherManager.stopAll(); } catch {}
     try { memoryIndex.close(); } catch {}
     if (tickTimerRef) {
@@ -2597,6 +3501,8 @@ export function createHub({
     ops,
     startIpcServer,
     startScheduler,
+    startFederation,
+    getFederationStatus: getPublicFederationStatus,
     schedulerTick,
     handleRpcRequest,
     stop,
