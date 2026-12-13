@@ -68,6 +68,8 @@ const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
 const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
 const MAX_HANDOFF_HISTORY = 50;
 const MAX_REPORTING_DEPTH = 4;
+const DEFAULT_PEER_DISCOVERY_CACHE_TTL_MS = 15000;
+const PEER_DISCOVERY_ERROR_CACHE_MAX_TTL_MS = 3000;
 
 const slugify = (s) =>
   String(s || '')
@@ -257,6 +259,10 @@ export function createHub({
   timezone,
   retention,
   tickIntervalMs = 15000,
+  peerDiscoveryCacheTtlMs,
+  federationRateLimitMax,
+  federationAuthRateLimitMax,
+  federationRateLimitWindowMs,
   onExit,
 } = {}) {
   const DATA_DIR = dataDir || process.env.PERSONAL_HUB_DATA_DIR || defaultDataDir;
@@ -682,6 +688,31 @@ export function createHub({
     return byRemote.length === 1 ? byRemote[0] : null;
   }
 
+  const effectivePeerDiscoveryCacheTtlMs = (() => {
+    if (peerDiscoveryCacheTtlMs !== undefined && peerDiscoveryCacheTtlMs !== null) {
+      const n = Number(peerDiscoveryCacheTtlMs);
+      if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+    }
+    const envRaw = process.env.PERSONAL_HUB_PEER_DISCOVERY_CACHE_TTL_MS;
+    if (envRaw !== undefined && String(envRaw).trim() !== '') {
+      const n = Number(envRaw);
+      if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+    }
+    return DEFAULT_PEER_DISCOVERY_CACHE_TTL_MS;
+  })();
+
+  const peerDiscoveryCache = new Map();
+  const inFlightPeerDiscovery = new Map();
+
+  function invalidatePeerDiscoveryCache(peerName) {
+    const slug = sanitizePeerSlug(peerName);
+    if (!slug) {
+      peerDiscoveryCache.clear();
+      return;
+    }
+    peerDiscoveryCache.delete(slug);
+  }
+
   function upsertPeerState({ name, url, token, enabled = true, remoteNodeName = '', lastSeenAt = null, lastError = null }) {
     const slug = sanitizePeerSlug(name);
     const now = Date.now();
@@ -702,7 +733,100 @@ export function createHub({
     else state.peers.push(peer);
     state.peers.sort((a, b) => a.name.localeCompare(b.name));
     store.upsertPeer(peer);
+    invalidatePeerDiscoveryCache(slug);
     return peer;
+  }
+
+  async function fetchCachedPeerAgents(peer, { fresh = false } = {}) {
+    if (peer.enabled === false) {
+      return { peer, ok: false, error: `Peer "${peer.name}" is disabled` };
+    }
+    const slug = sanitizePeerSlug(peer.name);
+    const now = Date.now();
+    if (!fresh && effectivePeerDiscoveryCacheTtlMs > 0) {
+      const cached = peerDiscoveryCache.get(slug);
+      if (cached && cached.url === peer.url && now < cached.expiresAt) {
+        return {
+          peer,
+          ok: cached.ok,
+          ...(cached.ok ? { agents: cached.agents } : { error: cached.error }),
+          cached: true,
+        };
+      }
+    }
+    if (!fresh) {
+      const existing = inFlightPeerDiscovery.get(slug);
+      if (existing && existing.url === peer.url) {
+        return existing.promise;
+      }
+    }
+
+    const targetUrl = peer.url;
+    const runPromise = (async () => {
+      const res = await fetchPeerAgents(peer, { timeoutMs: 3000 });
+      const doneAt = Date.now();
+      const stillConfigured = findConfiguredPeer(slug)?.url === targetUrl;
+      if (res.ok && res.data?.ok !== false) {
+        peer.lastSeenAt = doneAt;
+        peer.lastError = null;
+        if (res.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(res.data.nodeName);
+        peer.updatedAt = doneAt;
+        if (stillConfigured) store.upsertPeer(peer);
+        const items = Array.isArray(res.data?.agents) ? res.data.agents : [];
+        const mappedAgents = items.map((ra) => ({
+          name: `${peer.name}:${ra.name}`,
+          agentName: ra.name,
+          peer: peer.name,
+          remote: true,
+          remoteNodeName: res.data?.nodeName || peer.remoteNodeName || peer.name,
+          displayName: ra.displayName || ra.name,
+          agentType: ra.agentType || 'lead',
+          role: ra.role || '',
+          description: ra.description || '',
+          capabilities: Array.isArray(ra.capabilities) ? ra.capabilities : [],
+          tags: Array.isArray(ra.tags) ? ra.tags : [],
+          status: ra.status || ra.effectiveStatus || 'online',
+          effectiveStatus: ra.effectiveStatus || ra.status || 'online',
+          lastHeartbeatAt: Number(ra.lastHeartbeatAt) || 0,
+        }));
+        if (effectivePeerDiscoveryCacheTtlMs > 0 && stillConfigured) {
+          peerDiscoveryCache.set(slug, {
+            ok: true,
+            url: targetUrl,
+            agents: mappedAgents,
+            error: null,
+            fetchedAt: doneAt,
+            expiresAt: doneAt + effectivePeerDiscoveryCacheTtlMs,
+          });
+        }
+        return { peer, ok: true, agents: mappedAgents };
+      }
+      peer.lastError = res.error || 'Unreachable';
+      peer.updatedAt = doneAt;
+      if (stillConfigured) store.upsertPeer(peer);
+      if (effectivePeerDiscoveryCacheTtlMs > 0 && stillConfigured) {
+        const errTtl = Math.min(effectivePeerDiscoveryCacheTtlMs, PEER_DISCOVERY_ERROR_CACHE_MAX_TTL_MS);
+        if (errTtl > 0) {
+          peerDiscoveryCache.set(slug, {
+            ok: false,
+            url: targetUrl,
+            agents: [],
+            error: peer.lastError,
+            fetchedAt: doneAt,
+            expiresAt: doneAt + errTtl,
+          });
+        }
+      }
+      return { peer, ok: false, error: peer.lastError };
+    })().finally(() => {
+      const cur = inFlightPeerDiscovery.get(slug);
+      if (cur && cur.promise === runPromise) {
+        inFlightPeerDiscovery.delete(slug);
+      }
+    });
+
+    inFlightPeerDiscovery.set(slug, { url: targetUrl, promise: runPromise });
+    return runPromise;
   }
 
   // TV-style 6-digit single-use PIN pairing window (in-memory only, max 5 attempts, 3-min TTL)
@@ -1130,6 +1254,9 @@ export function createHub({
     onPairPin: handleInboundPairPin,
     onReceiveFile: handleInboundFileReceive,
     onLog: addLog,
+    ...(federationRateLimitMax !== undefined ? { rateLimitMax: federationRateLimitMax } : {}),
+    ...(federationAuthRateLimitMax !== undefined ? { authRateLimitMax: federationAuthRateLimitMax } : {}),
+    ...(federationRateLimitWindowMs !== undefined ? { rateLimitWindowMs: federationRateLimitWindowMs } : {}),
   });
 
   let lanDiscoveryResponder = null;
@@ -2424,47 +2551,12 @@ export function createHub({
       }
 
       return (async () => {
+        const fresh = parseBool(params.fresh, false);
         const remoteAgents = [];
         const peerErrors = [];
-        const peerResults = await runWithConcurrency(peersToQuery, BOUNDED_CONCURRENCY, async (peer) => {
-          if (peer.enabled === false) {
-            return { peer, ok: false, error: `Peer "${peer.name}" is disabled` };
-          }
-          const res = await fetchPeerAgents(peer, { timeoutMs: 3000 });
-          const now = Date.now();
-          if (res.ok && res.data?.ok !== false) {
-            peer.lastSeenAt = now;
-            peer.lastError = null;
-            if (res.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(res.data.nodeName);
-            peer.updatedAt = now;
-            store.upsertPeer(peer);
-            const items = Array.isArray(res.data?.agents) ? res.data.agents : [];
-            return {
-              peer,
-              ok: true,
-              agents: items.map((ra) => ({
-                name: `${peer.name}:${ra.name}`,
-                agentName: ra.name,
-                peer: peer.name,
-                remote: true,
-                remoteNodeName: res.data?.nodeName || peer.remoteNodeName || peer.name,
-                displayName: ra.displayName || ra.name,
-                agentType: ra.agentType || 'lead',
-                role: ra.role || '',
-                description: ra.description || '',
-                capabilities: Array.isArray(ra.capabilities) ? ra.capabilities : [],
-                tags: Array.isArray(ra.tags) ? ra.tags : [],
-                status: ra.status || ra.effectiveStatus || 'online',
-                effectiveStatus: ra.effectiveStatus || ra.status || 'online',
-                lastHeartbeatAt: Number(ra.lastHeartbeatAt) || 0,
-              })),
-            };
-          }
-          peer.lastError = res.error || 'Unreachable';
-          peer.updatedAt = now;
-          store.upsertPeer(peer);
-          return { peer, ok: false, error: peer.lastError };
-        });
+        const peerResults = await runWithConcurrency(peersToQuery, BOUNDED_CONCURRENCY, (peer) =>
+          fetchCachedPeerAgents(peer, { fresh })
+        );
 
         for (const pr of peerResults) {
           if (!pr) continue;
@@ -3343,6 +3435,7 @@ export function createHub({
         if (idx === -1) return { ok: false, statusCode: 404, error: `Peer "${slug}" not found` };
         const [removed] = state.peers.splice(idx, 1);
         store.deletePeer(removed.name);
+        invalidatePeerDiscoveryCache(removed.name);
         addLog(`Peer "${removed.name}" removed`);
         emitPeerRemovedEvent(removed.name);
         return { ok: true, removed: removed.name };
@@ -3362,6 +3455,7 @@ export function createHub({
         }
         peer.updatedAt = Date.now();
         store.upsertPeer(peer);
+        invalidatePeerDiscoveryCache(peer.name);
         let pingRes = null;
         if (params.ping !== false) {
           const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
@@ -3399,6 +3493,7 @@ export function createHub({
           return { ok: false, statusCode: 404, error: `Peer "${filterName}" not found` };
         }
         const results = await runWithConcurrency(list, BOUNDED_CONCURRENCY, async (peer) => {
+          invalidatePeerDiscoveryCache(peer.name);
           const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
           const now = Date.now();
           if (info.ok && info.data?.ok !== false) {
@@ -3862,6 +3957,8 @@ export function createHub({
 
   function stop({ flush = true } = {}) {
     closePairingWindow();
+    peerDiscoveryCache.clear();
+    inFlightPeerDiscovery.clear();
     try { lanDiscoveryResponder?.stop(); } catch {}
     lanDiscoveryResponder = null;
     try { federationServer.stop(); } catch {}
@@ -3887,6 +3984,7 @@ export function createHub({
     startScheduler,
     startFederation,
     getFederationStatus: getPublicFederationStatus,
+    getFederationStats: () => federationServer.getStats(),
     schedulerTick,
     handleRpcRequest,
     stop,

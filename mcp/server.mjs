@@ -268,6 +268,7 @@ const TOOLS = [
         query: { type: 'string', description: 'Free-text search across name, agentType, reportsTo, role, description, capabilities, tags, subscriptions, workspace, projectId, and previousConversationId.' },
         includePeers: { type: 'boolean', description: 'Include discoverable agents from paired remote peer hubs (defaults to true when peers are configured; pass false for local-only discovery).' },
         peer: { type: 'string', description: 'Filter discovery strictly to a specific paired peer hub slug.' },
+        fresh: { type: 'boolean', description: 'Bypass the short (15s) per-peer remote discovery cache and force a live fetch from paired peer hubs (default: false).' },
         compact: { type: 'boolean', description: 'Omit bulky handoffHistory and metadata arrays/objects for concise context-efficient discovery (default: false).' },
         limit: { type: 'number', description: 'Optional maximum number of agent records to return.' },
         offset: { type: 'number', description: 'Optional zero-based offset for pagination (default: 0).' },

@@ -4411,7 +4411,157 @@ if (op === 'spawn') {
       assert.equal(cliTransfers.ok, true);
       assert.ok(cliTransfers.transfers.length >= 2, 'peer transfers CLI must list recent recorded transfers');
 
-      console.log('[test-isolated] Two-hub federation & streaming file transfer verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + lockout + replay, hub.peer.paired/removed, cross-hub discovery, bidirectional round-trip, mixed multicast, 20 MB streaming SHA-256 transfer + 422/413/traversal rejections, peer CLI & hub_peers/hub_send_file MCP).');
+      // 10. Federation storm hardening: 15s peer discovery TTL cache + in-flight coalescing + fresh/ping bypass + separated rate-limit buckets
+      // 10a. Cache + coalescing + fresh:true + peer ping invalidation
+      await hubA.ops.peers({ op: 'ping', name: peerNameOnA });
+      const hitsBeforeBurst = hubB.getFederationStats().agentsRequests;
+
+      // 10 concurrent local discoverAgents calls must coalesce into 1 HTTP request to hub-b
+      const concurrentBurst = await Promise.all(
+        Array.from({ length: 10 }, () => hubA.ops.discoverAgents({ compact: true }))
+      );
+      for (const r of concurrentBurst) {
+        assert.equal(r.ok, true);
+        assert.ok(r.agents.some((a) => a.name === `${peerNameOnA}:worker`), 'Concurrent burst must include remote worker');
+      }
+      assert.equal(
+        hubB.getFederationStats().agentsRequests,
+        hitsBeforeBurst + 1,
+        '10 concurrent discoverAgents calls must coalesce into 1 remote /api/federation/agents request'
+      );
+
+      // 10 subsequent sequential calls within TTL must hit the cache (0 additional remote requests)
+      for (let i = 0; i < 10; i++) {
+        const cachedDisc = await hubA.ops.discoverAgents({ compact: true });
+        assert.equal(cachedDisc.ok, true);
+        assert.ok(cachedDisc.agents.some((a) => a.name === `${peerNameOnA}:worker`));
+      }
+      assert.equal(
+        hubB.getFederationStats().agentsRequests,
+        hitsBeforeBurst + 1,
+        'Repeated discoverAgents calls within TTL must be served from per-peer cache'
+      );
+
+      // Register a new agent on hub-b: cached call stays cached, fresh: true bypasses cache immediately
+      hubB.ops.registerAgent({
+        name: 'fresh-worker',
+        conversationId: randomUUID(),
+        agentType: 'worker',
+        role: 'Fresh Worker',
+        status: 'online',
+      });
+      const stillCached = await hubA.ops.discoverAgents({ compact: true });
+      assert.ok(!stillCached.agents.some((a) => a.name === `${peerNameOnA}:fresh-worker`), 'Cached discovery should not refetch before TTL expires');
+      assert.equal(hubB.getFederationStats().agentsRequests, hitsBeforeBurst + 1);
+
+      const freshDisc = await hubA.ops.discoverAgents({ compact: true, fresh: true });
+      assert.ok(freshDisc.agents.some((a) => a.name === `${peerNameOnA}:fresh-worker`), 'fresh: true must bypass peer discovery cache');
+      assert.equal(hubB.getFederationStats().agentsRequests, hitsBeforeBurst + 2);
+
+      // peer ping must invalidate the peer discovery cache so subsequent discoverAgents fetches fresh data
+      hubB.ops.registerAgent({
+        name: 'ping-worker',
+        conversationId: randomUUID(),
+        agentType: 'worker',
+        role: 'Ping Worker',
+        status: 'online',
+      });
+      const pingReset = await hubA.ops.peers({ op: 'ping', name: peerNameOnA });
+      assert.equal(pingReset.ok, true);
+      const afterPingDisc = await hubA.ops.discoverAgents({ compact: true });
+      assert.ok(afterPingDisc.agents.some((a) => a.name === `${peerNameOnA}:ping-worker`), 'peer ping must invalidate peer discovery cache');
+      assert.equal(hubB.getFederationStats().agentsRequests, hitsBeforeBurst + 3);
+
+      // 10b. Separated rate-limit buckets: strict unauth/failed-auth/PIN bucket vs generous isolated auth-read & auth-write buckets
+      const dirRL = join(tmpDir, 'fed-hub-rl');
+      mkdirSync(dirRL, { recursive: true });
+      const rlMsgs = [];
+      const hubRL = createHub({
+        dataDir: dirRL,
+        adapter: makeRecAdapter(rlMsgs),
+        federationRateLimitMax: 4,
+        federationAuthRateLimitMax: 10,
+        federationRateLimitWindowMs: 60000,
+      });
+      try {
+        process.env.PERSONAL_HUB_FEDERATION_NAME = 'hub-rl';
+        const startRL = await hubRL.startFederation();
+        assert.equal(startRL.ok, true);
+        const portRL = startRL.port;
+        const urlRL = `http://127.0.0.1:${portRL}`;
+        const tokenRL = hubRL.ops.getPairInfo().token;
+        const rlWorkerConv = randomUUID();
+        hubRL.ops.registerAgent({
+          name: 'urgent-worker',
+          conversationId: rlWorkerConv,
+          agentType: 'worker',
+          role: 'Urgent Worker',
+          status: 'online',
+        });
+
+        // Exhaust strict unauth bucket (4 failed auth -> 401, 5th -> 429, pair-pin -> 429)
+        for (let i = 0; i < 4; i++) {
+          const badRes = await fetch(`${urlRL}/api/federation/agents`, {
+            headers: { Authorization: 'Bearer wrong-token' },
+          });
+          assert.equal(badRes.status, 401, `Bad auth attempt ${i + 1} should return 401`);
+        }
+        const fifthBad = await fetch(`${urlRL}/api/federation/agents`, {
+          headers: { Authorization: 'Bearer wrong-token' },
+        });
+        assert.equal(fifthBad.status, 429, 'Unauthenticated/failed-auth bucket must enforce strict 429 cap');
+        assert.ok(fifthBad.headers.get('retry-after'), '429 response must include Retry-After header');
+
+        const rlPairPin = await fetch(`${urlRL}/api/federation/pair-pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: '000000', name: 'x', url: 'http://127.0.0.1:4189', token: 'a'.repeat(32) }),
+        });
+        assert.equal(rlPairPin.status, 429, 'PIN pairing route must share strict unauth bucket');
+
+        // Valid Bearer-authenticated reads from the SAME IP must still succeed up to generous auth bucket (10)
+        for (let i = 0; i < 10; i++) {
+          const okRead = await fetch(`${urlRL}/api/federation/agents`, {
+            headers: { Authorization: `Bearer ${tokenRL}` },
+          });
+          assert.equal(okRead.status, 200, `Authenticated read ${i + 1}/10 must not be blocked by exhausted unauth bucket`);
+        }
+        const eleventhRead = await fetch(`${urlRL}/api/federation/agents`, {
+          headers: { Authorization: `Bearer ${tokenRL}` },
+        });
+        assert.equal(eleventhRead.status, 429, 'Authenticated read bucket must enforce its own cap after limit');
+
+        // Urgent Bearer-authenticated deliver (auth-write) must STILL succeed even after auth-read AND unauth buckets are exhausted
+        const urgentDeliver = await fetch(`${urlRL}/api/federation/deliver`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenRL}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            targetAgent: 'urgent-worker',
+            from: 'hub-a:chief',
+            fromNode: 'hub-a',
+            kind: 'delegation',
+            title: 'Urgent delivery during discovery storm',
+            message: 'Must never be starved by discovery traffic.',
+          }),
+        });
+        assert.equal(urgentDeliver.status, 200, 'Authenticated message delivery must never be starved by discovery rate limit');
+        const urgentDeliverJson = await urgentDeliver.json();
+        assert.equal(urgentDeliverJson.ok, true);
+        assert.equal(urgentDeliverJson.delivered, true);
+        assert.ok(rlMsgs.some((m) => m.conversationId === rlWorkerConv && m.body.includes('Urgent delivery during discovery storm')));
+
+        const rlStats = hubRL.getFederationStats();
+        assert.ok(rlStats.rateLimitedUnauth >= 2);
+        assert.ok(rlStats.rateLimitedAuthRead >= 1);
+        assert.equal(rlStats.deliverRequests, 1);
+      } finally {
+        try { hubRL.stop({ flush: false }); } catch {}
+      }
+
+      console.log('[test-isolated] Two-hub federation, storm hardening & streaming file transfer verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + lockout + replay, hub.peer.paired/removed, cross-hub discovery + 15s TTL cache + in-flight coalescing + fresh/ping bypass, separated unauth vs auth-read/auth-write rate buckets, bidirectional round-trip, mixed multicast, 20 MB streaming SHA-256 transfer + 422/413/traversal rejections, peer CLI & hub_peers/hub_send_file MCP).');
     } finally {
       if (fedMcpA) await fedMcpA.close().catch(() => {});
       try { hubA.stop({ flush: false }); } catch {}

@@ -30,9 +30,11 @@ export const DEFAULT_FEDERATION_HOST = '::';
 export const DEFAULT_DISCOVERY_MULTICAST = '239.255.41.89';
 export const DEFAULT_DISCOVERY_PORT = 4189;
 export const DEFAULT_MAX_TRANSFER_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+export const DEFAULT_UNAUTH_RATE_LIMIT_MAX = 120;
+export const DEFAULT_AUTH_RATE_LIMIT_MAX = 600;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_DRAIN_BYTES = 16 * 1024 * 1024;
-const DEFAULT_RATE_LIMIT_MAX = 120;
+const DEFAULT_RATE_LIMIT_MAX = DEFAULT_UNAUTH_RATE_LIMIT_MAX;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60000;
 const DISCOVER_MSG_TYPE = 'personal-hub-discover-v1';
 const ANNOUNCE_MSG_TYPE = 'personal-hub-announce-v1';
@@ -373,6 +375,19 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
+function resolveRateLimitSetting(explicit, envVar, fallback) {
+  if (explicit !== undefined && explicit !== null) {
+    const n = Number(explicit);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  const raw = process.env[envVar];
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  return fallback;
+}
+
 export function createFederationServer({
   getConfig,
   getInfo,
@@ -382,7 +397,8 @@ export function createFederationServer({
   onPairPin,
   onReceiveFile,
   onLog = () => {},
-  rateLimitMax = DEFAULT_RATE_LIMIT_MAX,
+  rateLimitMax,
+  authRateLimitMax,
   rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
 } = {}) {
   let server = null;
@@ -390,26 +406,46 @@ export function createFederationServer({
   let boundHost = null;
   let boundPort = null;
   let lastError = null;
-  const ipHits = new Map();
+  const unauthRateLimitMax = resolveRateLimitSetting(
+    rateLimitMax,
+    'PERSONAL_HUB_FEDERATION_UNAUTH_RATE_LIMIT',
+    DEFAULT_RATE_LIMIT_MAX
+  );
+  const effectiveAuthRateLimitMax = resolveRateLimitSetting(
+    authRateLimitMax,
+    'PERSONAL_HUB_FEDERATION_AUTH_RATE_LIMIT',
+    DEFAULT_AUTH_RATE_LIMIT_MAX
+  );
+  const rateBuckets = new Map();
+  const stats = {
+    infoRequests: 0,
+    agentsRequests: 0,
+    deliverRequests: 0,
+    fileReceiveRequests: 0,
+    pairPinRequests: 0,
+    unauthorizedRequests: 0,
+    rateLimitedUnauth: 0,
+    rateLimitedAuthRead: 0,
+    rateLimitedAuthWrite: 0,
+  };
 
-  function checkRateLimit(remoteAddr) {
-    if (rateLimitMax <= 0) return { allowed: true };
-    const ip = String(remoteAddr || 'unknown');
+  function checkRateLimit(bucketKey, maxHits) {
+    if (maxHits <= 0) return { allowed: true };
     const now = Date.now();
     const cutoff = now - rateLimitWindowMs;
-    const prev = ipHits.get(ip) || [];
+    const prev = rateBuckets.get(bucketKey) || [];
     const recent = prev.filter((ts) => ts > cutoff);
-    if (recent.length >= rateLimitMax) {
-      ipHits.set(ip, recent);
+    if (recent.length >= maxHits) {
+      rateBuckets.set(bucketKey, recent);
       const retryAfterSec = Math.max(1, Math.ceil((recent[0] + rateLimitWindowMs - now) / 1000));
       return { allowed: false, retryAfterSec };
     }
     recent.push(now);
-    ipHits.set(ip, recent);
+    rateBuckets.set(bucketKey, recent);
     // Keep map bounded if many unique IPs hit the port
-    if (ipHits.size > 2048) {
-      for (const [k, arr] of ipHits.entries()) {
-        if (!arr.length || arr[arr.length - 1] <= cutoff) ipHits.delete(k);
+    if (rateBuckets.size > 4096) {
+      for (const [k, arr] of rateBuckets.entries()) {
+        if (!arr.length || arr[arr.length - 1] <= cutoff) rateBuckets.delete(k);
       }
     }
     return { allowed: true };
@@ -434,18 +470,21 @@ export function createFederationServer({
       return sendJson(res, 404, { ok: false, error: 'Not found' });
     }
 
-    const rl = checkRateLimit(req.socket?.remoteAddress);
-    if (!rl.allowed) {
-      return sendJson(
-        res,
-        429,
-        { ok: false, error: 'Too Many Requests' },
-        { 'Retry-After': String(rl.retryAfterSec) }
-      );
-    }
+    const remoteIp = normalizeRemoteIp(req.socket?.remoteAddress) || String(req.socket?.remoteAddress || 'unknown');
 
-    // TV-style 6-digit PIN mutual pairing route (gated by single-use 3-min PIN window, max 5 attempts)
+    // TV-style 6-digit PIN mutual pairing route (strict unauth per-IP bucket + single-use 3-min PIN window, max 5 attempts)
     if (isPairPin) {
+      const rl = checkRateLimit(`unauth:${remoteIp}`, unauthRateLimitMax);
+      if (!rl.allowed) {
+        stats.rateLimitedUnauth += 1;
+        return sendJson(
+          res,
+          429,
+          { ok: false, error: 'Too Many Requests' },
+          { 'Retry-After': String(rl.retryAfterSec) }
+        );
+      }
+      stats.pairPinRequests += 1;
       if (!isJsonContentType(req.headers?.['content-type'])) {
         return sendJson(res, 415, {
           ok: false,
@@ -481,6 +520,17 @@ export function createFederationServer({
 
     const cfg = typeof getConfig === 'function' ? getConfig() : {};
     if (!verifyBearerToken(req.headers?.authorization, cfg?.token)) {
+      const rl = checkRateLimit(`unauth:${remoteIp}`, unauthRateLimitMax);
+      if (!rl.allowed) {
+        stats.rateLimitedUnauth += 1;
+        return sendJson(
+          res,
+          429,
+          { ok: false, error: 'Too Many Requests' },
+          { 'Retry-After': String(rl.retryAfterSec) }
+        );
+      }
+      stats.unauthorizedRequests += 1;
       return sendJson(
         res,
         401,
@@ -489,12 +539,31 @@ export function createFederationServer({
       );
     }
 
+    // Valid Bearer-authenticated paired-peer request:
+    // Use generous buckets and isolate reads (info/agents) from writes (deliver/files)
+    // so discovery chatter can never starve urgent agent messages or file transfers.
+    const isWriteRoute = isDeliver || isFileReceive;
+    const authBucket = isWriteRoute ? `auth-write:${remoteIp}` : `auth-read:${remoteIp}`;
+    const authRl = checkRateLimit(authBucket, effectiveAuthRateLimitMax);
+    if (!authRl.allowed) {
+      if (isWriteRoute) stats.rateLimitedAuthWrite += 1;
+      else stats.rateLimitedAuthRead += 1;
+      return sendJson(
+        res,
+        429,
+        { ok: false, error: 'Too Many Requests' },
+        { 'Retry-After': String(authRl.retryAfterSec) }
+      );
+    }
+
     if (isInfo) {
+      stats.infoRequests += 1;
       const info = typeof getInfo === 'function' ? getInfo() : {};
       return sendJson(res, 200, { ok: true, ...info });
     }
 
     if (isAgents) {
+      stats.agentsRequests += 1;
       const agents = typeof getDiscoverableAgents === 'function' ? getDiscoverableAgents() : [];
       const info = typeof getInfo === 'function' ? getInfo() : {};
       return sendJson(res, 200, {
@@ -507,6 +576,7 @@ export function createFederationServer({
 
     // POST /api/federation/files/receive (pure streaming write + incremental SHA-256 + atomic commit)
     if (isFileReceive) {
+      stats.fileReceiveRequests += 1;
       const incomingRoot = typeof getIncomingTransfersDir === 'function' ? getIncomingTransfersDir() : '';
       if (!incomingRoot || typeof onReceiveFile !== 'function') {
         return sendJson(res, 501, { ok: false, error: 'File transfer receive is not configured' });
@@ -659,6 +729,7 @@ export function createFederationServer({
     }
 
     // POST /api/federation/deliver
+    stats.deliverRequests += 1;
     if (!isJsonContentType(req.headers?.['content-type'])) {
       return sendJson(res, 415, {
         ok: false,
@@ -767,10 +838,15 @@ export function createFederationServer({
     };
   }
 
+  function getStats() {
+    return { ...stats };
+  }
+
   return {
     start,
     stop,
     getStatus,
+    getStats,
   };
 }
 
