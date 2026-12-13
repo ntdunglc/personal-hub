@@ -1154,7 +1154,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=29') && uiHtml.includes('/app.js?v=29'));
+      assert.ok(uiHtml.includes('/styles.css?v=30') && uiHtml.includes('/app.js?v=30'));
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(uiHtml.includes('<code>hub_rename_session</code>'), 'Store card must list hub_rename_session');
@@ -1183,7 +1183,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=29`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=30`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1206,7 +1206,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=29`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=30`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -3363,6 +3363,19 @@ if (op === 'spawn') {
       liveGuardHub.stop({ flush: true });
     }
     console.log('[test-isolated] Standalone scripts/migrate-json-to-sqlite.mjs CLI verified (--help, --dry-run, --keep-json, --force, live-daemon guard).');
+  }
+
+  // Verify Antigravity sidecar manifest & AGENTS.md sidebar / non-auto-pop policy
+  {
+    const agySidecarManifest = JSON.parse(
+      readFileSync(join(ROOT, 'plugins/antigravity/sidecars/hub/sidecar.json'), 'utf8')
+    );
+    const entrypoints = (agySidecarManifest.ui_config?.views || []).map((v) => v.entrypoint);
+    assert.ok(entrypoints.includes('SIDECAR_UI_ENTRYPOINT_AUX_PANE'), 'sidecar.json must include SIDECAR_UI_ENTRYPOINT_AUX_PANE');
+    assert.ok(entrypoints.includes('SIDECAR_UI_ENTRYPOINT_SIDEBAR'), 'sidecar.json must include SIDECAR_UI_ENTRYPOINT_SIDEBAR');
+    const agyRules = readFileSync(join(ROOT, 'plugins/antigravity/rules/AGENTS.md'), 'utf8');
+    assert.match(agyRules, /Do NOT emit.*sidecar:\/\/personal-hub\/hub\//i, 'AGENTS.md must instruct agents not to emit sidecar:// pills on routine replies');
+    console.log('[test-isolated] Antigravity sidecar.json (AUX_PANE + SIDEBAR) & AGENTS.md verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

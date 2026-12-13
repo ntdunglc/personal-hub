@@ -312,6 +312,15 @@ body {
   gap: 0.75rem;
   min-inline-size: 0;
 }
+@media (min-width: 640px) {
+  .topbar,
+  .stats-bar {
+    padding-inline: max(1.15rem, calc((100% - 1360px) / 2));
+  }
+  .tablist {
+    padding-inline: max(0.85rem, calc((100% - 1360px) / 2));
+  }
+}
 @container panel (inline-size >= 640px) {
   .panel-body {
     padding-inline: max(1.15rem, calc((100% - 1360px) / 2));
@@ -952,10 +961,10 @@ dialog::backdrop {
 @container panel (inline-size >= 760px) {
   .inbox-split {
     display: grid;
-    grid-template-columns: minmax(270px, 40%) minmax(0, 1fr);
+    grid-template-columns: minmax(270px, min(40%, 440px)) minmax(0, 1fr);
     gap: 0.75rem;
     align-items: stretch;
-    block-size: clamp(380px, calc(100dvb - 285px), 740px);
+    block-size: clamp(380px, calc(100dvb - 285px), 1200px);
     min-block-size: 380px;
   }
   .mail-list {

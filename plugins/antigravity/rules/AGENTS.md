@@ -2,8 +2,10 @@
 
 Follow these Antigravity-specific rules alongside the portable `personal-hub`, `chief-of-staff`, `team-lead`, `agent-home`, and `handoff` skills:
 
-## 1. UI Panel Shortcut
-- Always include `[Personal Hub](sidecar://personal-hub/hub/)` in your reply whenever creating, updating, or auditing Personal Hub schedules, agent registrations, spawns, or handoffs so the user can open the Aux-Pane dashboard in one click.
+## 1. UI Panel & Sidebar Access
+- Personal Hub is accessible directly from Antigravity's **left sidebar** (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) as well as the Aux Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`).
+- **Do NOT emit `[Personal Hub](sidecar://personal-hub/hub/)` on routine replies** (creating/updating schedules, registrations, spawns, handoffs, or status reports), because Antigravity automatically opens the Aux Pane whenever a `sidecar://` link appears in chat.
+- Only include `[Personal Hub](sidecar://personal-hub/hub/)` when the user explicitly asks to open Personal Hub in the side panel.
 
 ## 2. Same-Session Scheduling
 - When asked to schedule a recurring, delayed, or event-driven task for the current session, **use Personal Hub (`hub_schedule_create`)** with:

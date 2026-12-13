@@ -249,7 +249,7 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, exposes the 15 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 15 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
