@@ -2182,7 +2182,7 @@ async function scanNearbyForJoinModal() {
       return;
     }
     box.innerHTML = hubs.map((h) => `
-      <button type="button" class="nearby-row" data-pick-hub-url="${esc(h.url)}" data-pick-hub-name="${esc(h.nodeName)}">
+      <button type="button" class="nearby-row" data-pick-hub-url="${esc(h.url)}" data-pick-hub-ip-url="${esc(h.ipUrl || '')}" data-pick-hub-name="${esc(h.nodeName)}">
         <span><strong>${esc(h.nodeName)}</strong> <span class="muted mono">${esc(h.url)}</span></span>
         <span>${h.pairingOpen ? '<span class="badge ok">Pairing Open</span>' : '<span class="badge">LAN</span>'}</span>
       </button>`).join('');
@@ -2254,8 +2254,14 @@ $('#btn-rescan-hubs')?.addEventListener('click', () => scanNearbyForJoinModal())
 $('#nearby-hubs-list')?.addEventListener('click', (e) => {
   const row = e.target.closest('[data-pick-hub-url]');
   if (!row) return;
-  $('#join-peer-url').value = row.dataset.pickHubUrl;
+  const urlInput = $('#join-peer-url');
+  urlInput.value = row.dataset.pickHubUrl;
+  urlInput.dataset.fallbackUrl = row.dataset.pickHubIpUrl || '';
   $('#join-peer-pin').focus();
+});
+
+$('#join-peer-url')?.addEventListener('input', (e) => {
+  e.target.dataset.fallbackUrl = '';
 });
 
 $('#form-join-peer')?.addEventListener('submit', async (e) => {
@@ -2264,6 +2270,8 @@ $('#form-join-peer')?.addEventListener('submit', async (e) => {
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
   const body = Object.fromEntries(fd.entries());
+  const fb = $('#join-peer-url')?.dataset?.fallbackUrl || '';
+  if (fb) body.fallbackUrl = fb;
   try {
     const res = await postJson('/api/peers/join', body);
     if (!res.ok) return showToast(`Pairing failed: ${res.error}`);

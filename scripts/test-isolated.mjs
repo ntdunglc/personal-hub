@@ -1171,7 +1171,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=32') && uiHtml.includes('/app.js?v=32'));
+      assert.ok(uiHtml.includes('/styles.css?v=33') && uiHtml.includes('/app.js?v=33'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -1206,7 +1206,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=32`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=33`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1229,7 +1229,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=32`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=33`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -3948,6 +3948,33 @@ if (op === 'spawn') {
   // Two-Hub Isolated E2E Federation (Bearer auth, 404 isolation, TV-style 6-digit PIN mutual pairing,
   // cross-hub discoverAgents, bidirectional sendToAgent, mixed multicast, peer CLI, hub_peers MCP)
   {
+    // Pure FQDN hostname & socket-IP fallback unit assertions (no .internal.local bugs)
+    const {
+      defaultNodeName: fedDefaultNodeName,
+      defaultAdvertisedUrl: fedDefaultAdvertisedUrl,
+      normalizeRemoteIp: fedNormalizeRemoteIp,
+      buildSocketFallbackUrl: fedBuildSocketFallbackUrl,
+    } = await import(pathToFileURL(CORE_FEDERATION_MJS).href);
+    assert.equal(fedDefaultNodeName('host.corp.internal'), 'host', 'defaultNodeName must take first DNS label');
+    assert.equal(fedDefaultNodeName('workstation.local'), 'workstation');
+    assert.equal(
+      fedDefaultAdvertisedUrl({ hostname: 'host.corp.internal', port: 4189, platform: 'darwin', envUrl: '' }),
+      'http://host.local:4189',
+      'FQDN host.corp.internal must normalize to http://host.local:4189 (never .internal.local)'
+    );
+    assert.equal(
+      fedDefaultAdvertisedUrl({ hostname: 'host.corp.internal', port: 4189, platform: 'linux', envUrl: '' }),
+      'http://host.local:4189'
+    );
+    assert.equal(
+      fedDefaultAdvertisedUrl({ hostname: 'host.corp.internal', port: 4189, envUrl: 'http://100.64.0.10:4189/' }),
+      'http://100.64.0.10:4189',
+      'Explicit PERSONAL_HUB_FEDERATION_URL must override default advertised URL'
+    );
+    assert.equal(fedNormalizeRemoteIp('::ffff:10.0.0.5'), '10.0.0.5');
+    assert.equal(fedBuildSocketFallbackUrl('::ffff:10.0.0.5', 4189), 'http://10.0.0.5:4189');
+    assert.equal(fedBuildSocketFallbackUrl('fe80::1%en0', 4189), 'http://[fe80::1]:4189');
+
     const prevFedEnabled = process.env.PERSONAL_HUB_FEDERATION_ENABLED;
     const prevFedPort = process.env.PERSONAL_HUB_FEDERATION_PORT;
     const prevFedHost = process.env.PERSONAL_HUB_FEDERATION_HOST;
@@ -4059,15 +4086,25 @@ if (op === 'spawn') {
       hubB.ops.registerAgent({ name: 'cos-b', conversationId: subHubBConv, agentType: 'chief-of-staff', subscriptions: ['hub.*'], status: 'online' });
 
       // Re-open pairing window on hub-a -> hub-b joins with the 6-digit PIN (mutual exchange in 1 request!)
+      // Deliberately pass unresolvable advertised hostnames + fallbackUrl to verify BOTH join fallback
+      // AND hub-a's inbound TCP socket-IP fallback on /api/federation/pair-pin!
       const opened2 = hubA.ops.openPairing({ ttlMs: 60000 });
       const joinRes = await hubB.ops.joinPeer({
-        url: urlA,
+        url: `http://unresolvable-target.invalid:${startA.port}`,
+        fallbackUrl: urlA,
         pin: opened2.pinFormatted,
-        selfUrl: urlB,
+        selfUrl: `http://unresolvable-joiner.corp.internal:${startB.port}`,
       });
-      assert.equal(joinRes.ok, true, `joinPeer failed: ${joinRes.error}`);
+      assert.equal(joinRes.ok, true, `joinPeer with fallback failed: ${joinRes.error}`);
       assert.equal(joinRes.paired, true);
+      assert.equal(joinRes.peer.url, urlA, 'joinPeer must fall back to reachable fallbackUrl when advertised URL is unresolvable');
       assert.ok(!JSON.stringify(joinRes).includes(pairInfoA.token), 'joinPeer response must mask peer token');
+      const hubAPeerAfterFallback = (await hubA.ops.peers({ op: 'list' })).peers[0];
+      assert.equal(
+        hubAPeerAfterFallback.url,
+        urlB,
+        'pair-pin host must automatically fall back from unresolvable advertised URL to live TCP socket IP'
+      );
 
       // Wait briefly for non-blocking hub.peer.paired events to wake cos-a (pin-host) and cos-b (pin-join)
       for (let i = 0; i < 40 && !(msgsA.some((m) => m.conversationId === subHubAConv) && msgsB.some((m) => m.conversationId === subHubBConv)); i++) {

@@ -12,6 +12,7 @@ import { isValidTimeZone } from './cron.mjs';
 import {
   DEFAULT_FEDERATION_HOST,
   DEFAULT_FEDERATION_PORT,
+  defaultAdvertisedUrl,
   defaultNodeName,
   fetchPeerInfo,
   formatPairingPin,
@@ -431,15 +432,8 @@ Options:
   );
 }
 
-function advertisedPeerHost(cfgHost) {
-  if (cfgHost && cfgHost !== '::' && cfgHost !== '0.0.0.0' && cfgHost !== '::0') {
-    return cfgHost.includes(':') && !cfgHost.startsWith('[') ? `[${cfgHost}]` : cfgHost;
-  }
-  const rawHost = String(osHostname() || 'localhost').trim();
-  if (process.platform === 'darwin') {
-    return `${rawHost.replace(/\.local\.?$/i, '')}.local`;
-  }
-  return rawHost;
+function advertisedPeerUrl(cfgHost, port) {
+  return defaultAdvertisedUrl({ host: cfgHost, port });
 }
 
 async function runPeerCli(argv) {
@@ -572,7 +566,7 @@ async function runPeerCli(argv) {
       try { liveInfo = await callLiveDaemonRpc(sockPath, 'getPairInfo', {}); } catch {}
     }
     const activePort = liveInfo?.port ?? cfg.port;
-    const url = liveInfo?.url || `http://${advertisedPeerHost(cfg.host)}:${activePort}`;
+    const url = liveInfo?.url || advertisedPeerUrl(cfg.host, activePort);
     const token = liveInfo?.token || cfg.token;
     const nodeName = liveInfo?.nodeName || cfg.nodeName;
     const pairCommand = `personal-hub peer add ${nodeName} --url ${url} --token ${token}`;
@@ -682,7 +676,7 @@ async function runPeerCli(argv) {
       if (!cfg.token) {
         store.setMeta('federation_config', JSON.stringify({ enabled: true, nodeName, host, port, token, updatedAt: Date.now() }));
       }
-      const selfUrl = `http://${advertisedPeerHost(host)}:${port}`;
+      const selfUrl = advertisedPeerUrl(host, port);
       const remote = await pairWithPeerPin(norm.url, { pin: cleanPin, name: nodeName, url: selfUrl, token });
       if (!remote.ok || !remote.data?.ok) {
         store.close({ checkpoint: false });

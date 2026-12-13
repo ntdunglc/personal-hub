@@ -76,8 +76,63 @@ export function sanitizeNodeName(raw) {
   return base || 'personal-hub';
 }
 
-export function defaultNodeName() {
-  return sanitizeNodeName(osHostname());
+export function defaultNodeName(rawHostname = osHostname()) {
+  const firstLabel = String(rawHostname || '')
+    .trim()
+    .replace(/\.+$/, '')
+    .split('.')[0];
+  return sanitizeNodeName(firstLabel || rawHostname);
+}
+
+export function resolveAdvertisedHost(cfgHost, { hostname = osHostname(), platform = process.platform } = {}) {
+  const explicit = String(cfgHost || '').trim();
+  if (explicit && explicit !== '::' && explicit !== '0.0.0.0' && explicit !== '::0') {
+    return explicit.includes(':') && !explicit.startsWith('[') ? `[${explicit}]` : explicit;
+  }
+  const rawHost = String(hostname || 'localhost').trim().replace(/\.+$/, '');
+  if (!rawHost) return 'localhost';
+  const firstLabel = rawHost.replace(/\.local$/i, '').split('.')[0] || rawHost;
+  // Strip any multi-label internal/corporate domain suffix before appending .local (never host.domain.internal.local)
+  if (platform === 'darwin' || rawHost.includes('.')) {
+    return `${firstLabel}.local`;
+  }
+  return firstLabel;
+}
+
+export function defaultAdvertisedUrl({
+  host = DEFAULT_FEDERATION_HOST,
+  port = DEFAULT_FEDERATION_PORT,
+  hostname = osHostname(),
+  platform = process.platform,
+  envUrl = process.env.PERSONAL_HUB_FEDERATION_URL,
+} = {}) {
+  const override = String(envUrl || '').trim();
+  if (override) {
+    const norm = normalizePeerUrl(override);
+    if (norm.ok) return norm.url;
+  }
+  const advertisedHost = resolveAdvertisedHost(host, { hostname, platform });
+  return `http://${advertisedHost}:${port}`;
+}
+
+export function normalizeRemoteIp(rawAddr) {
+  let ip = String(rawAddr || '').trim();
+  if (!ip) return '';
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  // Strip IPv6 zone identifier (e.g. %en0)
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  return ip;
+}
+
+export function buildSocketFallbackUrl(rawAddr, port = DEFAULT_FEDERATION_PORT) {
+  const ip = normalizeRemoteIp(rawAddr);
+  if (!ip) return '';
+  const hostPart = ip.includes(':') && !ip.startsWith('[') ? `[${ip}]` : ip;
+  const p = Number.isInteger(Number(port)) && Number(port) > 0 && Number(port) <= 65535
+    ? Number(port)
+    : DEFAULT_FEDERATION_PORT;
+  return `http://${hostPart}:${p}`;
 }
 
 export function sanitizePeerSlug(raw) {

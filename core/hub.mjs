@@ -29,11 +29,13 @@ import {
   parseCron,
 } from './cron.mjs';
 import {
+  buildSocketFallbackUrl,
   createFederationServer,
   createLanDiscoveryResponder,
   DEFAULT_DISCOVERY_PORT,
   DEFAULT_FEDERATION_HOST,
   DEFAULT_FEDERATION_PORT,
+  defaultAdvertisedUrl,
   defaultNodeName,
   deliverToPeer,
   fetchPeerAgents,
@@ -46,6 +48,7 @@ import {
   normalizePeerUrl,
   pairWithPeerPin,
   parsePeerTarget,
+  resolveAdvertisedHost,
   sanitizeNodeName,
   sanitizePeerSlug,
   scanNearbyHubs,
@@ -736,24 +739,13 @@ export function createHub({
     };
   }
 
-  function resolveAdvertisedHost(cfgHost) {
-    if (cfgHost && cfgHost !== '::' && cfgHost !== '0.0.0.0' && cfgHost !== '::0') {
-      return cfgHost.includes(':') && !cfgHost.startsWith('[') ? `[${cfgHost}]` : cfgHost;
-    }
-    const rawHost = String(osHostname() || 'localhost').trim();
-    if (process.platform === 'darwin') {
-      const base = rawHost.replace(/\.local\.?$/i, '');
-      return `${base}.local`;
-    }
-    return rawHost;
-  }
-
   function getLocalAdvertisedUrl() {
     const cfg = getEffectiveFederationConfig();
     const srv = federationServer.getStatus();
     const activePort = srv.port ?? cfg.port;
     const advertisedHost = resolveAdvertisedHost(cfg.host);
-    return { url: `http://${advertisedHost}:${activePort}`, port: activePort, advertisedHost };
+    const url = defaultAdvertisedUrl({ host: cfg.host, port: activePort });
+    return { url, port: activePort, advertisedHost };
   }
 
   function openPairingWindow({ ttlMs = PAIRING_TTL_MS } = {}) {
@@ -831,7 +823,7 @@ export function createHub({
       .catch((err) => addLog(`Failed to emit hub.peer.removed for "${peerName}": ${err?.message || err}`));
   }
 
-  function handleInboundPairPin(body = {}) {
+  async function handleInboundPairPin(body = {}, { remoteAddress = '' } = {}) {
     const w = getActivePairingWindow();
     if (!w) {
       return { ok: false, statusCode: 403, error: 'Pairing window is closed' };
@@ -868,9 +860,30 @@ export function createHub({
       return { ok: false, statusCode: 400, error: 'Valid joining node Bearer token is required' };
     }
 
+    // Fast reachability check on advertised URL; fall back to TCP socket IP if advertised hostname fails
+    let resolvedPeerUrl = urlRes.url;
+    let peerPort = DEFAULT_FEDERATION_PORT;
+    try {
+      const parsedUrl = new URL(urlRes.url);
+      if (parsedUrl.port) peerPort = Number(parsedUrl.port);
+      else if (parsedUrl.protocol === 'https:') peerPort = 443;
+      else peerPort = 80;
+    } catch {}
+    const socketUrl = buildSocketFallbackUrl(remoteAddress, peerPort);
+    if (socketUrl && socketUrl !== urlRes.url) {
+      const probeAdv = await fetchPeerInfo({ url: urlRes.url, token: remoteToken }, { timeoutMs: 1500 });
+      if (!probeAdv.ok || probeAdv.data?.ok === false) {
+        const probeSock = await fetchPeerInfo({ url: socketUrl, token: remoteToken }, { timeoutMs: 1500 });
+        if (probeSock.ok && probeSock.data?.ok !== false) {
+          resolvedPeerUrl = socketUrl;
+          addLog(`Peer "${peerSlug}" advertised URL (${urlRes.url}) unreachable; using reachable socket IP (${socketUrl})`);
+        }
+      }
+    }
+
     const saved = upsertPeerState({
       name: peerSlug,
-      url: urlRes.url,
+      url: resolvedPeerUrl,
       token: remoteToken,
       enabled: true,
       remoteNodeName: peerSlug,
@@ -3230,6 +3243,46 @@ export function createHub({
         emitPeerRemovedEvent(removed.name);
         return { ok: true, removed: removed.name };
       }
+      if (op === 'update') {
+        const slug = sanitizePeerSlug(params.name);
+        if (!slug) return { ok: false, statusCode: 400, error: 'Peer name is required' };
+        const peer = findConfiguredPeer(slug);
+        if (!peer) return { ok: false, statusCode: 404, error: `Peer "${slug}" not found` };
+        if (params.url !== undefined && String(params.url).trim()) {
+          const urlRes = normalizePeerUrl(params.url);
+          if (!urlRes.ok) return { ok: false, statusCode: 400, error: urlRes.error };
+          peer.url = urlRes.url;
+        }
+        if (params.enabled !== undefined) {
+          peer.enabled = parseBool(params.enabled, peer.enabled);
+        }
+        peer.updatedAt = Date.now();
+        store.upsertPeer(peer);
+        let pingRes = null;
+        if (params.ping !== false) {
+          const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
+          const pingNow = Date.now();
+          if (info.ok && info.data?.ok !== false) {
+            peer.lastSeenAt = pingNow;
+            peer.lastError = null;
+            if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
+            pingRes = {
+              ok: true,
+              latencyMs: info.latencyMs,
+              remoteNodeName: peer.remoteNodeName,
+              version: info.data?.version || null,
+              agentCount: info.data?.agentCount ?? null,
+            };
+          } else {
+            peer.lastError = info.error || 'Unreachable';
+            pingRes = { ok: false, latencyMs: info.latencyMs, error: peer.lastError };
+          }
+          peer.updatedAt = pingNow;
+          store.upsertPeer(peer);
+        }
+        addLog(`Peer "${peer.name}" updated (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
+        return { ok: true, peer: sanitizePeerPublic(peer), ...(pingRes ? { ping: pingRes } : {}) };
+      }
       if (op === 'ping') {
         const filterName = sanitizePeerSlug(params.name || '');
         const list = filterName
@@ -3316,9 +3369,12 @@ export function createHub({
       const cfg = getEffectiveFederationConfig();
       const { url: localUrl } = getLocalAdvertisedUrl();
       const localSelfUrl = params.selfUrl ? (normalizePeerUrl(params.selfUrl).url || localUrl) : localUrl;
+      const fallbackRaw = String(params.fallbackUrl || params.ipUrl || '').trim();
+      const fallbackNorm = fallbackRaw ? normalizeHostOrUrl(fallbackRaw) : { ok: false };
 
-      const res = await pairWithPeerPin(
-        norm.url,
+      let targetUrlUsed = norm.url;
+      let res = await pairWithPeerPin(
+        targetUrlUsed,
         {
           pin: rawPin,
           name: cfg.nodeName,
@@ -3327,6 +3383,20 @@ export function createHub({
         },
         { timeoutMs: 8000 }
       );
+      if (!res.ok && res.status === 0 && fallbackNorm.ok && fallbackNorm.url !== targetUrlUsed) {
+        addLog(`Join target ${targetUrlUsed} unreachable (${res.error}); retrying via fallback ${fallbackNorm.url}`);
+        targetUrlUsed = fallbackNorm.url;
+        res = await pairWithPeerPin(
+          targetUrlUsed,
+          {
+            pin: rawPin,
+            name: cfg.nodeName,
+            url: localSelfUrl,
+            token: cfg.token,
+          },
+          { timeoutMs: 8000 }
+        );
+      }
       if (!res.ok || !res.data?.ok) {
         return {
           ok: false,
@@ -3336,12 +3406,12 @@ export function createHub({
         };
       }
       const remoteName = sanitizePeerSlug(params.name || res.data.name || '');
-      const remoteUrlNorm = normalizePeerUrl(res.data.url || norm.url);
+      const remoteUrlNorm = normalizePeerUrl(res.data.url || targetUrlUsed);
       const remoteToken = String(res.data.token || '').trim();
       if (!remoteName || !remoteToken) {
         return { ok: false, statusCode: 502, error: 'Remote hub returned incomplete pairing response' };
       }
-      const saveUrl = params.preferTargetUrl === false && remoteUrlNorm.ok ? remoteUrlNorm.url : norm.url;
+      const saveUrl = params.preferTargetUrl === false && remoteUrlNorm.ok ? remoteUrlNorm.url : targetUrlUsed;
       const saved = upsertPeerState({
         name: remoteName,
         url: saveUrl,
