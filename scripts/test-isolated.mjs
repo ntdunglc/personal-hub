@@ -4052,6 +4052,12 @@ if (op === 'spawn') {
       });
       assert.equal(lockedRes.status, 403, 'Pairing window must lock & burn after 5 failed PIN attempts');
 
+      // Register hub.* subscribers on BOTH hubs before PIN pairing so we verify hub.peer.paired wakes both sides
+      const subHubAConv = randomUUID();
+      const subHubBConv = randomUUID();
+      hubA.ops.registerAgent({ name: 'cos-a', conversationId: subHubAConv, agentType: 'chief-of-staff', subscriptions: ['hub.*'], status: 'online' });
+      hubB.ops.registerAgent({ name: 'cos-b', conversationId: subHubBConv, agentType: 'chief-of-staff', subscriptions: ['hub.*'], status: 'online' });
+
       // Re-open pairing window on hub-a -> hub-b joins with the 6-digit PIN (mutual exchange in 1 request!)
       const opened2 = hubA.ops.openPairing({ ttlMs: 60000 });
       const joinRes = await hubB.ops.joinPeer({
@@ -4062,6 +4068,19 @@ if (op === 'spawn') {
       assert.equal(joinRes.ok, true, `joinPeer failed: ${joinRes.error}`);
       assert.equal(joinRes.paired, true);
       assert.ok(!JSON.stringify(joinRes).includes(pairInfoA.token), 'joinPeer response must mask peer token');
+
+      // Wait briefly for non-blocking hub.peer.paired events to wake cos-a (pin-host) and cos-b (pin-join)
+      for (let i = 0; i < 40 && !(msgsA.some((m) => m.conversationId === subHubAConv) && msgsB.some((m) => m.conversationId === subHubBConv)); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const pairedEventA = msgsA.find((m) => m.conversationId === subHubAConv && m.body.includes('Topic: hub.peer.paired'));
+      const pairedEventB = msgsB.find((m) => m.conversationId === subHubBConv && m.body.includes('Topic: hub.peer.paired'));
+      assert.ok(pairedEventA && pairedEventA.body.includes('"method": "pin-host"'), 'hub.peer.paired (pin-host) must wake hub.* subscriber on hub-a');
+      assert.ok(pairedEventB && pairedEventB.body.includes('"method": "pin-join"'), 'hub.peer.paired (pin-join) must wake hub.* subscriber on hub-b');
+      assert.ok(!pairedEventA.body.includes(pairInfoA.token) && !pairedEventA.body.includes(pairInfoB.token) && !pairedEventA.body.includes(opened2.pin), 'hub.peer.paired on hub-a must never leak tokens or PIN');
+      assert.ok(!pairedEventB.body.includes(pairInfoA.token) && !pairedEventB.body.includes(pairInfoB.token) && !pairedEventB.body.includes(opened2.pin), 'hub.peer.paired on hub-b must never leak tokens or PIN');
+      msgsA.length = 0;
+      msgsB.length = 0;
 
       // Replay with same PIN must immediately return 403 (single-use burned!)
       const replayRes = await fetch(`${urlA}/api/federation/pair-pin`, {
@@ -4114,10 +4133,10 @@ if (op === 'spawn') {
       assert.equal(sendAtoB.ok, true, `hub-a -> hub-b send failed: ${sendAtoB.error}`);
       assert.equal(sendAtoB.remote, true);
       assert.equal(sendAtoB.threadId, sharedThread);
-      assert.equal(msgsB.length, 1);
-      assert.equal(msgsB[0].conversationId, workerBConv);
-      assert.match(msgsB[0].body, /Run remote job 42\./);
-      assert.match(msgsB[0].body, new RegExp(`Thread: ${sharedThread}`));
+      const workerBMsg = msgsB.filter((m) => m.conversationId === workerBConv);
+      assert.equal(workerBMsg.length, 1);
+      assert.match(workerBMsg[0].body, /Run remote job 42\./);
+      assert.match(workerBMsg[0].body, new RegExp(`Thread: ${sharedThread}`));
 
       // Reply straight back from hub-b:worker -> hub-a:chief preserving threadId
       const sendBtoA = await hubB.ops.sendToAgent({
@@ -4129,9 +4148,9 @@ if (op === 'spawn') {
         threadId: sharedThread,
       });
       assert.equal(sendBtoA.ok, true, `hub-b -> hub-a reply failed: ${sendBtoA.error}`);
-      assert.equal(msgsA.length, 1);
-      assert.equal(msgsA[0].conversationId, chiefAConv);
-      assert.match(msgsA[0].body, /Job 42 completed\./);
+      const chiefAMsg = msgsA.filter((m) => m.conversationId === chiefAConv);
+      assert.equal(chiefAMsg.length, 1);
+      assert.match(chiefAMsg[0].body, /Job 42 completed\./);
 
       // Verify Inbox logs on both hubs carry the shared threadId
       assert.ok(hubA.ops.inbox({ threadId: sharedThread }).items.length >= 2, 'hub-a inbox must log both outbound and inbound federated messages');
@@ -4201,7 +4220,17 @@ if (op === 'spawn') {
       assert.equal(cliPeerRemove.ok, true);
       assert.equal(cliPeerRemove.removed, 'manual-peer');
 
-      console.log('[test-isolated] Two-hub federation verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + 5-attempt lockout + replay protection, cross-hub discovery, bidirectional round-trip, mixed multicast, peer CLI & hub_peers MCP).');
+      // Verify manual hub.peer.paired + hub.peer.removed woke hub.* subscriber on hub-a
+      for (let i = 0; i < 40 && !msgsA.some((m) => m.conversationId === subHubAConv && m.body.includes('Topic: hub.peer.removed') && m.body.includes('manual-peer')); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const manualPairedEv = msgsA.find((m) => m.conversationId === subHubAConv && m.body.includes('Topic: hub.peer.paired') && m.body.includes('manual-peer'));
+      const removedEv = msgsA.find((m) => m.conversationId === subHubAConv && m.body.includes('Topic: hub.peer.removed') && m.body.includes('manual-peer'));
+      assert.ok(manualPairedEv && manualPairedEv.body.includes('"method": "manual"'), 'Manual peer add must emit hub.peer.paired (method: manual)');
+      assert.ok(!manualPairedEv.body.includes(pairInfoB.token), 'Manual hub.peer.paired event must never leak peer token');
+      assert.ok(removedEv && removedEv.body.includes('"peerName": "manual-peer"'), 'Peer remove must emit hub.peer.removed');
+
+      console.log('[test-isolated] Two-hub federation verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + 5-attempt lockout + replay protection, hub.peer.paired/removed events, cross-hub discovery, bidirectional round-trip, mixed multicast, peer CLI & hub_peers MCP).');
     } finally {
       if (fedMcpA) await fedMcpA.close().catch(() => {});
       try { hubA.stop({ flush: false }); } catch {}

@@ -793,6 +793,44 @@ export function createHub({
     };
   }
 
+  function emitPeerPairedEvent(peer, method) {
+    if (!peer || !peer.name) return;
+    const peerName = peer.name;
+    Promise.resolve()
+      .then(() =>
+        ops.emitEvent({
+          topic: 'hub.peer.paired',
+          from: 'personal-hub',
+          title: `Peer Hub paired: ${peerName}`,
+          message: `Peer Hub "${peerName}" (${peer.url}) is now paired (${method}). Discover remote agents with hub_discover_agents({ peer: "${peerName}" }) and message them via "${peerName}:<agent>".`,
+          payload: {
+            peerName,
+            url: peer.url,
+            remoteNodeName: peer.remoteNodeName || '',
+            method,
+          },
+          notifyUser: false,
+        })
+      )
+      .catch((err) => addLog(`Failed to emit hub.peer.paired for "${peerName}": ${err?.message || err}`));
+  }
+
+  function emitPeerRemovedEvent(peerName) {
+    if (!peerName) return;
+    Promise.resolve()
+      .then(() =>
+        ops.emitEvent({
+          topic: 'hub.peer.removed',
+          from: 'personal-hub',
+          title: `Peer Hub removed: ${peerName}`,
+          message: `Peer Hub "${peerName}" was removed from this Personal Hub.`,
+          payload: { peerName },
+          notifyUser: false,
+        })
+      )
+      .catch((err) => addLog(`Failed to emit hub.peer.removed for "${peerName}": ${err?.message || err}`));
+  }
+
   function handleInboundPairPin(body = {}) {
     const w = getActivePairingWindow();
     if (!w) {
@@ -842,6 +880,7 @@ export function createHub({
     const cfg = getEffectiveFederationConfig();
     const { url: localUrl } = getLocalAdvertisedUrl();
     addLog(`Federation PIN mutual pairing completed with "${saved.name}" (${saved.url})`);
+    emitPeerPairedEvent(saved, 'pin-host');
     return {
       ok: true,
       paired: true,
@@ -3146,6 +3185,7 @@ export function createHub({
         if (!token || token.length < 8) {
           return { ok: false, statusCode: 400, error: 'A valid peer Bearer token is required (min 8 chars)' };
         }
+        const isNewPeer = !state.peers.some((p) => sanitizePeerSlug(p.name) === slug);
         const peer = upsertPeerState({
           name: slug,
           url: urlRes.url,
@@ -3176,6 +3216,7 @@ export function createHub({
           store.upsertPeer(peer);
         }
         addLog(`Peer "${slug}" saved (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
+        if (isNewPeer) emitPeerPairedEvent(peer, 'manual');
         return { ok: true, peer: sanitizePeerPublic(peer), ...(pingRes ? { ping: pingRes } : {}) };
       }
       if (op === 'remove' || op === 'delete') {
@@ -3186,6 +3227,7 @@ export function createHub({
         const [removed] = state.peers.splice(idx, 1);
         store.deletePeer(removed.name);
         addLog(`Peer "${removed.name}" removed`);
+        emitPeerRemovedEvent(removed.name);
         return { ok: true, removed: removed.name };
       }
       if (op === 'ping') {
@@ -3310,6 +3352,7 @@ export function createHub({
         lastError: null,
       });
       addLog(`Federation PIN mutual pairing joined "${saved.name}" (${saved.url})`);
+      emitPeerPairedEvent(saved, 'pin-join');
       return {
         ok: true,
         paired: true,
