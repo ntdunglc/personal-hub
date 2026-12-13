@@ -561,25 +561,52 @@ function renderSchedules() {
   const list = (hubState.schedules || []).filter((s) => {
     if (scheduleFilter === 'active' && !s.enabled) return false;
     if (scheduleFilter === 'paused' && s.enabled) return false;
-    if (['cron', 'once', 'event'].includes(scheduleFilter) && s.triggerType !== scheduleFilter) return false;
+    if (['cron', 'once', 'event', 'watcher'].includes(scheduleFilter) && s.triggerType !== scheduleFilter) return false;
     if (q) {
-      const hay = [s.id, s.name, s.title, s.cron, s.runAt, s.eventTopic, s.action, s.targetAgent, s.conversationId, s.prompt].join(' ').toLowerCase();
+      const hay = [
+        s.id,
+        s.name,
+        s.title,
+        s.cron,
+        s.runAt,
+        s.eventTopic,
+        s.command,
+        Array.isArray(s.args) ? s.args.join(' ') : '',
+        s.cwd,
+        s.action,
+        s.targetAgent,
+        s.conversationId,
+        s.prompt,
+      ].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 
   if (!list.length) {
-    $('#schedules-list').innerHTML = `<div class="empty">No matching schedules.<br>Create persistent cron jobs, one-shot timers, or event-triggered wakes.</div>`;
+    $('#schedules-list').innerHTML = `<div class="empty">No matching schedules.<br>Create persistent cron jobs, one-shot timers, event-triggered wakes, or managed watcher subprocesses.</div>`;
     return;
   }
   $('#schedules-list').innerHTML = list.map((s) => {
+    const isWatcher = s.triggerType === 'watcher';
+    const w = s.watcher || null;
+    const cmdLine = isWatcher ? [s.command, ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(' ') : '';
     const trig = s.triggerType === 'cron'
       ? `cron: ${s.cron} (${s.timezone || 'local'})`
       : s.triggerType === 'once'
         ? `once: ${fmtTime(s.runAt)} (${s.timezone || 'local'})`
-        : `event: ${s.eventTopic}`;
-    const stClass = !s.enabled ? '' : (s.lastStatus === 'error' ? 'err' : 'ok');
+        : isWatcher
+          ? `watcher: ${cmdLine}`
+          : `event: ${s.eventTopic}`;
+    const wState = isWatcher ? (w?.watcherState || s.watcherState || (s.enabled ? 'stopped' : 'disabled')) : null;
+    const statusLabel = isWatcher ? wState : (s.enabled ? (s.lastStatus || 'active') : 'paused');
+    const stClass = !s.enabled
+      ? ''
+      : isWatcher
+        ? (wState === 'running' ? 'ok' : wState === 'backoff' ? 'warn' : 'err')
+        : (s.lastStatus === 'error' ? 'err' : 'ok');
+    const errLine = (isWatcher && w?.lastError) || s.lastError || '';
+    const stderrLines = isWatcher && Array.isArray(w?.stderrTail) ? w.stderrTail : [];
     return `
       <article class="card">
         <div class="card-row">
@@ -587,38 +614,48 @@ function renderSchedules() {
             <h3 class="card-title">${esc(s.name)}</h3>
             <p class="muted mono">${esc(trig)} → ${esc(s.action)}</p>
           </div>
-          <span class="badge ${stClass}">${s.enabled ? (s.lastStatus || 'active') : 'paused'}</span>
+          <span class="badge ${stClass}">${esc(statusLabel)}</span>
         </div>
         <div class="badge-row">
+          ${isWatcher ? `<span class="badge accent">watcher</span>` : ''}
+          ${isWatcher && w?.pid ? `<span class="badge mono">pid:${esc(String(w.pid))}</span>` : ''}
+          ${isWatcher && w?.restartCount ? `<span class="badge warn">restarts:${esc(String(w.restartCount))}</span>` : ''}
+          ${isWatcher && s.eventTopic ? `<span class="badge mono">topic:${esc(s.eventTopic)}</span>` : ''}
+          ${isWatcher && s.minIntervalSeconds ? `<span class="badge">cooldown:${esc(String(s.minIntervalSeconds))}s</span>` : ''}
+          ${isWatcher && w?.suppressedCount ? `<span class="badge">suppressed:${esc(String(w.suppressedCount))}</span>` : ''}
           ${s.nextRunAt ? `<span class="badge accent">Next: ${esc(fmtTime(s.nextRunAt))}</span>` : ''}
-          <span class="badge">Runs: ${s.runCount || 0}${s.maxRuns ? '/' + s.maxRuns : ''}</span>
+          <span class="badge">${isWatcher ? 'Events' : 'Runs'}: ${s.runCount || 0}${s.maxRuns ? '/' + s.maxRuns : ''}</span>
           ${s.targetAgent ? `<span class="badge ok">→ @${esc(s.targetAgent)}</span>` : ''}
           ${s.conversationId ? `<span class="badge mono">conv: ${esc(s.conversationId.slice(0, 8))}…</span>` : ''}
-          ${s.catchUp ? `<span class="badge">catchUp</span>` : ''}
+          ${s.catchUp && !isWatcher ? `<span class="badge">catchUp</span>` : ''}
           ${s.fallbackNewConversation && s.action === 'wake_agent' ? `<span class="badge">fallback:new</span>` : ''}
         </div>
-        ${s.lastError ? `<p class="muted" style="color:var(--hub-err);">Last error: ${esc(s.lastError)}</p>` : ''}
+        ${errLine ? `<p class="muted" style="color:var(--hub-err);">Last error: ${esc(errLine)}</p>` : ''}
         <details class="details-inline" data-details-key="sched:${esc(s.id)}" ${openDetailsKeys.has(`sched:${s.id}`) ? 'open' : ''}>
-          <summary>Full Prompt &amp; Stored Fields (${esc(s.id)})</summary>
+          <summary>${isWatcher ? 'Command, Stderr Tail &amp; Stored Fields' : 'Full Prompt &amp; Stored Fields'} (${esc(s.id)})</summary>
           <div class="details-body">
-            <pre class="prompt-pre">${esc(s.prompt)}</pre>
+            ${s.prompt ? `<pre class="prompt-pre">${esc(s.prompt)}</pre>` : ''}
+            ${isWatcher && stderrLines.length ? `<strong class="muted">Recent stderr (${stderrLines.length} line(s)):</strong><pre class="prompt-pre">${esc(stderrLines.join('\n'))}</pre>` : ''}
             <dl class="kv-grid">
               <dt>ID</dt><dd class="mono">${esc(s.id)}</dd>
               <dt>Title</dt><dd>${esc(s.title || '—')}</dd>
-              <dt>Trigger</dt><dd class="mono">${esc(s.triggerType)} · ${esc(s.cron || s.runAt || s.eventTopic || '—')}</dd>
-              <dt>Timezone</dt><dd class="mono">${esc(s.timezone || '—')}</dd>
+              <dt>Trigger</dt><dd class="mono">${esc(s.triggerType)} · ${esc(isWatcher ? cmdLine : (s.cron || s.runAt || s.eventTopic || '—'))}</dd>
+              ${isWatcher ? `<dt>CWD</dt><dd class="mono">${esc(s.cwd || '(default)')}</dd>` : `<dt>Timezone</dt><dd class="mono">${esc(s.timezone || '—')}</dd>`}
+              ${isWatcher ? `<dt>Default Topic</dt><dd class="mono">${esc(s.eventTopic || 'watcher.event')}</dd>` : ''}
+              ${isWatcher ? `<dt>Throttle</dt><dd class="mono">cooldown=${esc(String(s.minIntervalSeconds || 0))}s · debounce=${esc(String(s.debounceMs || 0))}ms · cap=${esc(String(s.maxEventsPerMinute ?? 30))}/m</dd>` : ''}
+              ${isWatcher ? `<dt>Runtime</dt><dd class="mono">${esc(wState)} · pid=${esc(String(w?.pid ?? '—'))} · exit=${esc(String(w?.lastExitCode ?? '—'))} · lastEvent=${esc(fmtTime(w?.lastEventAt))}</dd>` : ''}
               <dt>Action</dt><dd class="mono">${esc(s.action)}</dd>
               <dt>Target Agent</dt><dd class="mono">${esc(s.targetAgent || '—')}</dd>
               <dt>Conversation ID</dt><dd class="mono">${esc(s.conversationId || '—')}</dd>
               <dt>Model / Sound</dt><dd class="mono">${esc(s.model || '—')} / ${esc(s.sound || 'silent')}</dd>
-              <dt>CatchUp / Fallback</dt><dd class="mono">${String(!!s.catchUp)} / ${String(!!s.fallbackNewConversation)}</dd>
+              ${isWatcher ? '' : `<dt>CatchUp / Fallback</dt><dd class="mono">${String(!!s.catchUp)} / ${String(!!s.fallbackNewConversation)}</dd>`}
               <dt>Created / Last Run</dt><dd>${esc(fmtTime(s.createdAt))} · ${esc(fmtTime(s.lastRunAt))}</dd>
-              <dt>Last Bucket</dt><dd class="mono">${esc(s.lastBucket || '—')}</dd>
+              ${isWatcher ? '' : `<dt>Last Bucket</dt><dd class="mono">${esc(s.lastBucket || '—')}</dd>`}
             </dl>
           </div>
         </details>
         <div class="card-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-sched-op="run_now" data-sched-id="${esc(s.id)}">▶ Run Now</button>
+          <button type="button" class="btn btn-sm btn-primary" data-sched-op="${isWatcher ? 'restart' : 'run_now'}" data-sched-id="${esc(s.id)}">${isWatcher ? '↻ Restart' : '▶ Run Now'}</button>
           <button type="button" class="btn btn-sm" data-sched-op="${s.enabled ? 'disable' : 'enable'}" data-sched-id="${esc(s.id)}">${s.enabled ? 'Pause' : 'Enable'}</button>
           ${s.conversationId ? `<button type="button" class="btn btn-sm" data-open-conv="${esc(s.conversationId)}">↗ Open Chat</button>` : ''}
           <button type="button" class="btn btn-sm btn-danger" data-sched-op="delete" data-sched-id="${esc(s.id)}">Delete</button>
@@ -1887,15 +1924,33 @@ $('#form-message').addEventListener('submit', async (e) => {
 function syncScheduleFields() {
   const trig = $('#sched-trigger-type').value;
   const act = $('#sched-action').value;
+  const isWatcher = trig === 'watcher';
   $('#row-cron').hidden = trig !== 'cron';
   $('#row-once').hidden = trig !== 'once';
-  $('#row-event').hidden = trig !== 'event';
+  $('#row-event').hidden = trig !== 'event' && !isWatcher;
+  $('#row-watcher').hidden = !isWatcher;
+  $('#row-catchup').hidden = isWatcher || trig === 'event';
   $('#row-target-agent').hidden = act !== 'wake_agent';
   $('#row-fallback').hidden = act !== 'wake_agent';
-  $('#row-model').hidden = act === 'notify_user';
+  $('#row-model').hidden = act === 'notify_user' || act === 'emit_event';
   $('#row-sound').hidden = act !== 'notify_user';
+  const topicLabel = $('#label-event-topic');
+  if (topicLabel) {
+    topicLabel.textContent = isWatcher ? 'Default Event Topic (optional)' : 'Event Topic Pattern *';
+  }
+  const promptInput = $('#sched-prompt');
+  const promptLabel = $('#label-sched-prompt');
+  if (promptInput) promptInput.required = !isWatcher;
+  if (promptLabel) {
+    promptLabel.textContent = isWatcher ? 'Prompt Prefix (optional for watcher)' : 'Prompt / Notification Message *';
+  }
 }
-$('#sched-trigger-type').addEventListener('change', syncScheduleFields);
+$('#sched-trigger-type').addEventListener('change', () => {
+  if ($('#sched-trigger-type').value === 'watcher') {
+    $('#sched-action').value = 'emit_event';
+  }
+  syncScheduleFields();
+});
 $('#sched-action').addEventListener('change', syncScheduleFields);
 
 $('#btn-open-schedule').addEventListener('click', () => {
@@ -1916,6 +1971,28 @@ $('#form-schedule').addEventListener('submit', async (e) => {
   body.catchUp = form.elements.catchUp.checked;
   body.fallbackNewConversation = form.elements.fallbackNewConversation.checked;
   body.maxRuns = body.maxRuns ? Number(body.maxRuns) : null;
+  if (body.triggerType === 'watcher') {
+    body.minIntervalSeconds = body.minIntervalSeconds !== '' ? Number(body.minIntervalSeconds) : 0;
+    body.debounceMs = body.debounceMs !== '' ? Number(body.debounceMs) : 0;
+    body.maxEventsPerMinute = body.maxEventsPerMinute !== '' ? Number(body.maxEventsPerMinute) : 30;
+    if (body.env && String(body.env).trim()) {
+      try {
+        body.env = JSON.parse(String(body.env).trim());
+      } catch {
+        return showToast('Env vars must be a valid JSON object');
+      }
+    } else {
+      delete body.env;
+    }
+  } else {
+    delete body.command;
+    delete body.args;
+    delete body.cwd;
+    delete body.env;
+    delete body.minIntervalSeconds;
+    delete body.debounceMs;
+    delete body.maxEventsPerMinute;
+  }
   try {
     const res = await postJson('/api/schedules/create', body);
     if (!res.ok) return showToast(`Error: ${res.error}`);

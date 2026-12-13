@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <title>Personal Hub</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ffffff'/%3E%3Ccircle cx='8' cy='9' r='2.5' fill='%2393c5fd'/%3E%3Ccircle cx='24' cy='9' r='2.5' fill='%2393c5fd'/%3E%3Ccircle cx='16' cy='25' r='2.5' fill='%2393c5fd'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css?v=30">
+  <link rel="stylesheet" href="/styles.css?v=31">
 </head>
 <body>
   <header class="topbar">
@@ -119,6 +119,7 @@
             <button type="button" class="pill" data-sfilter="cron" aria-pressed="false">Cron</button>
             <button type="button" class="pill" data-sfilter="once" aria-pressed="false">One-Shot</button>
             <button type="button" class="pill" data-sfilter="event" aria-pressed="false">Event</button>
+            <button type="button" class="pill" data-sfilter="watcher" aria-pressed="false">Watcher</button>
           </div>
           <div id="schedules-list" class="stack"></div>
         </div>
@@ -293,11 +294,13 @@
               <option value="cron">Cron (Recurring)</option>
               <option value="once">One-Shot (Date/Time)</option>
               <option value="event">On Event / Notification</option>
+              <option value="watcher">Watcher (Subprocess)</option>
             </select>
           </label>
           <label>Action
             <select name="action" id="sched-action">
               <option value="wake_agent">Wake Existing Agent</option>
+              <option value="emit_event">Emit Event (Pub/Sub)</option>
               <option value="new_conversation">Start New Conversation</option>
               <option value="notify_user">OS Notification</option>
             </select>
@@ -312,7 +315,22 @@
           <label>Run At (ISO Date/Time) *<input name="runAt" placeholder="2026-12-24T10:00:00-05:00"></label>
         </div>
         <div id="row-event" hidden>
-          <label>Event Topic Pattern *<input name="eventTopic" placeholder="build.failed or alerts.*"></label>
+          <label><span id="label-event-topic">Event Topic Pattern *</span><input name="eventTopic" placeholder="build.failed or watcher.event"></label>
+        </div>
+        <div id="row-watcher" hidden class="stack">
+          <div class="grid-2">
+            <label>Command *<input name="command" placeholder="e.g. python3 or /usr/bin/env"></label>
+            <label>Args (space-separated or JSON array)<input name="args" placeholder='e.g. scripts/watch.py --poll 5'></label>
+          </div>
+          <div class="grid-2">
+            <label>Working Directory (optional)<input name="cwd" placeholder="~/workspace"></label>
+            <label>Min Interval / Cooldown (sec)<input name="minIntervalSeconds" type="number" min="0" step="any" placeholder="0"></label>
+          </div>
+          <div class="grid-2">
+            <label>Debounce (ms)<input name="debounceMs" type="number" min="0" placeholder="0"></label>
+            <label>Max Events / Min (0 = unlimited)<input name="maxEventsPerMinute" type="number" min="0" value="30"></label>
+          </div>
+          <label>Env Vars (optional JSON object)<input name="env" class="mono" placeholder='{"POLL_SEC": "10"}'></label>
         </div>
 
         <div id="row-target-agent" class="grid-2">
@@ -346,11 +364,11 @@
         </div>
 
         <div class="grid-2">
-          <label class="check-row"><input type="checkbox" name="catchUp" checked> Catch up if missed while asleep</label>
+          <label class="check-row" id="row-catchup"><input type="checkbox" name="catchUp" checked> Catch up if missed while asleep</label>
           <label class="check-row" id="row-fallback"><input type="checkbox" name="fallbackNewConversation" checked> Fallback to new chat if wake fails</label>
         </div>
 
-        <label>Prompt / Notification Message *<textarea name="prompt" rows="3" required placeholder="Instruction to send when this schedule fires…"></textarea></label>
+        <label><span id="label-sched-prompt">Prompt / Notification Message *</span><textarea name="prompt" id="sched-prompt" rows="3" required placeholder="Instruction to send when this schedule fires…"></textarea></label>
       </div>
       <div class="dlg-foot">
         <button type="button" data-close-dialog class="btn">Cancel</button>
@@ -416,6 +434,6 @@
   </dialog>
 
   <div id="toast" class="toast" popover="manual" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=30"></script>
+  <script src="/app.js?v=31"></script>
 </body>
 </html>

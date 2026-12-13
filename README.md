@@ -10,6 +10,7 @@ personal-hub/
 │   ├── hub.mjs                # createHub() engine, registry, scheduler, IPC, ops.spawnSession
 │   ├── store.mjs              # Zero-dependency node:sqlite (WAL) persistence & legacy state.json migration
 │   ├── cron.mjs               # Zero-dependency 5-field cron & wildcard topic matcher
+│   ├── watcher.mjs            # Managed output-gated watcher subprocess supervisor (NDJSON stdout, backoff, pgid teardown)
 │   ├── http.mjs               # Shared REST API route table & UI loader (for daemon & host wrappers)
 │   └── daemon.mjs             # Standalone Node.js daemon (optional --http-port localhost Web UI)
 ├── ui/                        # Shared host-agnostic Web UI (index.html, app.js, styles.css)
@@ -45,7 +46,7 @@ personal-hub/
 ## Key Features
 
 - **Zero-Dependency SQLite Persistence (`state.db`, WAL Mode)**: Uses Node's built-in `node:sqlite` (`DatabaseSync`) with indexed `agents`, `schedules`, `notifications`, `events`, `logs`, and `meta` tables, targeted row-level upserts/updates, `0600` file permissions, WAL checkpoint on clean shutdown/reload, deeper retention (`2,000` Inbox items + `1,000` ops + `1,000` events + `1,000` logs), and automatic one-time atomic migration from legacy `state.json` (preserving `state.json.pre-sqlite.bak`).
-- **Persistent Scheduler**: Supports 5-field `cron` expressions (IANA timezones), one-shot ISO timestamps (`once`), and wildcard `event` triggers (`*`). Both `cron` and `once` default to `catchUp: true` (coalescing missed cron windows on wake/boot) with bounded wake-retry backoff.
+- **Persistent Scheduler & Managed Watchers**: Supports 5-field `cron` expressions (IANA timezones), one-shot ISO timestamps (`once`), wildcard `event` triggers (`*`), and zero-token managed output-gated subprocess watchers (`watcher` — spawns with `shell: false` and POSIX process-group isolation, parses NDJSON/text `stdout` lines into `emit_event`/`wake_agent`/`notify_user`, captures bounded `stderr` tails, enforces cooldown/debounce/`dedupeKey`/per-minute caps, and auto-restarts with exponential backoff). Both `cron` and `once` default to `catchUp: true` with bounded wake-retry backoff.
 - **Collaborative Team Registry (`chief-of-staff` · `lead` · `worker`) & Durable `homeDir`**:
   - Keeps delegation shallow (max depth **4** nodes, e.g. `chief-of-staff` → `lead` → `worker` → `helper-worker`, cycle-checked): `chief-of-staff` works at top level (`reportsTo` empty); `lead` agents collaborate as peers and report to `chief-of-staff` (or work independently); `worker` agents report to `chief-of-staff`, a `lead`, or another `worker`.
   - **Lean Registry Principle**: Personal Hub's registry is for durable agent communication (discoverability, Inbox threads, schedules, `/handoff`). Isolated ephemeral child sessions omit `registerAs`, report their spawned `sessionId` upward via `hub_send_to_agent`, and archive via `hub_archive_session` when done.
@@ -70,9 +71,9 @@ personal-hub/
 | `hub_send_to_agent` | Wake and message one agent (`target`) or multicast (`targets`, shared `threadId`) |
 | `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
-| `hub_schedule_create` | Create a persistent `cron`, `once`, or `event` schedule |
-| `hub_schedule_list` | List all schedules with next run time and status |
-| `hub_schedule_manage` | `enable`, `disable`, `run_now`, or `delete` a schedule |
+| `hub_schedule_create` | Create a persistent `cron`, `once`, `event`, or managed `watcher` schedule |
+| `hub_schedule_list` | List all schedules and watchers with next run time, live runtime status, and status |
+| `hub_schedule_manage` | `enable`/`resume`, `disable`/`pause`, `run_now`/`restart`, or `delete` a schedule or watcher |
 | `hub_inbox` | Read recent notifications, events, spawns, and agent messages |
 
 ## Usage
@@ -253,7 +254,7 @@ When enabled in Antigravity (`customization://personal-hub`), the encapsulated p
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 20 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 21 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/watcher.mjs` managed output-gated watcher subprocesses, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test

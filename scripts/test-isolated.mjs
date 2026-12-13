@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_CRON_MJS = join(ROOT, 'core', 'cron.mjs');
 const CORE_STORE_MJS = join(ROOT, 'core', 'store.mjs');
+const CORE_WATCHER_MJS = join(ROOT, 'core', 'watcher.mjs');
 const CORE_HUB_MJS = join(ROOT, 'core', 'hub.mjs');
 const CORE_HTTP_MJS = join(ROOT, 'core', 'http.mjs');
 const DAEMON_MJS = join(ROOT, 'core', 'daemon.mjs');
@@ -37,6 +38,7 @@ const CLI_INTEROP_MJS = join(ROOT, 'scripts', 'test-cli-interop.mjs');
 const ALL_JS_FILES = [
   CORE_CRON_MJS,
   CORE_STORE_MJS,
+  CORE_WATCHER_MJS,
   CORE_HUB_MJS,
   CORE_HTTP_MJS,
   DAEMON_MJS,
@@ -1154,7 +1156,9 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=30') && uiHtml.includes('/app.js?v=30'));
+      assert.ok(uiHtml.includes('/styles.css?v=31') && uiHtml.includes('/app.js?v=31'));
+      assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
+      assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(uiHtml.includes('<code>hub_rename_session</code>'), 'Store card must list hub_rename_session');
@@ -1183,7 +1187,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=30`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=31`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1206,7 +1210,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=30`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=31`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -3376,6 +3380,322 @@ if (op === 'spawn') {
     const agyRules = readFileSync(join(ROOT, 'plugins/antigravity/rules/AGENTS.md'), 'utf8');
     assert.match(agyRules, /Do NOT emit.*sidecar:\/\/personal-hub\/hub\//i, 'AGENTS.md must instruct agents not to emit sidecar:// pills on routine replies');
     console.log('[test-isolated] Antigravity sidecar.json (AUX_PANE + SIDEBAR) & AGENTS.md verified.');
+  }
+
+  // Managed output-gated watcher subprocesses (core/watcher.mjs + core/hub.mjs)
+  {
+    const { parseWatcherLine, parseWatcherArgs, parseWatcherEnv } = await import(pathToFileURL(CORE_WATCHER_MJS).href);
+    assert.equal(parseWatcherLine('   \r\n', { name: 'w' }), null, 'Blank lines must be ignored');
+    const parsedJson = parseWatcherLine(
+      JSON.stringify({ topic: 'sensor.online', title: 'Online', message: 'Ready', payload: { temp: 72 }, dedupeKey: 'k1', notifyUser: true }),
+      { name: 'Sensor', eventTopic: 'sensor.default' }
+    );
+    assert.equal(parsedJson.format, 'json');
+    assert.equal(parsedJson.topic, 'sensor.online');
+    assert.equal(parsedJson.dedupeKey, 'k1');
+    assert.equal(parsedJson.notifyUser, true);
+    assert.deepEqual(parsedJson.payload, { temp: 72 });
+    const parsedText = parseWatcherLine('plain alert line', { name: 'Plain', eventTopic: 'alerts.raw' });
+    assert.equal(parsedText.format, 'text');
+    assert.equal(parsedText.topic, 'alerts.raw');
+    assert.equal(parsedText.message, 'plain alert line');
+    assert.deepEqual(parseWatcherArgs('--flag "hello world" \'single quoted\''), ['--flag', 'hello world', 'single quoted']);
+    assert.deepEqual(parseWatcherEnv('{"A":"1","B":2}'), { A: '1', B: '2' });
+
+    const prevInit = process.env.PERSONAL_HUB_WATCHER_BACKOFF_INITIAL_MS;
+    const prevMax = process.env.PERSONAL_HUB_WATCHER_BACKOFF_MAX_MS;
+    const prevGrace = process.env.PERSONAL_HUB_WATCHER_KILL_GRACE_MS;
+    process.env.PERSONAL_HUB_WATCHER_BACKOFF_INITIAL_MS = '120';
+    process.env.PERSONAL_HUB_WATCHER_BACKOFF_MAX_MS = '300';
+    process.env.PERSONAL_HUB_WATCHER_KILL_GRACE_MS = '400';
+
+    const watcherDir = join(tmpDir, 'watcher-e2e');
+    mkdirSync(watcherDir, { recursive: true });
+    const sentMessages = [];
+    const recordingAdapter = {
+      name: 'recording',
+      async sendMessage(conversationId, body, opts = {}) {
+        sentMessages.push({ conversationId, body, opts, at: Date.now() });
+        return { ok: true, adapter: 'recording', conversationId };
+      },
+      async spawnSession(prompt, opts = {}) {
+        const sid = randomUUID();
+        sentMessages.push({ spawned: true, conversationId: sid, body: prompt, opts, at: Date.now() });
+        return { ok: true, adapter: 'recording', sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, adapter: 'recording', metadata: {} };
+      },
+    };
+
+    const waitFor = async (predicate, timeoutMs = 4000, stepMs = 40) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return true;
+        await new Promise((r) => setTimeout(r, stepMs));
+      }
+      return false;
+    };
+    const isPidAlive = (pid) => {
+      if (!pid) return false;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return err?.code === 'EPERM';
+      }
+    };
+
+    const wHub = createHub({ dataDir: watcherDir, adapter: recordingAdapter });
+    try {
+      // A. NDJSON emit_event + blank-line ignore + dedupeKey + stderr capture
+      const subConvId = randomUUID();
+      wHub.ops.registerAgent({
+        name: 'sensor-subscriber',
+        conversationId: subConvId,
+        agentType: 'lead',
+        subscriptions: ['sensor.*'],
+        status: 'online',
+      });
+
+      const ndjsonScript = join(watcherDir, 'ndjson-watcher.mjs');
+      writeFileSync(
+        ndjsonScript,
+        [
+          'console.error("watcher-boot-stderr-line");',
+          'console.log("   ");',
+          'console.log("");',
+          'console.log(JSON.stringify({ topic: "sensor.ready", title: "Ready", message: "Online", payload: { seq: 1 }, dedupeKey: "dup-1" }));',
+          'console.log(JSON.stringify({ topic: "sensor.ready", title: "Ready", message: "Dup", payload: { seq: 2 }, dedupeKey: "dup-1" }));',
+          'console.log(JSON.stringify({ topic: "sensor.update", title: "Update", message: "Changed", payload: { seq: 3 }, dedupeKey: "dup-2" }));',
+          'setInterval(() => {}, 10000);',
+        ].join('\n')
+      );
+
+      const createdNdjson = wHub.ops.createSchedule({
+        name: 'NDJSON Sensor Watcher',
+        triggerType: 'watcher',
+        action: 'emit_event',
+        eventTopic: 'sensor.fallback',
+        command: process.execPath,
+        args: [ndjsonScript],
+      });
+      assert.equal(createdNdjson.ok, true, `Watcher create failed: ${createdNdjson.error}`);
+      assert.equal(createdNdjson.schedule.triggerType, 'watcher');
+      assert.equal(createdNdjson.schedule.action, 'emit_event');
+
+      const gotNdjson = await waitFor(
+        () => sentMessages.filter((m) => m.conversationId === subConvId).length >= 2
+      );
+      assert.ok(gotNdjson, 'Subscribed agent should receive both distinct NDJSON watcher events');
+      await new Promise((r) => setTimeout(r, 120));
+      const subMsgs = sentMessages.filter((m) => m.conversationId === subConvId);
+      assert.equal(subMsgs.length, 2, `Expected exactly 2 deliveries (blank lines ignored, duplicate dedupeKey suppressed), got ${subMsgs.length}`);
+      assert.match(subMsgs[0].body, /Topic: sensor\.ready/);
+      assert.match(subMsgs[1].body, /Topic: sensor\.update/);
+
+      const listedA = wHub.ops.listSchedules().schedules.find((s) => s.id === createdNdjson.schedule.id);
+      assert.equal(listedA.watcherState, 'running');
+      assert.ok(listedA.watcher.pid && isPidAlive(listedA.watcher.pid), 'NDJSON watcher PID must be alive');
+      assert.ok(listedA.watcher.suppressedCount >= 1, 'Duplicate dedupeKey must increment suppressedCount');
+      assert.ok(
+        listedA.watcher.stderrTail.some((l) => l.includes('watcher-boot-stderr-line')),
+        'stderr output must be captured in stderrTail'
+      );
+
+      // B. Plain-text stdout -> wake_agent + minIntervalSeconds rate-limit + /handoff migration
+      const oldLeadConv = randomUUID();
+      const newLeadConv = randomUUID();
+      wHub.ops.registerAgent({
+        name: 'watcher-lead',
+        conversationId: oldLeadConv,
+        agentType: 'lead',
+        status: 'online',
+      });
+
+      const gateFile = join(watcherDir, 'emit-second.flag');
+      const plainScript = join(watcherDir, 'plain-watcher.mjs');
+      writeFileSync(
+        plainScript,
+        [
+          'import { existsSync } from "node:fs";',
+          'console.log("burst-line-1");',
+          'console.log("burst-line-2");',
+          'console.log("burst-line-3");',
+          'let sentSecond = false;',
+          'setInterval(() => {',
+          `  if (!sentSecond && existsSync(${JSON.stringify(gateFile)})) {`,
+          '    sentSecond = true;',
+          '    console.log("post-handoff-line");',
+          '  }',
+          '}, 40);',
+        ].join('\n')
+      );
+
+      const createdPlain = wHub.ops.createSchedule({
+        name: 'Plain Text Watcher',
+        triggerType: 'watcher',
+        action: 'wake_agent',
+        targetAgent: 'watcher-lead',
+        fallbackNewConversation: false,
+        eventTopic: 'device.change',
+        command: process.execPath,
+        args: [plainScript],
+        minIntervalSeconds: 0.4,
+        prompt: 'Inspect device state transition.',
+      });
+      assert.equal(createdPlain.ok, true, `Plain watcher create failed: ${createdPlain.error}`);
+
+      const gotBurst1 = await waitFor(
+        () => sentMessages.filter((m) => m.conversationId === oldLeadConv).length >= 1
+      );
+      assert.ok(gotBurst1, 'Initial plain-text line must wake oldLeadConv');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(
+        sentMessages.filter((m) => m.conversationId === oldLeadConv).length,
+        1,
+        'Rapid burst lines within minIntervalSeconds must be rate-limited'
+      );
+      const listedPlainBefore = wHub.ops.listSchedules().schedules.find((s) => s.id === createdPlain.schedule.id);
+      assert.ok(listedPlainBefore.watcher.suppressedCount >= 2, 'Rate-limited burst lines must increment suppressedCount');
+
+      // Handoff watcher-lead while watcher is still running
+      const hoRes = wHub.ops.handoffAgent({
+        name: 'watcher-lead',
+        newConversationId: newLeadConv,
+        reason: 'context-rotation',
+      });
+      assert.equal(hoRes.ok, true);
+      assert.ok(
+        hoRes.migratedSchedules.some((m) => m.id === createdPlain.schedule.id),
+        'handoffAgent must migrate watcher schedule to newConversationId'
+      );
+
+      // Wait past 0.4s cooldown, then trigger second emission -> must wake newLeadConv
+      await new Promise((r) => setTimeout(r, 450));
+      writeFileSync(gateFile, 'go');
+      const gotPostHandoff = await waitFor(
+        () => sentMessages.filter((m) => m.conversationId === newLeadConv).length >= 1
+      );
+      assert.ok(gotPostHandoff, 'Post-handoff watcher event must wake migrated newLeadConv');
+      assert.match(
+        sentMessages.find((m) => m.conversationId === newLeadConv).body,
+        /post-handoff-line/
+      );
+
+      // C. Crash auto-restart with backoff + clean process-group cleanup on pause, restart, delete, and stop()
+      const crashMarker = join(watcherDir, 'crash-runs.txt');
+      const grandchildPidFile = join(watcherDir, 'grandchild.pid');
+      const crashScript = join(watcherDir, 'crash-watcher.mjs');
+      writeFileSync(
+        crashScript,
+        [
+          'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+          'import { spawn } from "node:child_process";',
+          `const marker = ${JSON.stringify(crashMarker)};`,
+          `const gcFile = ${JSON.stringify(grandchildPidFile)};`,
+          'appendFileSync(marker, `${process.pid}\\n`);',
+          'const lines = readFileSync(marker, "utf8").trim().split("\\n").filter(Boolean);',
+          'if (lines.length === 1) {',
+          '  console.error("simulated-first-crash");',
+          '  process.exit(2);',
+          '}',
+          'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });',
+          'writeFileSync(gcFile, String(gc.pid));',
+          'console.log(JSON.stringify({ topic: "watcher.recovered", message: "recovered-ok" }));',
+          'setInterval(() => {}, 10000);',
+        ].join('\n')
+      );
+
+      const createdCrash = wHub.ops.createSchedule({
+        name: 'Crash Recovery Watcher',
+        triggerType: 'watcher',
+        action: 'emit_event',
+        command: process.execPath,
+        args: [crashScript],
+      });
+      assert.equal(createdCrash.ok, true);
+
+      const recovered = await waitFor(() => {
+        const s = wHub.ops.listSchedules().schedules.find((x) => x.id === createdCrash.schedule.id);
+        return s && s.watcher.restartCount >= 1 && s.watcherState === 'running' && existsSync(grandchildPidFile);
+      }, 4000);
+      assert.ok(recovered, 'Crashing watcher must auto-restart with backoff and recover to running');
+
+      const crashSched = wHub.ops.listSchedules().schedules.find((x) => x.id === createdCrash.schedule.id);
+      assert.equal(crashSched.watcher.lastExitCode, 2);
+      const recoveredPid = crashSched.watcher.pid;
+      const grandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim());
+      assert.ok(isPidAlive(recoveredPid), 'Recovered watcher PID must be alive');
+      assert.ok(isPidAlive(grandchildPid), 'Grandchild subprocess should be alive before pause');
+
+      // Pause -> entire process group (parent + grandchild) must die
+      const paused = await wHub.ops.manageSchedule({ id: createdCrash.schedule.id, op: 'pause' });
+      assert.equal(paused.ok, true);
+      assert.equal(paused.schedule.enabled, false);
+      assert.equal(paused.schedule.watcherState, 'disabled');
+      assert.equal(paused.schedule.watcher.pid, null);
+      const pgDeadOnPause = await waitFor(() => !isPidAlive(recoveredPid) && !isPidAlive(grandchildPid), 2000);
+      assert.ok(pgDeadOnPause, 'Pausing watcher must cleanly terminate entire process group (zero orphans)');
+
+      // Resume + Restart -> rotates PID and kills previous PID
+      const resumed = await wHub.ops.manageSchedule({ id: createdCrash.schedule.id, op: 'resume' });
+      assert.equal(resumed.ok, true);
+      const resumedPid = resumed.schedule.watcher.pid;
+      assert.ok(resumedPid && isPidAlive(resumedPid), 'Resumed watcher must have a live PID');
+
+      const restarted = await wHub.ops.manageSchedule({ id: createdCrash.schedule.id, op: 'restart' });
+      assert.equal(restarted.ok, true);
+      const restartedPid = restarted.schedule.watcher.pid;
+      assert.ok(restartedPid && restartedPid !== resumedPid && isPidAlive(restartedPid), 'Restart must spawn a new PID');
+      const oldDeadOnRestart = await waitFor(() => !isPidAlive(resumedPid), 2000);
+      assert.ok(oldDeadOnRestart, 'Restart must kill previous watcher PID');
+
+      // Delete -> kills restarted PID
+      const deleted = await wHub.ops.manageSchedule({ id: createdCrash.schedule.id, op: 'delete' });
+      assert.equal(deleted.ok, true);
+      const deadOnDelete = await waitFor(() => !isPidAlive(restartedPid), 2000);
+      assert.ok(deadOnDelete, 'Deleting watcher must kill subprocess cleanly');
+
+      // Stop daemon -> remaining running watchers (NDJSON + Plain) must die cleanly
+      const livePidsBeforeStop = wHub.ops
+        .listSchedules()
+        .schedules.filter((s) => s.triggerType === 'watcher' && s.watcher?.pid)
+        .map((s) => s.watcher.pid);
+      assert.equal(livePidsBeforeStop.length, 2);
+      wHub.stop({ flush: true });
+      const allDeadOnStop = await waitFor(() => livePidsBeforeStop.every((p) => !isPidAlive(p)), 2500);
+      assert.ok(allDeadOnStop, 'Daemon stop() must kill all running watcher process groups');
+
+      // D. Persistence across daemon restart: startScheduler() auto-starts persisted enabled watchers
+      const wHub2 = createHub({ dataDir: watcherDir, adapter: recordingAdapter });
+      try {
+        wHub2.startScheduler({ initialDelayMs: null });
+        const bootPids = await waitFor(() => {
+          const ws = wHub2.ops.listSchedules().schedules.filter((s) => s.triggerType === 'watcher' && s.enabled);
+          return ws.length === 2 && ws.every((s) => s.watcherState === 'running' && isPidAlive(s.watcher.pid));
+        }, 3000);
+        assert.ok(bootPids, 'startScheduler() must auto-start persisted enabled watchers from SQLite');
+        const restartedBootPids = wHub2.ops
+          .listSchedules()
+          .schedules.filter((s) => s.triggerType === 'watcher')
+          .map((s) => s.watcher.pid);
+        wHub2.stop({ flush: true });
+        const bootDead = await waitFor(() => restartedBootPids.every((p) => !isPidAlive(p)), 2500);
+        assert.ok(bootDead, 'Second hub stop() must kill auto-started watchers cleanly');
+      } finally {
+        try { wHub2.stop({ flush: false }); } catch {}
+      }
+      console.log('[test-isolated] Managed watcher subprocesses verified (NDJSON emit_event, dedupeKey, stderrTail, plain-text wake_agent, cooldown, handoff migration, crash backoff, process-group teardown, boot auto-start).');
+    } finally {
+      try { wHub.stop({ flush: false }); } catch {}
+      if (prevInit === undefined) delete process.env.PERSONAL_HUB_WATCHER_BACKOFF_INITIAL_MS;
+      else process.env.PERSONAL_HUB_WATCHER_BACKOFF_INITIAL_MS = prevInit;
+      if (prevMax === undefined) delete process.env.PERSONAL_HUB_WATCHER_BACKOFF_MAX_MS;
+      else process.env.PERSONAL_HUB_WATCHER_BACKOFF_MAX_MS = prevMax;
+      if (prevGrace === undefined) delete process.env.PERSONAL_HUB_WATCHER_KILL_GRACE_MS;
+      else process.env.PERSONAL_HUB_WATCHER_KILL_GRACE_MS = prevGrace;
+    }
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

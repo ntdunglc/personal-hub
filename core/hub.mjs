@@ -26,6 +26,7 @@ import {
   parseCron,
 } from './cron.mjs';
 import { createStore } from './store.mjs';
+import { createWatcherManager, parseWatcherArgs, parseWatcherEnv } from './watcher.mjs';
 
 const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
 const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
@@ -543,6 +544,68 @@ export function createHub({
   }
 
   // -------------------------------------------------------------------------
+  // Managed output-gated watcher subprocesses (core/watcher.mjs)
+  // -------------------------------------------------------------------------
+  const watcherManager = createWatcherManager({
+    onEvent: async (sched, ev) => {
+      await handleWatcherEvent(sched, ev);
+    },
+    onLog: addLog,
+  });
+
+  function enrichSchedule(s) {
+    const out = { ...s, nextRunAt: computeNextScheduleRun(s) };
+    if (s.triggerType === 'watcher') {
+      const rt = watcherManager.getStatus(s.id, s.enabled);
+      out.watcherState = rt.watcherState;
+      out.watcher = rt;
+    }
+    return out;
+  }
+
+  async function handleWatcherEvent(sched, ev) {
+    if (!sched || !sched.enabled) return;
+    const now = Date.now();
+    if (sched.action === 'emit_event') {
+      const res = await ops.emitEvent({
+        topic: ev.topic,
+        title: ev.title,
+        message: ev.message,
+        from: `watcher:${sched.name}`,
+        payload: ev.payload,
+        notifyUser: ev.notifyUser,
+        sound: ev.sound,
+      });
+      sched.lastRunAt = now;
+      sched.runCount = (Number(sched.runCount) || 0) + 1;
+      sched.lastStatus = res?.ok ? 'ok' : 'error';
+      sched.lastError = res?.ok ? null : (res?.error || 'emit_event failed');
+      if (sched.maxRuns && sched.runCount >= sched.maxRuns) {
+        sched.enabled = false;
+        addLog(`Watcher "${sched.name}" reached maxRuns (${sched.maxRuns}) and auto-disabled.`);
+        watcherManager.stop(sched.id, { remove: false }).catch(() => {});
+      }
+      store.upsertSchedule(sched, null);
+      return;
+    }
+
+    await executeSchedule(sched, {
+      reason: `watcher:${ev.topic}`,
+      eventContext: {
+        topic: ev.topic,
+        from: `watcher:${sched.name}`,
+        title: ev.title,
+        message: ev.message,
+        payload: ev.payload,
+        sound: ev.sound,
+      },
+    });
+    if (!sched.enabled) {
+      watcherManager.stop(sched.id, { remove: false }).catch(() => {});
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Scheduler helpers
   // -------------------------------------------------------------------------
   const runningSchedules = new Set();
@@ -634,20 +697,31 @@ export function createHub({
     store.upsertSchedule(sched, computeNextScheduleRun(sched));
 
     try {
-      let promptText = sched.prompt;
+      let promptText = String(sched.prompt || '').trim();
       if (eventContext) {
-        promptText += `\n\n[Triggered by Event "${eventContext.topic}" from ${eventContext.from}]\nTitle: ${eventContext.title}\nMessage: ${eventContext.message || ''}${eventContext.payload ? '\nPayload: ' + JSON.stringify(eventContext.payload) : ''}`;
+        const ctxBlock = `[Triggered by Event "${eventContext.topic}" from ${eventContext.from}]\nTitle: ${eventContext.title}\nMessage: ${eventContext.message || ''}${eventContext.payload ? '\nPayload: ' + JSON.stringify(eventContext.payload) : ''}`;
+        promptText = promptText ? `${promptText}\n\n${ctxBlock}` : ctxBlock;
       }
 
       let result;
-      if (sched.action === 'notify_user') {
+      if (sched.action === 'emit_event') {
+        result = await ops.emitEvent({
+          topic: eventContext?.topic || sched.eventTopic || 'watcher.event',
+          title: eventContext?.title || sched.title || sched.name,
+          message: eventContext?.message || promptText,
+          from: `schedule:${sched.name}`,
+          payload: eventContext?.payload ?? null,
+          notifyUser: false,
+          sound: eventContext?.sound ?? sched.sound ?? 'Glass',
+        });
+      } else if (sched.action === 'notify_user') {
         result = await ops.notifyUser({
           from: `schedule:${sched.name}`,
           topic: `schedule.${sched.id}`,
-          title: sched.title || sched.name,
-          subtitle: `Scheduled (${reason})`,
+          title: (sched.triggerType === 'watcher' && eventContext?.title) || sched.title || sched.name,
+          subtitle: sched.triggerType === 'watcher' ? `Watcher (${reason})` : `Scheduled (${reason})`,
           message: promptText,
-          sound: sched.sound ?? 'Glass',
+          sound: eventContext?.sound ?? sched.sound ?? 'Glass',
         });
       } else if (sched.action === 'wake_agent') {
         const target = resolveAgentTarget(sched.targetAgent || sched.conversationId);
@@ -904,6 +978,8 @@ export function createHub({
           onlineAgents: agents.filter((a) => a.effectiveStatus === 'online' || a.effectiveStatus === 'idle' || a.effectiveStatus === 'busy').length,
           schedules: state.schedules.length,
           activeSchedules,
+          watchers: state.schedules.filter((s) => s.triggerType === 'watcher').length,
+          runningWatchers: watcherManager.getRunningCount(),
           notifications: state.notifications.length,
           unreadNotifications,
           inboxMessages: inboxItems.length,
@@ -973,10 +1049,7 @@ export function createHub({
         agents: Object.values(state.agents)
           .map(enrichAgent)
           .sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0)),
-        schedules: state.schedules.map((s) => ({
-          ...s,
-          nextRunAt: computeNextScheduleRun(s),
-        })),
+        schedules: state.schedules.map(enrichSchedule),
         notifications: visibleNotifs,
         logs: state.logs.slice(0, 60),
       };
@@ -2007,13 +2080,14 @@ export function createHub({
     createSchedule(params = {}) {
       const name = String(params.name || '').trim();
       const triggerType = String(params.triggerType || 'cron').trim().toLowerCase();
-      const action = String(params.action || 'wake_agent').trim().toLowerCase();
+      const defaultAction = triggerType === 'watcher' ? 'emit_event' : 'wake_agent';
+      const action = String(params.action || defaultAction).trim().toLowerCase();
       if (!name) return { ok: false, error: 'name is required' };
-      if (!['cron', 'once', 'event'].includes(triggerType)) {
-        return { ok: false, error: 'triggerType must be "cron", "once", or "event"' };
+      if (!['cron', 'once', 'event', 'watcher'].includes(triggerType)) {
+        return { ok: false, error: 'triggerType must be "cron", "once", "event", or "watcher"' };
       }
-      if (!['wake_agent', 'new_conversation', 'notify_user'].includes(action)) {
-        return { ok: false, error: 'action must be "wake_agent", "new_conversation", or "notify_user"' };
+      if (!['wake_agent', 'new_conversation', 'notify_user', 'emit_event'].includes(action)) {
+        return { ok: false, error: 'action must be "wake_agent", "new_conversation", "notify_user", or "emit_event"' };
       }
 
       const timezoneValue = String(params.timezone || DEFAULT_TZ).trim();
@@ -2027,6 +2101,13 @@ export function createHub({
       let cron = '';
       let runAt = '';
       let eventTopic = '';
+      let command = '';
+      let args = [];
+      let cwd = '';
+      let env = {};
+      let minIntervalSeconds = 0;
+      let debounceMs = 0;
+      let maxEventsPerMinute = 30;
 
       if (triggerType === 'cron') {
         cron = String(params.cron || '').trim();
@@ -2043,10 +2124,48 @@ export function createHub({
       } else if (triggerType === 'event') {
         eventTopic = String(params.eventTopic || '').trim();
         if (!eventTopic) return { ok: false, error: 'eventTopic is required for event-triggered schedules' };
+      } else if (triggerType === 'watcher') {
+        command = String(params.command || '').trim();
+        if (!command) return { ok: false, error: 'command is required for watcher schedules' };
+        try {
+          args = parseWatcherArgs(params.args);
+        } catch (e) {
+          return { ok: false, statusCode: 400, error: `Invalid watcher args: ${e.message}` };
+        }
+        cwd = String(params.cwd || '').trim();
+        try {
+          env = parseWatcherEnv(params.env);
+        } catch (e) {
+          return { ok: false, statusCode: 400, error: `Invalid watcher env: ${e.message}` };
+        }
+        eventTopic = String(params.eventTopic || '').trim() || 'watcher.event';
+        if (params.minIntervalSeconds !== undefined && params.minIntervalSeconds !== null && params.minIntervalSeconds !== '') {
+          const n = Number(params.minIntervalSeconds);
+          if (!Number.isFinite(n) || n < 0) {
+            return { ok: false, statusCode: 400, error: 'minIntervalSeconds must be a non-negative number' };
+          }
+          minIntervalSeconds = n;
+        }
+        if (params.debounceMs !== undefined && params.debounceMs !== null && params.debounceMs !== '') {
+          const n = Number(params.debounceMs);
+          if (!Number.isFinite(n) || n < 0) {
+            return { ok: false, statusCode: 400, error: 'debounceMs must be a non-negative number' };
+          }
+          debounceMs = Math.round(n);
+        }
+        if (params.maxEventsPerMinute !== undefined && params.maxEventsPerMinute !== null && params.maxEventsPerMinute !== '') {
+          const n = Number(params.maxEventsPerMinute);
+          if (!Number.isFinite(n) || n < 0) {
+            return { ok: false, statusCode: 400, error: 'maxEventsPerMinute must be a non-negative number' };
+          }
+          maxEventsPerMinute = Math.round(n);
+        }
       }
 
       const prompt = String(params.prompt || params.message || '').trim();
-      if (!prompt) return { ok: false, error: 'prompt (or message) is required' };
+      if (!prompt && triggerType !== 'watcher') {
+        return { ok: false, error: 'prompt (or message) is required' };
+      }
 
       const targetAgent = String(params.targetAgent || '').trim();
       let conversationId = String(params.conversationId || params.sessionId || '').trim();
@@ -2067,6 +2186,17 @@ export function createHub({
         timezone: timezoneValue,
         runAt,
         eventTopic,
+        ...(triggerType === 'watcher'
+          ? {
+              command,
+              args,
+              cwd,
+              env,
+              minIntervalSeconds,
+              debounceMs,
+              maxEventsPerMinute,
+            }
+          : {}),
         action,
         targetAgent,
         conversationId,
@@ -2078,33 +2208,37 @@ export function createHub({
         sound: String(params.sound ?? 'Glass'),
         maxRuns: params.maxRuns ? Number(params.maxRuns) : (triggerType === 'once' ? 1 : null),
         runCount: 0,
-        catchUp: params.catchUp !== false,
+        catchUp: triggerType === 'watcher' ? false : params.catchUp !== false,
         retryCount: 0,
         nextRetryAt: null,
         lastRunAt: null,
         lastBucket: null,
-        lastStatus: 'pending',
+        lastStatus: triggerType === 'watcher' ? (params.enabled !== false ? 'running' : 'paused') : 'pending',
         lastError: null,
         createdAt: Date.now(),
       };
 
       state.schedules.unshift(sched);
       store.upsertSchedule(sched, computeNextScheduleRun(sched));
+      if (triggerType === 'watcher' && sched.enabled) {
+        watcherManager.start(sched);
+      }
       addLog(`Schedule created: "${sched.name}" (${triggerType} → ${action})`);
-      return { ok: true, schedule: { ...sched, nextRunAt: computeNextScheduleRun(sched) } };
+      return { ok: true, schedule: enrichSchedule(sched) };
     },
 
     listSchedules() {
       return {
         ok: true,
         count: state.schedules.length,
-        schedules: state.schedules.map((s) => ({ ...s, nextRunAt: computeNextScheduleRun(s) })),
+        schedules: state.schedules.map(enrichSchedule),
       };
     },
 
     async manageSchedule(params = {}) {
       const key = String(params.id || params.name || '').trim();
-      const op = String(params.op || '').trim().toLowerCase();
+      const rawOp = String(params.op || '').trim().toLowerCase();
+      const op = rawOp === 'resume' ? 'enable' : rawOp === 'pause' ? 'disable' : rawOp;
       const idx = state.schedules.findIndex((s) => s.id === key || s.name.toLowerCase() === key.toLowerCase());
       if (idx === -1) return { ok: false, error: `Schedule "${key}" not found` };
       const sched = state.schedules[idx];
@@ -2114,29 +2248,59 @@ export function createHub({
         sched.enabledAt = Date.now();
         sched.retryCount = 0;
         sched.nextRetryAt = null;
+        if (sched.triggerType === 'watcher') {
+          sched.lastStatus = 'running';
+          watcherManager.start(sched);
+        }
         store.upsertSchedule(sched, computeNextScheduleRun(sched));
         addLog(`Schedule enabled: "${sched.name}"`);
-        return { ok: true, schedule: sched };
+        return { ok: true, schedule: enrichSchedule(sched) };
       }
       if (op === 'disable') {
         sched.enabled = false;
+        if (sched.triggerType === 'watcher') {
+          sched.lastStatus = 'paused';
+          await watcherManager.stop(sched.id, { remove: false });
+        }
         store.upsertSchedule(sched, null);
         addLog(`Schedule disabled: "${sched.name}"`);
-        return { ok: true, schedule: sched };
+        return { ok: true, schedule: enrichSchedule(sched) };
       }
       if (op === 'delete') {
+        if (sched.triggerType === 'watcher') {
+          await watcherManager.stop(sched.id, { remove: true });
+        }
         state.schedules.splice(idx, 1);
         store.deleteSchedule(sched.id);
         addLog(`Schedule deleted: "${sched.name}"`);
         return { ok: true, deleted: sched.id };
       }
-      if (op === 'run_now') {
+      if (op === 'run_now' || op === 'restart') {
+        if (sched.triggerType === 'watcher') {
+          sched.enabled = true;
+          sched.enabledAt = Date.now();
+          sched.retryCount = 0;
+          sched.nextRetryAt = null;
+          sched.lastStatus = 'running';
+          sched.lastError = null;
+          store.upsertSchedule(sched, null);
+          const restartRes = await watcherManager.restart(sched);
+          addLog(`Watcher restarted: "${sched.name}"`);
+          return {
+            ok: restartRes.ok,
+            schedule: enrichSchedule(sched),
+            execution: { ok: restartRes.ok, restarted: true, runtime: restartRes.runtime },
+          };
+        }
+        if (op === 'restart') {
+          return { ok: false, error: 'restart is only supported for triggerType="watcher" schedules (use run_now)' };
+        }
         sched.retryCount = 0;
         sched.nextRetryAt = null;
         const res = await executeSchedule(sched, { reason: 'manual' });
-        return { ok: res.ok, schedule: sched, execution: res };
+        return { ok: res.ok, schedule: enrichSchedule(sched), execution: res };
       }
-      return { ok: false, error: `Unknown schedule op "${op}" (use enable, disable, run_now, or delete)` };
+      return { ok: false, error: `Unknown schedule op "${rawOp}" (use enable, disable, pause, resume, run_now, restart, or delete)` };
     },
 
     inbox(params = {}) {
@@ -2220,9 +2384,10 @@ export function createHub({
     },
 
     reload() {
-      addLog('Graceful reload requested; checkpointing SQLite WAL and exiting for supervisor restart');
+      addLog('Graceful reload requested; stopping watchers, checkpointing SQLite WAL, and exiting for supervisor restart');
       store.checkpoint();
-      setTimeout(() => {
+      setTimeout(async () => {
+        try { await watcherManager.stopAll(); } catch {}
         stop({ flush: true });
         if (onExit) onExit(0);
         else process.exit(0);
@@ -2296,12 +2461,17 @@ export function createHub({
     if (!cleanupRegistered) {
       cleanupRegistered = true;
       const cleanup = () => {
+        try { watcherManager.stopAll({ force: true }); } catch {}
         try { if (ipcServerRef && existsSync(SOCK_PATH)) unlinkSync(SOCK_PATH); } catch {}
       };
       const shutdown = () => {
-        stop();
-        if (onExit) onExit(0);
-        else process.exit(0);
+        Promise.resolve(watcherManager.stopAll())
+          .catch(() => {})
+          .finally(() => {
+            stop();
+            if (onExit) onExit(0);
+            else process.exit(0);
+          });
       };
       process.on('exit', cleanup);
       process.on('SIGINT', shutdown);
@@ -2338,6 +2508,7 @@ export function createHub({
   }
 
   function startScheduler({ initialDelayMs = 3000 } = {}) {
+    watcherManager.syncSchedules(state.schedules);
     if (!tickTimerRef) {
       tickTimerRef = setInterval(() => {
         schedulerTick().catch((e) => addLog(`Scheduler tick error: ${e.message}`));
@@ -2352,6 +2523,7 @@ export function createHub({
   }
 
   function stop({ flush = true } = {}) {
+    try { watcherManager.stopAll(); } catch {}
     if (tickTimerRef) {
       clearInterval(tickTimerRef);
       tickTimerRef = null;
