@@ -5,8 +5,8 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { chmodSync, createWriteStream, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -286,7 +286,7 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 17, 'Expected 17 MCP tools');
+  assert.equal(tools.length, 18, 'Expected 18 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
@@ -308,10 +308,12 @@ try {
   assert.ok(memSchema?.properties?.mode && memSchema?.properties?.query && memSchema?.properties?.dirs, 'hub_memory_search schema must exist');
   const peersSchema = tools.find((t) => t.name === 'hub_peers')?.inputSchema;
   assert.ok(peersSchema?.properties?.op && peersSchema?.properties?.name && peersSchema?.properties?.url && peersSchema?.properties?.token, 'hub_peers schema must exist');
+  const sendFileSchema = tools.find((t) => t.name === 'hub_send_file')?.inputSchema;
+  assert.ok(sendFileSchema?.properties?.peer && sendFileSchema?.properties?.sourcePath && sendFileSchema?.properties?.targetAgent, 'hub_send_file schema must exist');
   const discSchema = tools.find((t) => t.name === 'hub_discover_agents')?.inputSchema;
   assert.ok(discSchema?.properties?.includePeers && discSchema?.properties?.peer, 'hub_discover_agents must expose includePeers and peer');
 
-  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 17 tools
+  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 18 tools
   assert.deepEqual(regSchema?.properties?.metadata?.properties, {}, 'hub_register_agent.metadata must declare properties: {}');
   assert.deepEqual(spawnSchema?.properties?.registerAs?.anyOf?.[0]?.properties, {}, 'hub_spawn_session.registerAs.anyOf[0] must declare properties: {}');
   assert.deepEqual(emitSchema?.properties?.payload?.properties, {}, 'hub_emit_event.payload must declare properties: {}');
@@ -1181,6 +1183,7 @@ try {
       assert.ok(uiHtml.includes('<code>hub_rename_session</code>'), 'Store card must list hub_rename_session');
       assert.ok(uiHtml.includes('<code>hub_memory_search</code>'), 'Store card must list hub_memory_search');
       assert.ok(uiHtml.includes('<code>hub_peers</code>'), 'Store card must list hub_peers');
+      assert.ok(uiHtml.includes('<code>hub_send_file</code>'), 'Store card must list hub_send_file');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event', 'submit-join-peer', 'submit-add-peer']) {
         assert.ok(
@@ -2805,6 +2808,7 @@ if (op === 'spawn') {
       'hub_inbox',
       'hub_memory_search',
       'hub_peers',
+      'hub_send_file',
     ]) {
       assert.ok(readmeText.includes(`\`${toolName}\``), `README.md must list MCP tool ${toolName}`);
     }
@@ -4267,7 +4271,147 @@ if (op === 'spawn') {
       assert.ok(!manualPairedEv.body.includes(pairInfoB.token), 'Manual hub.peer.paired event must never leak peer token');
       assert.ok(removedEv && removedEv.body.includes('"peerName": "manual-peer"'), 'Peer remove must emit hub.peer.removed');
 
-      console.log('[test-isolated] Two-hub federation verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + 5-attempt lockout + replay protection, hub.peer.paired/removed events, cross-hub discovery, bidirectional round-trip, mixed multicast, peer CLI & hub_peers MCP).');
+      // 9. Streaming Federation File Transfer (20 MB binary stream + SHA-256 + agent wake + rejection checks + CLI)
+      const bigFilePath = join(tmpDir, 'payload-20mb.bin');
+      const expectedBigBytes = 20 * 1024 * 1024;
+      const bigHash = createHash('sha256');
+      await new Promise((resolvePromise, rejectPromise) => {
+        const ws = createWriteStream(bigFilePath);
+        ws.on('error', rejectPromise);
+        ws.on('finish', resolvePromise);
+        const chunk1Mb = randomBytes(1024 * 1024);
+        for (let i = 0; i < 20; i++) {
+          // Vary first byte slightly per chunk so chunks aren't identical
+          const copy = Buffer.from(chunk1Mb);
+          copy[0] = (copy[0] + i) & 0xff;
+          bigHash.update(copy);
+          ws.write(copy);
+        }
+        ws.end();
+      });
+      const expectedBigSha = bigHash.digest('hex');
+
+      // 9a. 20 MB streaming transfer via hub_send_file MCP tool -> wakes hub-b:worker
+      const msgsBBeforeFile = msgsB.length;
+      const fileThread = `file-thread-${randomUUID().slice(0, 8)}`;
+      const mcpSendFileRes = await fedMcpA.callTool('hub_send_file', {
+        peer: peerNameOnA,
+        sourcePath: bigFilePath,
+        filename: 'weights-20mb.bin',
+        targetAgent: 'worker',
+        threadId: fileThread,
+        title: 'Model artifact transfer',
+        message: 'Verify checksum and load weights.',
+        from: 'chief',
+      });
+      assert.equal(mcpSendFileRes.data.ok, true, `20 MB hub_send_file failed: ${mcpSendFileRes.data.error}`);
+      assert.equal(mcpSendFileRes.data.bytes, expectedBigBytes);
+      assert.equal(mcpSendFileRes.data.sha256, expectedBigSha);
+      assert.equal(mcpSendFileRes.data.delivered, true);
+      assert.ok(mcpSendFileRes.data.remotePath && existsSync(mcpSendFileRes.data.remotePath), 'Received 20 MB file must exist on remote hub');
+      assert.ok(!existsSync(`${mcpSendFileRes.data.remotePath}.part`), 'Atomic rename must leave no .part file behind');
+      assert.equal(statSync(mcpSendFileRes.data.remotePath).size, expectedBigBytes, 'Received file byte size must match 20 MB exactly');
+      const actualRecvSha = createHash('sha256').update(readFileSync(mcpSendFileRes.data.remotePath)).digest('hex');
+      assert.equal(actualRecvSha, expectedBigSha, 'Received 20 MB file SHA-256 must match source exactly');
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(mcpSendFileRes.data.remotePath).mode & 0o777, 0o600, 'Received file must be 0600');
+      }
+
+      // Verify receiving agent wake notification contains verified path & SHA-256
+      const workerFileWake = msgsB.slice(msgsBBeforeFile).find((m) => m.conversationId === workerBConv && m.body.includes('[Personal Hub File Transfer]'));
+      assert.ok(workerFileWake, 'Receiving agent must be woken on file arrival');
+      assert.ok(workerFileWake.body.includes(mcpSendFileRes.data.remotePath), 'Wake message must include verified local path');
+      assert.ok(workerFileWake.body.includes(expectedBigSha), 'Wake message must include verified SHA-256');
+      assert.ok(workerFileWake.body.includes(mcpSendFileRes.data.transferId), 'Wake message must include transferId');
+
+      // Verify SQLite transfer audit records on both hubs
+      const transfersA = hubA.ops.listTransfers({ limit: 10 });
+      const transfersB = hubB.ops.listTransfers({ limit: 10 });
+      assert.ok(transfersA.transfers.some((t) => t.id === mcpSendFileRes.data.transferId && t.direction === 'outgoing' && t.bytes === expectedBigBytes));
+      assert.ok(transfersB.transfers.some((t) => t.id === mcpSendFileRes.data.transferId && t.direction === 'incoming' && t.bytes === expectedBigBytes));
+
+      // 9b. Rejection tests: 401 bad Bearer token
+      const unauthFileRes = await fetch(`${urlB}/api/federation/files/receive`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer invalid-token', 'X-Hub-Filename': 'test.bin' },
+        body: Buffer.from('hello'),
+      });
+      assert.equal(unauthFileRes.status, 401, 'File receive with bad Bearer token must return 401');
+
+      // 9c. Rejection test: corrupted/mismatched SHA-256 -> 422 + .part cleaned up
+      const badShaId = `bad-sha-${randomUUID().slice(0, 8)}`;
+      const badShaRes = await fetch(`${urlB}/api/federation/files/receive`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${pairInfoB.token}`,
+          'X-Hub-Transfer-Id': badShaId,
+          'X-Hub-Filename': 'corrupt.bin',
+          'X-Hub-Sha256': '0'.repeat(64),
+          'X-Hub-Size': '5',
+        },
+        body: Buffer.from('hello'),
+      });
+      assert.equal(badShaRes.status, 422, 'Mismatched SHA-256 must return 422');
+      assert.ok(!existsSync(join(dirB, 'transfers', 'incoming', badShaId)), 'Corrupted transfer .part and folder must be cleaned up');
+
+      // 9d. Safety test: path-traversal filename (../../etc/passwd) sanitized safely inside transfers/incoming/<id>/
+      const travId = `trav-${randomUUID().slice(0, 8)}`;
+      const travBody = Buffer.from('safe-payload');
+      const travSha = createHash('sha256').update(travBody).digest('hex');
+      const travRes = await fetch(`${urlB}/api/federation/files/receive`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${pairInfoB.token}`,
+          'X-Hub-Transfer-Id': travId,
+          'X-Hub-Filename': encodeURIComponent('../../etc/passwd'),
+          'X-Hub-Sha256': travSha,
+          'X-Hub-Size': String(travBody.length),
+        },
+        body: travBody,
+      });
+      assert.equal(travRes.status, 200);
+      const travJson = await travRes.json();
+      assert.equal(travJson.filename, 'passwd', 'Traversal filename must be sanitized to basename');
+      assert.equal(travJson.path, join(dirB, 'transfers', 'incoming', travId, 'passwd'), 'Sanitized file must stay strictly inside transfers/incoming/<id>/');
+      assert.ok(existsSync(travJson.path));
+
+      // 9e. Rejection test: oversized file (> PERSONAL_HUB_MAX_TRANSFER_BYTES) -> 413
+      const prevMaxTransfer = process.env.PERSONAL_HUB_MAX_TRANSFER_BYTES;
+      process.env.PERSONAL_HUB_MAX_TRANSFER_BYTES = '1024';
+      try {
+        const oversizeRes = await fetch(`${urlB}/api/federation/files/receive`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${pairInfoB.token}`,
+            'X-Hub-Filename': 'too-big.bin',
+            'X-Hub-Size': '4096',
+          },
+          body: randomBytes(4096),
+        });
+        assert.equal(oversizeRes.status, 413, 'Oversized transfer must return 413');
+      } finally {
+        if (prevMaxTransfer === undefined) delete process.env.PERSONAL_HUB_MAX_TRANSFER_BYTES;
+        else process.env.PERSONAL_HUB_MAX_TRANSFER_BYTES = prevMaxTransfer;
+      }
+
+      // 9f. CLI test: personal-hub peer send-file + personal-hub peer transfers
+      const smallCliFile = join(tmpDir, 'cli-sample.txt');
+      writeFileSync(smallCliFile, 'streamed-via-cli-peer-send-file\n');
+      const cliSendFile = JSON.parse(
+        await runCliAsync([
+          DAEMON_MJS, 'peer', 'send-file', peerNameOnA, smallCliFile,
+          '--to', 'worker', '--title', 'CLI Transfer', '--data-dir', dirA, '--json',
+        ])
+      );
+      assert.equal(cliSendFile.ok, true, `CLI peer send-file failed: ${cliSendFile.error}`);
+      assert.equal(cliSendFile.delivered, true);
+      const cliTransfers = JSON.parse(
+        await runCliAsync([DAEMON_MJS, 'peer', 'transfers', '--data-dir', dirA, '--json'])
+      );
+      assert.equal(cliTransfers.ok, true);
+      assert.ok(cliTransfers.transfers.length >= 2, 'peer transfers CLI must list recent recorded transfers');
+
+      console.log('[test-isolated] Two-hub federation & streaming file transfer verified (401 auth, 404 isolation, token masking, 6-digit PIN mutual pairing + lockout + replay, hub.peer.paired/removed, cross-hub discovery, bidirectional round-trip, mixed multicast, 20 MB streaming SHA-256 transfer + 422/413/traversal rejections, peer CLI & hub_peers/hub_send_file MCP).');
     } finally {
       if (fedMcpA) await fedMcpA.close().catch(() => {});
       try { hubA.stop({ flush: false }); } catch {}

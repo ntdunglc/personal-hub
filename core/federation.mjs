@@ -5,21 +5,127 @@
 //   - Per-IP sliding-window rate limiting + 2 MiB JSON payload cap
 //   - Dual-stack :: (ipv6Only: false) default binding for macOS .local mDNS, IPv4, Tailscale, and Linux
 
-import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import dgram from 'node:dgram';
-import { createServer as createHttpServer } from 'node:http';
+import {
+  chmodSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statfsSync,
+  statSync,
+} from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { hostname as osHostname } from 'node:os';
+import { isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 export const DEFAULT_FEDERATION_PORT = 4189;
 export const DEFAULT_FEDERATION_HOST = '::';
 export const DEFAULT_DISCOVERY_MULTICAST = '239.255.41.89';
 export const DEFAULT_DISCOVERY_PORT = 4189;
+export const DEFAULT_MAX_TRANSFER_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_DRAIN_BYTES = 16 * 1024 * 1024;
 const DEFAULT_RATE_LIMIT_MAX = 120;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60000;
 const DISCOVER_MSG_TYPE = 'personal-hub-discover-v1';
 const ANNOUNCE_MSG_TYPE = 'personal-hub-announce-v1';
+
+export function resolveMaxTransferBytes() {
+  const raw = process.env.PERSONAL_HUB_MAX_TRANSFER_BYTES;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  }
+  return DEFAULT_MAX_TRANSFER_BYTES;
+}
+
+export function sanitizeTransferId(raw) {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return clean || randomUUID();
+}
+
+export function sanitizeTransferFilename(raw) {
+  const normalized = String(raw || '').replace(/\\/g, '/').trim();
+  if (!normalized) return '';
+  let base = posixPath.basename(normalized);
+  // Strip unsafe characters, collapse traversal dots, strip leading dots
+  base = base
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .replace(/\.+$/, '')
+    .slice(0, 180);
+  if (!base || base === '.' || base === '..') return 'file.bin';
+  return base;
+}
+
+function encodeHeaderVal(val) {
+  return encodeURIComponent(String(val ?? '').trim());
+}
+
+function decodeHeaderVal(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/** Stream-hash a local file with SHA-256 without buffering it in memory. */
+export async function hashFileStreaming(filePath) {
+  const st = statSync(filePath);
+  if (!st.isFile()) {
+    throw new Error(`Not a regular file: ${filePath}`);
+  }
+  const hash = createHash('sha256');
+  let bytes = 0;
+  const meter = new Transform({
+    transform(chunk, _enc, cb) {
+      bytes += chunk.length;
+      hash.update(chunk);
+      cb();
+    },
+  });
+  await pipeline(createReadStream(filePath), meter);
+  return { bytes, sha256: hash.digest('hex') };
+}
+
+/** Check available filesystem space via Node's built-in fs.statfsSync before accepting an incoming transfer. */
+export function checkDiskSpace(targetDir, requiredBytes = 0) {
+  try {
+    const fsStats = statfsSync(targetDir);
+    const bsize = Number(fsStats.bsize) || Number(fsStats.frsize) || 4096;
+    const bavail = Number(fsStats.bavail);
+    if (!Number.isFinite(bavail) || bavail < 0) {
+      return { ok: true, availableBytes: null };
+    }
+    const availableBytes = bavail * bsize;
+    const headroom = requiredBytes > 0
+      ? Math.min(64 * 1024 * 1024, Math.max(Math.floor(requiredBytes * 0.05), 1024 * 1024))
+      : 1024 * 1024;
+    return {
+      ok: availableBytes >= requiredBytes + headroom,
+      availableBytes,
+      requiredBytes: requiredBytes + headroom,
+    };
+  } catch {
+    return { ok: true, availableBytes: null };
+  }
+}
 
 export function generateFederationToken() {
   return randomBytes(32).toString('hex');
@@ -271,8 +377,10 @@ export function createFederationServer({
   getConfig,
   getInfo,
   getDiscoverableAgents,
+  getIncomingTransfersDir,
   onDeliver,
   onPairPin,
+  onReceiveFile,
   onLog = () => {},
   rateLimitMax = DEFAULT_RATE_LIMIT_MAX,
   rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
@@ -321,7 +429,8 @@ export function createFederationServer({
     const isAgents = method === 'GET' && pathname === '/api/federation/agents';
     const isDeliver = method === 'POST' && pathname === '/api/federation/deliver';
     const isPairPin = method === 'POST' && pathname === '/api/federation/pair-pin';
-    if (!isInfo && !isAgents && !isDeliver && !isPairPin) {
+    const isFileReceive = method === 'POST' && pathname === '/api/federation/files/receive';
+    if (!isInfo && !isAgents && !isDeliver && !isPairPin && !isFileReceive) {
       return sendJson(res, 404, { ok: false, error: 'Not found' });
     }
 
@@ -394,6 +503,159 @@ export function createFederationServer({
         count: agents.length,
         agents,
       });
+    }
+
+    // POST /api/federation/files/receive (pure streaming write + incremental SHA-256 + atomic commit)
+    if (isFileReceive) {
+      const incomingRoot = typeof getIncomingTransfersDir === 'function' ? getIncomingTransfersDir() : '';
+      if (!incomingRoot || typeof onReceiveFile !== 'function') {
+        return sendJson(res, 501, { ok: false, error: 'File transfer receive is not configured' });
+      }
+      const rawFilename = decodeHeaderVal(req.headers?.['x-hub-filename']);
+      if (!rawFilename) {
+        return sendJson(res, 400, { ok: false, error: 'X-Hub-Filename header is required' });
+      }
+      const safeFilename = sanitizeTransferFilename(rawFilename);
+      const transferId = sanitizeTransferId(decodeHeaderVal(req.headers?.['x-hub-transfer-id']));
+      const expectedShaRaw = decodeHeaderVal(req.headers?.['x-hub-sha256']).toLowerCase();
+      if (expectedShaRaw && !/^[0-9a-f]{64}$/.test(expectedShaRaw)) {
+        return sendJson(res, 400, { ok: false, error: 'X-Hub-Sha256 must be a 64-character lowercase hex SHA-256 digest' });
+      }
+      const sizeHeader = decodeHeaderVal(req.headers?.['x-hub-size']) || String(req.headers?.['content-length'] || '').trim();
+      let expectedSize = null;
+      if (sizeHeader) {
+        const parsedSize = Number(sizeHeader);
+        if (!Number.isInteger(parsedSize) || parsedSize < 0) {
+          return sendJson(res, 400, { ok: false, error: 'X-Hub-Size / Content-Length must be a non-negative integer' });
+        }
+        expectedSize = parsedSize;
+      }
+
+      const maxBytes = resolveMaxTransferBytes();
+      if (expectedSize !== null && expectedSize > maxBytes) {
+        return sendJson(
+          res,
+          413,
+          { ok: false, error: `Transfer size (${expectedSize} B) exceeds maximum allowed (${maxBytes} B)` },
+          { Connection: 'close' }
+        );
+      }
+
+      mkdirSync(incomingRoot, { recursive: true, mode: 0o700 });
+      const spaceCheck = checkDiskSpace(incomingRoot, expectedSize ?? 0);
+      if (!spaceCheck.ok) {
+        return sendJson(
+          res,
+          507,
+          { ok: false, error: `Insufficient disk space for transfer (${spaceCheck.availableBytes} B available)` },
+          { Connection: 'close' }
+        );
+      }
+
+      const transferDir = resolve(join(incomingRoot, transferId));
+      const relDir = relative(resolve(incomingRoot), transferDir);
+      if (!relDir || relDir.startsWith('..') || isAbsolute(relDir)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid transfer directory' });
+      }
+      mkdirSync(transferDir, { recursive: true, mode: 0o700 });
+
+      const finalPath = resolve(join(transferDir, safeFilename));
+      const relFile = relative(transferDir, finalPath);
+      if (!relFile || relFile.startsWith('..') || isAbsolute(relFile) || relFile.includes('/')) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid sanitized filename path' });
+      }
+      const partPath = `${finalPath}.part`;
+
+      const cleanupPart = () => {
+        try { if (existsSync(partPath)) rmSync(partPath, { force: true }); } catch {}
+        try {
+          if (!existsSync(finalPath)) rmSync(transferDir, { recursive: true, force: true });
+        } catch {}
+      };
+
+      const hash = createHash('sha256');
+      let receivedBytes = 0;
+      const meterAndHash = new Transform({
+        transform(chunk, _enc, cb) {
+          receivedBytes += chunk.length;
+          if (receivedBytes > maxBytes) {
+            const err = new Error(`Transfer exceeded maximum allowed size (${maxBytes} B)`);
+            err.statusCode = 413;
+            cb(err);
+            return;
+          }
+          hash.update(chunk);
+          cb(null, chunk);
+        },
+      });
+
+      try {
+        const ws = createWriteStream(partPath, { flags: 'wx', mode: 0o600 });
+        await pipeline(req, meterAndHash, ws);
+      } catch (err) {
+        cleanupPart();
+        const status = err?.statusCode || (err?.code === 'EEXIST' ? 409 : 400);
+        const headers = status === 413 ? { Connection: 'close' } : {};
+        return sendJson(res, status, { ok: false, error: String(err?.message || err) }, headers);
+      }
+
+      const actualSha256 = hash.digest('hex');
+      if (expectedSize !== null && receivedBytes !== expectedSize) {
+        cleanupPart();
+        return sendJson(res, 422, {
+          ok: false,
+          error: `Transfer size mismatch: expected ${expectedSize} B, received ${receivedBytes} B`,
+        });
+      }
+      if (expectedShaRaw && actualSha256 !== expectedShaRaw) {
+        cleanupPart();
+        return sendJson(res, 422, {
+          ok: false,
+          error: `SHA-256 mismatch: expected ${expectedShaRaw}, computed ${actualSha256}`,
+        });
+      }
+
+      try {
+        renameSync(partPath, finalPath);
+        try { chmodSync(finalPath, 0o600); } catch {}
+      } catch (err) {
+        cleanupPart();
+        return sendJson(res, 500, { ok: false, error: `Failed to commit transfer file: ${err?.message || err}` });
+      }
+
+      const fromNode = sanitizeNodeName(decodeHeaderVal(req.headers?.['x-hub-from-node']));
+      const fromAgent = decodeHeaderVal(req.headers?.['x-hub-from-agent']) || 'personal-hub';
+      const targetAgent = decodeHeaderVal(req.headers?.['x-hub-target-agent']);
+      const threadId = decodeHeaderVal(req.headers?.['x-hub-thread-id']);
+      const title = decodeHeaderVal(req.headers?.['x-hub-title']);
+      const message = decodeHeaderVal(req.headers?.['x-hub-message']);
+
+      try {
+        const result = await onReceiveFile({
+          transferId,
+          filename: safeFilename,
+          path: finalPath,
+          bytes: receivedBytes,
+          sha256: actualSha256,
+          fromNode,
+          fromAgent,
+          targetAgent,
+          threadId,
+          title,
+          message,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          transferId,
+          filename: safeFilename,
+          path: finalPath,
+          bytes: receivedBytes,
+          sha256: actualSha256,
+          ...result,
+        });
+      } catch (err) {
+        return sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+      }
     }
 
     // POST /api/federation/deliver
@@ -578,6 +840,141 @@ export function deliverToPeer(peer, payload, { timeoutMs = 15000 } = {}) {
     token: peer.token,
     body: payload,
     timeoutMs,
+  });
+}
+
+/**
+ * Stream a local file directly to a paired peer's POST /api/federation/files/receive endpoint.
+ * Zero whole-file RAM buffering; verifies SHA-256 end-to-end.
+ */
+export function sendFileToPeer(
+  peer,
+  {
+    sourcePath,
+    filename,
+    transferId,
+    sha256,
+    bytes,
+    fromNode = '',
+    fromAgent = 'personal-hub',
+    targetAgent = '',
+    threadId = '',
+    title = '',
+    message = '',
+    socketTimeoutMs = 120000,
+  } = {}
+) {
+  return new Promise((resolvePromise) => {
+    const startedAt = Date.now();
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(`${peer.url}/api/federation/files/receive`);
+    } catch {
+      resolvePromise({ ok: false, status: 0, latencyMs: 0, error: `Invalid peer URL: ${peer.url}` });
+      return;
+    }
+
+    const reqFn = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest;
+    const headers = {
+      Authorization: `Bearer ${String(peer.token || '')}`,
+      'Content-Type': 'application/octet-stream',
+      Accept: 'application/json',
+      'X-Hub-Transfer-Id': encodeHeaderVal(transferId),
+      'X-Hub-Filename': encodeHeaderVal(filename),
+      'X-Hub-Sha256': String(sha256 || '').trim().toLowerCase(),
+      'X-Hub-Size': String(bytes),
+      'X-Hub-From-Node': encodeHeaderVal(fromNode),
+      'X-Hub-From-Agent': encodeHeaderVal(fromAgent),
+    };
+    if (Number.isInteger(bytes) && bytes >= 0) headers['Content-Length'] = String(bytes);
+    if (targetAgent) headers['X-Hub-Target-Agent'] = encodeHeaderVal(targetAgent);
+    if (threadId) headers['X-Hub-Thread-Id'] = encodeHeaderVal(threadId);
+    if (title) headers['X-Hub-Title'] = encodeHeaderVal(title);
+    if (message) headers['X-Hub-Message'] = encodeHeaderVal(message);
+
+    let settled = false;
+    let responseReceived = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(val);
+    };
+
+    const req = reqFn(
+      {
+        protocol: parsedUrl.protocol,
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: 'POST',
+        headers,
+      },
+      (res) => {
+        responseReceived = true;
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const latencyMs = Date.now() - startedAt;
+          const text = Buffer.concat(chunks).toString('utf8');
+          let data = null;
+          try {
+            data = text ? JSON.parse(text) : {};
+          } catch {
+            data = { raw: text.slice(0, 300) };
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300 && data?.ok !== false) {
+            finish({ ok: true, status: res.statusCode, latencyMs, data });
+          } else {
+            finish({
+              ok: false,
+              status: res.statusCode || 500,
+              latencyMs,
+              data,
+              error: data?.error || `HTTP ${res.statusCode}`,
+            });
+          }
+        });
+      }
+    );
+
+    req.setTimeout(socketTimeoutMs, () => {
+      req.destroy(new Error(`Transfer socket timeout after ${socketTimeoutMs}ms`));
+    });
+
+    req.on('error', (err) => {
+      // If server sent an early rejection response (e.g. 401/413) and closed socket, let response handler finish
+      if (responseReceived) return;
+      finish({
+        ok: false,
+        status: 0,
+        latencyMs: Date.now() - startedAt,
+        error: String(err?.message || err),
+      });
+    });
+
+    const rs = createReadStream(sourcePath);
+    rs.on('error', (err) => {
+      try { req.destroy(err); } catch {}
+      if (!responseReceived) {
+        finish({
+          ok: false,
+          status: 0,
+          latencyMs: Date.now() - startedAt,
+          error: `Source file read error: ${err?.message || err}`,
+        });
+      }
+    });
+
+    pipeline(rs, req).catch((err) => {
+      // Ignore pipeline EPIPE/ECONNRESET when server already sent a clean HTTP rejection response
+      if (responseReceived || settled) return;
+      finish({
+        ok: false,
+        status: 0,
+        latencyMs: Date.now() - startedAt,
+        error: String(err?.message || err),
+      });
+    });
   });
 }
 

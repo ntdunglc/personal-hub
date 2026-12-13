@@ -6,17 +6,10 @@
 //   5. Owner-only Unix domain socket IPC server (hub.sock)
 
 import { randomUUID } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  unlinkSync,
-} from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
-import { homedir } from 'node:os';
-import { readFileSync } from 'node:fs';
-import { hostname as osHostname } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir, hostname as osHostname } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAdapter, createAdapterRegistry, normalizeRuntimeName } from '../adapters/index.mjs';
 import { execCommand } from '../adapters/exec.mjs';
@@ -43,15 +36,19 @@ import {
   formatPairingPin,
   generateFederationToken,
   generatePairingPin,
+  hashFileStreaming,
   maskToken,
   normalizeHostOrUrl,
   normalizePeerUrl,
   pairWithPeerPin,
   parsePeerTarget,
   resolveAdvertisedHost,
+  resolveMaxTransferBytes,
   sanitizeNodeName,
   sanitizePeerSlug,
+  sanitizeTransferFilename,
   scanNearbyHubs,
+  sendFileToPeer,
   timingSafeStringEqual,
 } from './federation.mjs';
 import { createStore } from './store.mjs';
@@ -1010,6 +1007,111 @@ export function createHub({
     };
   }
 
+  async function handleInboundFileReceive({
+    transferId,
+    filename,
+    path: localPath,
+    bytes,
+    sha256,
+    fromNode = '',
+    fromAgent = 'personal-hub',
+    targetAgent = '',
+    threadId = '',
+    title = '',
+    message = '',
+  }) {
+    const cfg = getEffectiveFederationConfig();
+    const effectiveThreadId = String(threadId || '').trim() || randomUUID();
+    const remoteFrom = fromNode
+      ? (fromAgent.includes(':') ? fromAgent : `${fromNode}:${fromAgent}`)
+      : fromAgent;
+    const effectiveTitle = title || `File received: ${filename}`;
+
+    store.upsertTransfer({
+      id: transferId,
+      direction: 'incoming',
+      peer: fromNode || 'remote',
+      filename,
+      localPath,
+      bytes,
+      sha256,
+      fromNode,
+      fromAgent,
+      targetAgent,
+      threadId: effectiveThreadId,
+      title: effectiveTitle,
+      status: 'ok',
+      completedAt: Date.now(),
+    });
+    addLog(`Federated file received: "${filename}" (${bytes} B, sha256 ${sha256.slice(0, 12)}…) from ${remoteFrom}`);
+
+    let delivered = false;
+    let deliveryError = null;
+    let resolvedTargetName = targetAgent || null;
+    const payload = {
+      transferId,
+      path: localPath,
+      filename,
+      bytes,
+      sha256,
+      fromNode,
+      fromAgent,
+    };
+
+    if (targetAgent) {
+      const target = resolveAgentTarget(targetAgent);
+      if (!target) {
+        deliveryError = `Target agent "${targetAgent}" not found on node "${cfg.nodeName}"`;
+      } else {
+        resolvedTargetName = target.name;
+        const rt = resolveRuntimeAdapter(undefined, target);
+        if (!rt.ok) {
+          deliveryError = rt.error;
+        } else {
+          const bodyLines = [
+            '[Personal Hub File Transfer]',
+            `From: ${remoteFrom}`,
+            `To: ${target.name} (${target.conversationId})`,
+            `Thread: ${effectiveThreadId}`,
+            `Title: ${effectiveTitle}`,
+            `File: ${filename} (${bytes} bytes)`,
+            `Path: ${localPath}`,
+            `SHA-256: ${sha256}`,
+            `Transfer ID: ${transferId}`,
+          ];
+          if (message) bodyLines.push('', message);
+          const envelope = bodyLines.join('\n');
+          const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title: effectiveTitle });
+          const delivery = { adapter: rt.adapter.name, federated: true, fileTransfer: true, ...rawDelivery };
+          delivered = Boolean(delivery.ok);
+          if (!delivered) deliveryError = delivery.error || 'Delivery failed';
+          pushNotification({
+            kind: 'agent_message',
+            messageKind: 'direct',
+            topic: 'federation.file',
+            from: remoteFrom,
+            to: target.name,
+            threadId: effectiveThreadId,
+            title: effectiveTitle,
+            subtitle: `[file] ${filename} (${bytes} B) → ${target.name}`,
+            message: message ? `${message}\n\nVerified file saved at: ${localPath}\nSHA-256: ${sha256}` : `Verified file saved at: ${localPath}\nSHA-256: ${sha256}`,
+            payload,
+            delivery,
+            read: true,
+          });
+        }
+      }
+    }
+
+    return {
+      nodeName: cfg.nodeName,
+      delivered,
+      targetAgent: resolvedTargetName,
+      threadId: effectiveThreadId,
+      ...(deliveryError ? { deliveryError } : {}),
+    };
+  }
+
   const federationServer = createFederationServer({
     getConfig: getEffectiveFederationConfig,
     getInfo: () => {
@@ -1023,8 +1125,10 @@ export function createHub({
       };
     },
     getDiscoverableAgents: getDiscoverableAgentsSummary,
+    getIncomingTransfersDir: () => join(DATA_DIR, 'transfers', 'incoming'),
     onDeliver: handleInboundFederationDeliver,
     onPairPin: handleInboundPairPin,
+    onReceiveFile: handleInboundFileReceive,
     onLog: addLog,
   });
 
@@ -3447,6 +3551,173 @@ export function createHub({
         alreadyPaired: existingByName.has(h.nodeName) || existingByRemote.has(h.nodeName),
       }));
       return { ok: true, count: enriched.length, hubs: enriched };
+    },
+
+    async sendFile(params = {}) {
+      let peerRaw = String(params.peer || '').trim();
+      let targetAgent = String(params.targetAgent || params.to || '').trim().replace(/^@+/, '');
+      if (peerRaw.includes(':') && !peerRaw.includes('://')) {
+        const parsed = parsePeerTarget(peerRaw);
+        if (parsed) {
+          peerRaw = parsed.peer;
+          if (!targetAgent) targetAgent = parsed.agent;
+        }
+      }
+      if (!peerRaw) return { ok: false, statusCode: 400, error: 'peer is required' };
+      const peer = findConfiguredPeer(peerRaw);
+      if (!peer) {
+        return { ok: false, statusCode: 404, error: `Peer "${peerRaw}" not found` };
+      }
+      if (peer.enabled === false) {
+        return { ok: false, statusCode: 400, error: `Peer "${peer.name}" is disabled` };
+      }
+
+      const rawSource = String(params.sourcePath || params.path || '').trim();
+      if (!rawSource) return { ok: false, statusCode: 400, error: 'sourcePath is required' };
+      const absSource = resolve(normalizeWorkspacePath(rawSource));
+      if (!existsSync(absSource)) {
+        return { ok: false, statusCode: 404, error: `Source file not found: ${absSource}` };
+      }
+      let st;
+      try {
+        st = statSync(absSource);
+      } catch (err) {
+        return { ok: false, statusCode: 400, error: `Cannot stat source file: ${err?.message || err}` };
+      }
+      if (!st.isFile()) {
+        return { ok: false, statusCode: 400, error: `Source path is not a regular file: ${absSource}` };
+      }
+
+      const maxBytes = resolveMaxTransferBytes();
+      if (st.size > maxBytes) {
+        return {
+          ok: false,
+          statusCode: 413,
+          error: `Source file (${st.size} B) exceeds maximum transfer size (${maxBytes} B)`,
+        };
+      }
+
+      const filename = sanitizeTransferFilename(params.filename || params.name || basename(absSource));
+      const transferId = randomUUID();
+      const fromAgent = String(params.from || 'personal-hub').trim();
+      const threadId = String(params.threadId || '').trim() || randomUUID();
+      const title = String(params.title || `File transfer: ${filename}`).trim();
+      const message = String(params.message || '').trim();
+      const cfg = getEffectiveFederationConfig();
+
+      let hashInfo;
+      try {
+        hashInfo = await hashFileStreaming(absSource);
+      } catch (err) {
+        return { ok: false, statusCode: 500, error: `Failed to hash source file: ${err?.message || err}` };
+      }
+
+      const createdAt = Date.now();
+      const remoteRes = await sendFileToPeer(peer, {
+        sourcePath: absSource,
+        filename,
+        transferId,
+        sha256: hashInfo.sha256,
+        bytes: hashInfo.bytes,
+        fromNode: cfg.nodeName,
+        fromAgent,
+        targetAgent,
+        threadId,
+        title,
+        message,
+      });
+
+      const completedAt = Date.now();
+      const ok = Boolean(remoteRes.ok && remoteRes.data?.ok !== false);
+      if (ok) {
+        peer.lastSeenAt = completedAt;
+        peer.lastError = null;
+        if (remoteRes.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(remoteRes.data.nodeName);
+      } else {
+        peer.lastError = remoteRes.error || remoteRes.data?.error || 'File transfer failed';
+      }
+      peer.updatedAt = completedAt;
+      store.upsertPeer(peer);
+
+      store.upsertTransfer({
+        id: transferId,
+        direction: 'outgoing',
+        peer: peer.name,
+        filename,
+        localPath: absSource,
+        remotePath: remoteRes.data?.path || null,
+        bytes: hashInfo.bytes,
+        sha256: hashInfo.sha256,
+        fromNode: cfg.nodeName,
+        fromAgent,
+        targetAgent,
+        threadId,
+        title,
+        status: ok ? 'ok' : 'error',
+        error: ok ? null : peer.lastError,
+        createdAt,
+        completedAt,
+      });
+
+      if (targetAgent) {
+        const targetLabel = `${peer.name}:${targetAgent}`;
+        pushNotification({
+          kind: 'agent_message',
+          messageKind: 'direct',
+          topic: 'federation.file',
+          from: fromAgent,
+          to: targetLabel,
+          threadId,
+          title,
+          subtitle: `[file] ${filename} (${hashInfo.bytes} B) → ${targetLabel}`,
+          message: message || `Streamed ${filename} (${hashInfo.bytes} B, sha256 ${hashInfo.sha256.slice(0, 12)}…) to ${targetLabel}.`,
+          payload: {
+            transferId,
+            filename,
+            localPath: absSource,
+            remotePath: remoteRes.data?.path || null,
+            bytes: hashInfo.bytes,
+            sha256: hashInfo.sha256,
+          },
+          delivery: {
+            adapter: 'federation',
+            fileTransfer: true,
+            ok,
+            peer: peer.name,
+            latencyMs: remoteRes.latencyMs,
+            ...(ok ? {} : { error: peer.lastError }),
+          },
+          read: true,
+        });
+      }
+
+      addLog(
+        `Federated file send "${filename}" (${hashInfo.bytes} B) → ${peer.name}${targetAgent ? ':' + targetAgent : ''}: ${
+          ok ? `OK (${remoteRes.latencyMs}ms)` : `FAILED (${peer.lastError})`
+        }`
+      );
+      return {
+        ok,
+        ...(ok ? {} : { statusCode: remoteRes.status || 502, error: peer.lastError }),
+        transferId,
+        peer: peer.name,
+        filename,
+        sourcePath: absSource,
+        remotePath: remoteRes.data?.path || null,
+        bytes: hashInfo.bytes,
+        sha256: hashInfo.sha256,
+        latencyMs: remoteRes.latencyMs,
+        delivered: Boolean(remoteRes.data?.delivered),
+        targetAgent: targetAgent || null,
+        threadId,
+        ...(remoteRes.data?.deliveryError ? { deliveryError: remoteRes.data.deliveryError } : {}),
+      };
+    },
+
+    listTransfers(params = {}) {
+      const limit = Math.min(200, Math.max(1, Number(params.limit || 50)));
+      const transfers = store.listTransfers(limit);
+      return { ok: true, count: transfers.length, transfers };
     },
 
     reload() {

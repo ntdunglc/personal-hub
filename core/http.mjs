@@ -79,6 +79,8 @@ export function getApiRouteTable(ops) {
     { method: 'POST', path: '/api/peers/pair-close', handler: () => ops.closePairing() },
     { method: 'POST', path: '/api/peers/join', handler: (d) => ops.joinPeer(d) },
     { method: 'POST', path: '/api/peers/scan', handler: (d) => ops.scanPeers(d) },
+    { method: 'POST', path: '/api/federation/files/send', handler: (d) => ops.sendFile(d) },
+    { method: 'GET', path: '/api/federation/files', handler: () => ops.listTransfers({}) },
   ];
 }
 

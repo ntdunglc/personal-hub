@@ -48,7 +48,7 @@ function printHelp() {
 Usage:
   personal-hub [options]
   personal-hub memory <search|outline|stats> [options]
-  personal-hub peer <init|show-pair|pair|join|scan|add|list|ping|remove> [options]
+  personal-hub peer <init|show-pair|pair|join|scan|add|list|ping|remove|send-file|transfers> [options]
   node core/daemon.mjs [options]
 
 Memory CLI Subcommands:
@@ -66,6 +66,8 @@ Peer Federation CLI Subcommands:
   personal-hub peer list [--json]
   personal-hub peer ping [name] [--json]
   personal-hub peer remove <name>
+  personal-hub peer send-file <peer> <path> [--to <agent>] [--thread <id>] [--title <text>] [--name <filename>] [--json]
+  personal-hub peer transfers [--limit <N>] [--json]
 
 Options:
   --data-dir <path>      Data directory for state.db (SQLite WAL) & hub.sock (default: ~/.personal-hub)
@@ -259,6 +261,30 @@ function runMemoryCli(argv) {
         opts.dataDir = requireVal(a.slice('--data-dir='.length), '--data-dir');
       } else if (a === '--data-dir') {
         opts.dataDir = takeVal(i++, '--data-dir');
+      } else if (a.startsWith('--to=')) {
+        opts.to = requireVal(a.slice('--to='.length), '--to');
+      } else if (a === '--to') {
+        opts.to = takeVal(i++, '--to');
+      } else if (a.startsWith('--thread=')) {
+        opts.thread = requireVal(a.slice('--thread='.length), '--thread');
+      } else if (a === '--thread') {
+        opts.thread = takeVal(i++, '--thread');
+      } else if (a.startsWith('--title=')) {
+        opts.title = requireVal(a.slice('--title='.length), '--title');
+      } else if (a === '--title') {
+        opts.title = takeVal(i++, '--title');
+      } else if (a.startsWith('--message=')) {
+        opts.message = requireVal(a.slice('--message='.length), '--message');
+      } else if (a === '--message') {
+        opts.message = takeVal(i++, '--message');
+      } else if (a.startsWith('--from=')) {
+        opts.from = requireVal(a.slice('--from='.length), '--from');
+      } else if (a === '--from') {
+        opts.from = takeVal(i++, '--from');
+      } else if (a.startsWith('--limit=')) {
+        opts.limit = Number(requireVal(a.slice('--limit='.length), '--limit'));
+      } else if (a === '--limit') {
+        opts.limit = Number(takeVal(i++, '--limit'));
       } else if (a.startsWith('--limit=')) {
         opts.limit = Number(requireVal(a.slice('--limit='.length), '--limit'));
       } else if (a === '--limit') {
@@ -423,6 +449,8 @@ Usage:
   personal-hub peer list [--data-dir <path>] [--json]
   personal-hub peer ping [name] [--data-dir <path>] [--json]
   personal-hub peer remove <name> [--data-dir <path>] [--json]
+  personal-hub peer send-file <peer> <path> [--to <agent>] [--thread <id>] [--title <text>] [--message <text>] [--name <filename>] [--data-dir <path>] [--json]
+  personal-hub peer transfers [--limit <N>] [--data-dir <path>] [--json]
 
 Options:
   --data-dir <path>      Personal Hub data directory (default: auto-detected)
@@ -442,7 +470,7 @@ async function runPeerCli(argv) {
     process.exit(0);
   }
   const sub = String(argv[0] || '').trim().toLowerCase();
-  const validSubs = ['init', 'show-pair', 'pair', 'join', 'scan', 'add', 'list', 'ping', 'remove', 'delete'];
+  const validSubs = ['init', 'show-pair', 'pair', 'join', 'scan', 'add', 'list', 'ping', 'remove', 'delete', 'send-file', 'transfers'];
   if (!validSubs.includes(sub)) {
     process.stderr.write(`Error: Unknown peer subcommand "${argv[0]}". Run "personal-hub peer --help".\n`);
     process.exit(2);
@@ -506,6 +534,30 @@ async function runPeerCli(argv) {
         opts.dataDir = requireVal(a.slice('--data-dir='.length), '--data-dir');
       } else if (a === '--data-dir') {
         opts.dataDir = takeVal(i++, '--data-dir');
+      } else if (a.startsWith('--to=')) {
+        opts.to = requireVal(a.slice('--to='.length), '--to');
+      } else if (a === '--to') {
+        opts.to = takeVal(i++, '--to');
+      } else if (a.startsWith('--thread=')) {
+        opts.thread = requireVal(a.slice('--thread='.length), '--thread');
+      } else if (a === '--thread') {
+        opts.thread = takeVal(i++, '--thread');
+      } else if (a.startsWith('--title=')) {
+        opts.title = requireVal(a.slice('--title='.length), '--title');
+      } else if (a === '--title') {
+        opts.title = takeVal(i++, '--title');
+      } else if (a.startsWith('--message=')) {
+        opts.message = requireVal(a.slice('--message='.length), '--message');
+      } else if (a === '--message') {
+        opts.message = takeVal(i++, '--message');
+      } else if (a.startsWith('--from=')) {
+        opts.from = requireVal(a.slice('--from='.length), '--from');
+      } else if (a === '--from') {
+        opts.from = takeVal(i++, '--from');
+      } else if (a.startsWith('--limit=')) {
+        opts.limit = Number(requireVal(a.slice('--limit='.length), '--limit'));
+      } else if (a === '--limit') {
+        opts.limit = Number(takeVal(i++, '--limit'));
       } else if (a.startsWith('-')) {
         throw new Error(`Unknown option "${a}". Run "personal-hub peer --help".`);
       } else {
@@ -850,6 +902,72 @@ async function runPeerCli(argv) {
     for (const p of res.peers) {
       const st = p.lastError ? `error: ${p.lastError}` : (p.lastSeenAt ? 'online' : 'unverified');
       process.stdout.write(`- ${p.name}  ${p.url}  (${st}, token ${p.tokenMasked})\n`);
+    }
+    process.exit(0);
+  }
+
+  if (sub === 'send-file') {
+    const peerArg = opts.positionals[0] || '';
+    const fileArg = opts.positionals[1] || '';
+    if (!peerArg || !fileArg) {
+      process.stderr.write('Error: Usage: personal-hub peer send-file <peer> <path> [--to <agent>] [--thread <id>] [--title <text>] [--name <filename>]\n');
+      process.exit(2);
+    }
+    if (!liveProbe.alive) {
+      process.stderr.write('Error: Personal Hub daemon must be running to stream files via "personal-hub peer send-file".\n');
+      process.exit(1);
+    }
+    const res = await callLiveDaemonRpc(
+      sockPath,
+      'sendFile',
+      {
+        peer: peerArg,
+        sourcePath: fileArg,
+        ...(opts.name ? { filename: opts.name } : {}),
+        ...(opts.to ? { targetAgent: opts.to } : {}),
+        ...(opts.thread ? { threadId: opts.thread } : {}),
+        ...(opts.title ? { title: opts.title } : {}),
+        ...(opts.message ? { message: opts.message } : {}),
+        ...(opts.from ? { from: opts.from } : {}),
+      },
+      10 * 60 * 1000
+    );
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      process.exit(res.ok ? 0 : 1);
+    }
+    if (!res.ok) {
+      process.stderr.write(`Error: ${res.error || 'File transfer failed'}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(`Sent "${res.filename}" (${res.bytes} B, sha256 ${res.sha256.slice(0, 12)}…) to ${res.peer} in ${res.latencyMs}ms.\n`);
+    if (res.remotePath) process.stdout.write(`Remote path: ${res.remotePath}\n`);
+    if (res.targetAgent) process.stdout.write(`Target agent @${res.targetAgent}: ${res.delivered ? 'notified' : 'not delivered'}\n`);
+    process.exit(0);
+  }
+
+  if (sub === 'transfers') {
+    let res;
+    if (liveProbe.alive) {
+      res = await callLiveDaemonRpc(sockPath, 'listTransfers', { limit: opts.limit || 50 });
+    } else {
+      const snap = readStoreSnapshot(peerDataDir);
+      const list = (snap?.transfers || []).slice(0, Math.min(200, Math.max(1, Number(opts.limit || 50))));
+      res = { ok: true, count: list.length, transfers: list };
+    }
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      process.exit(res.ok ? 0 : 1);
+    }
+    if (!res.transfers?.length) {
+      process.stdout.write('No federation file transfers recorded.\n');
+      process.exit(0);
+    }
+    for (const t of res.transfers) {
+      const dirArrow = t.direction === 'outgoing' ? '→' : '←';
+      process.stdout.write(
+        `- [${t.status}] ${t.direction} ${dirArrow} ${t.peer}: ${t.filename} (${t.bytes} B, sha256 ${String(t.sha256 || '').slice(0, 12)}…)  ${t.remotePath || t.localPath}\n`
+      );
     }
     process.exit(0);
   }

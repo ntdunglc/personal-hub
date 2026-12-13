@@ -24,7 +24,7 @@ personal-hub/
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
-│   └── server.mjs             # Zero-dependency 17-tool stdio JSON-RPC 2.0 MCP server
+│   └── server.mjs             # Zero-dependency 18-tool stdio JSON-RPC 2.0 MCP server
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
@@ -81,6 +81,7 @@ personal-hub/
 | `hub_inbox` | Read recent notifications, events, spawns, and agent messages |
 | `hub_memory_search` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5) |
 | `hub_peers` | Inspect federation status or manage paired peer hubs (`status`, `list`, `add`, `remove`, `ping`; tokens always masked) |
+| `hub_send_file` | Stream a local file directly to a paired peer hub over `:4189` with SHA-256 verification and optional remote agent wake-up |
 
 ## Usage
 
@@ -112,6 +113,8 @@ node core/daemon.mjs peer join host.local:4189 482917           # Machine B: mut
 node core/daemon.mjs peer show-pair                             # Prints manual `peer add` command (Tailscale / SSH tunnels)
 node core/daemon.mjs peer list
 node core/daemon.mjs peer ping
+node core/daemon.mjs peer send-file <peer> ./artifact.tar.gz --to <agent>
+node core/daemon.mjs peer transfers
 ```
 
 > **Cross-machine connectivity (Mac ↔ Mac / Linux)**: Federation binds dual-stack `::` `:4189` automatically on boot (override with `PERSONAL_HUB_FEDERATION_PORT`, or set `PERSONAL_HUB_FEDERATION_ENABLED=0` to disable). On the same LAN use `<hostname>.local:4189` (or `peer scan`); across networks use Tailscale (`http://<tailscale-ip-or-magicdns>:4189`) or an SSH tunnel (`ssh -L 4190:127.0.0.1:4189 user@remote-host`).
@@ -271,7 +274,7 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 17 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 18 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 

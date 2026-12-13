@@ -495,6 +495,26 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_send_file',
+    description:
+      'Stream a local file directly to a paired peer Personal Hub over its authenticated federation port (:4189) with incremental SHA-256 verification and atomic commit. Optionally wakes a target agent on the remote hub with the verified file path.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['peer', 'sourcePath'],
+      properties: {
+        peer: { type: 'string', description: 'Paired peer hub slug (or "<peer>:<targetAgent>" shorthand).' },
+        sourcePath: { type: 'string', description: 'Local file path to stream (expands leading ~/).' },
+        filename: { type: 'string', description: 'Optional destination filename override (defaults to source basename; sanitized on receiver).' },
+        targetAgent: { type: 'string', description: 'Optional local agent name on the remote peer hub to wake with the verified file path.' },
+        threadId: { type: 'string', description: 'Optional Inbox threadId to associate the transfer notification with.' },
+        title: { type: 'string', description: 'Optional short title for the transfer notification.' },
+        message: { type: 'string', description: 'Optional message/context delivered alongside the verified file path.' },
+        from: { type: 'string', description: 'Sending agent name (default: "personal-hub").' },
+      },
+    },
+  },
 ];
 
 const TOOL_TO_OP = {
@@ -515,6 +535,7 @@ const TOOL_TO_OP = {
   hub_inbox: 'inbox',
   hub_memory_search: 'memorySearch',
   hub_peers: 'peers',
+  hub_send_file: 'sendFile',
 };
 
 function resolveIpcTimeoutMs() {
@@ -534,6 +555,9 @@ function resolveIpcTimeoutMs() {
 function callHubDaemon(op, params = {}) {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify({ op, params });
+    const ipcTimeout = op === 'sendFile'
+      ? Math.max(resolveIpcTimeoutMs(), 10 * 60 * 1000)
+      : resolveIpcTimeoutMs();
     const req = httpRequest(
       {
         socketPath: SOCK_PATH,
@@ -543,7 +567,7 @@ function callHubDaemon(op, params = {}) {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
         },
-        timeout: resolveIpcTimeoutMs(),
+        timeout: ipcTimeout,
       },
       (res) => {
         let data = '';

@@ -470,6 +470,27 @@ const SCHEMA_SQL = `
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS federation_transfers (
+    id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL,
+    peer_name TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    remote_path TEXT,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    from_node TEXT,
+    from_agent TEXT,
+    target_agent TEXT,
+    thread_id TEXT,
+    title TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_fed_transfers_created ON federation_transfers(created_at DESC);
 `;
 
 /** Create a WAL-mode SQLite store for Personal Hub with targeted row-level persistence and legacy state.json migration. */
@@ -557,6 +578,67 @@ export function createStore({
       updated_at = excluded.updated_at
   `);
   const stmtDeletePeer = db.prepare('DELETE FROM peers WHERE name = ?');
+
+  const stmtUpsertTransfer = db.prepare(`
+    INSERT INTO federation_transfers (
+      id, direction, peer_name, filename, local_path, remote_path, bytes, sha256,
+      from_node, from_agent, target_agent, thread_id, title, status, error, created_at, completed_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      direction = excluded.direction,
+      peer_name = excluded.peer_name,
+      filename = excluded.filename,
+      local_path = excluded.local_path,
+      remote_path = excluded.remote_path,
+      bytes = excluded.bytes,
+      sha256 = excluded.sha256,
+      from_node = excluded.from_node,
+      from_agent = excluded.from_agent,
+      target_agent = excluded.target_agent,
+      thread_id = excluded.thread_id,
+      title = excluded.title,
+      status = excluded.status,
+      error = excluded.error,
+      completed_at = excluded.completed_at
+  `);
+  const stmtListTransfers = db.prepare(`
+    SELECT id, direction, peer_name, filename, local_path, remote_path, bytes, sha256,
+           from_node, from_agent, target_agent, thread_id, title, status, error, created_at, completed_at
+    FROM federation_transfers
+    ORDER BY created_at DESC
+    LIMIT ?
+  `);
+  const stmtPruneTransfers = db.prepare(`
+    DELETE FROM federation_transfers
+    WHERE id NOT IN (
+      SELECT id FROM federation_transfers ORDER BY created_at DESC LIMIT ?
+    )
+  `);
+
+  function rowToTransfer(row) {
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      transferId: String(row.id),
+      direction: String(row.direction),
+      peer: String(row.peer_name),
+      filename: String(row.filename),
+      localPath: String(row.local_path),
+      remotePath: row.remote_path ? String(row.remote_path) : null,
+      bytes: Number(row.bytes) || 0,
+      sha256: String(row.sha256 || ''),
+      fromNode: row.from_node ? String(row.from_node) : '',
+      fromAgent: row.from_agent ? String(row.from_agent) : '',
+      targetAgent: row.target_agent ? String(row.target_agent) : '',
+      threadId: row.thread_id ? String(row.thread_id) : '',
+      title: row.title ? String(row.title) : '',
+      status: String(row.status || 'ok'),
+      error: row.error ? String(row.error) : null,
+      createdAt: Number(row.created_at) || 0,
+      completedAt: row.completed_at !== null && row.completed_at !== undefined ? Number(row.completed_at) : null,
+    };
+  }
 
   function rowToPeer(row) {
     if (!row) return null;
@@ -871,6 +953,40 @@ export function createStore({
       stmtDeletePeer.run(String(name));
     },
 
+    upsertTransfer(t) {
+      if (closed || !t || !t.id) return;
+      const now = Date.now();
+      runInTransaction(() => {
+        stmtUpsertTransfer.run(
+          String(t.id),
+          String(t.direction || 'incoming'),
+          String(t.peer || t.peerName || ''),
+          String(t.filename || ''),
+          String(t.localPath || ''),
+          t.remotePath ? String(t.remotePath) : null,
+          Number(t.bytes) || 0,
+          String(t.sha256 || ''),
+          t.fromNode ? String(t.fromNode) : null,
+          t.fromAgent ? String(t.fromAgent) : null,
+          t.targetAgent ? String(t.targetAgent) : null,
+          t.threadId ? String(t.threadId) : null,
+          t.title ? String(t.title) : null,
+          String(t.status || 'ok'),
+          t.error ? String(t.error) : null,
+          Number(t.createdAt) || now,
+          t.completedAt !== undefined && t.completedAt !== null ? Number(t.completedAt) : now
+        );
+        stmtPruneTransfers.run(500);
+      });
+      enforceDbPermissions(dbPath);
+    },
+
+    listTransfers(limit = 50) {
+      if (closed) return [];
+      const n = Math.min(500, Math.max(1, Number(limit) || 50));
+      return stmtListTransfers.all(n).map(rowToTransfer).filter(Boolean);
+    },
+
     getMeta(key) {
       if (closed) return null;
       return stmtGetMeta.get(String(key))?.value ?? null;
@@ -1045,6 +1161,38 @@ export function readStoreSnapshot(dataDir) {
         if (fedRow?.value) federation = safeJsonParse(fedRow.value);
       } catch {}
 
+      const transfers = [];
+      try {
+        for (const row of db.prepare(`
+          SELECT id, direction, peer_name, filename, local_path, remote_path, bytes, sha256,
+                 from_node, from_agent, target_agent, thread_id, title, status, error, created_at, completed_at
+          FROM federation_transfers
+          ORDER BY created_at DESC
+          LIMIT 200
+        `).all()) {
+          transfers.push({
+            id: String(row.id),
+            transferId: String(row.id),
+            direction: String(row.direction),
+            peer: String(row.peer_name),
+            filename: String(row.filename),
+            localPath: String(row.local_path),
+            remotePath: row.remote_path ? String(row.remote_path) : null,
+            bytes: Number(row.bytes) || 0,
+            sha256: String(row.sha256 || ''),
+            fromNode: row.from_node ? String(row.from_node) : '',
+            fromAgent: row.from_agent ? String(row.from_agent) : '',
+            targetAgent: row.target_agent ? String(row.target_agent) : '',
+            threadId: row.thread_id ? String(row.thread_id) : '',
+            title: row.title ? String(row.title) : '',
+            status: String(row.status || 'ok'),
+            error: row.error ? String(row.error) : null,
+            createdAt: Number(row.created_at) || 0,
+            completedAt: row.completed_at !== null && row.completed_at !== undefined ? Number(row.completed_at) : null,
+          });
+        }
+      } catch {}
+
       return {
         storage: 'sqlite',
         storagePath: dbPath,
@@ -1055,6 +1203,7 @@ export function readStoreSnapshot(dataDir) {
         logs,
         peers,
         federation,
+        transfers,
       };
     } finally {
       try { db.close(); } catch {}
