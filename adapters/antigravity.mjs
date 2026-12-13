@@ -319,6 +319,35 @@ export function createAntigravityAdapter({
       return { ok: true, result: parsed };
     },
 
+    async getConversationProjectId(sessionId) {
+      const sid = String(sessionId || '').trim();
+      if (!sid || !UUID_RE.test(sid)) return '';
+      if (!canUseConversationService()) return '';
+      const { addr, token } = resolveConversationServiceConfig();
+      const base = /^https?:\/\//i.test(addr) ? addr.replace(/\/+$/, '') : `http://${addr.replace(/\/+$/, '')}`;
+      const url = `${base}/product.v1.ConversationService/GetConversation`;
+      try {
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': token,
+          },
+          body: JSON.stringify({ conversationId: sid }),
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(5000) : undefined,
+        });
+        if (!res.ok) return '';
+        const text = await res.text();
+        if (!text.trim()) return '';
+        const parsed = JSON.parse(text);
+        const proj = parsed?.metadata?.projectId || parsed?.conversation?.metadata?.projectId || '';
+        return String(proj || '').trim();
+      } catch {
+        return '';
+      }
+    },
+
     async getSessionMetadata(sessionId) {
       const { file, prefix } = getAgentApiInvoker();
       const res = await execFn(

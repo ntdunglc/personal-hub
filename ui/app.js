@@ -2482,5 +2482,33 @@ $('#btn-mark-read').addEventListener('click', async () => {
   }
 });
 
-loadState();
-setInterval(loadState, 8000);
+const POLL_INTERVAL_MS = 8000;
+let pollTimerId = null;
+
+function stopPolling() {
+  if (pollTimerId !== null) {
+    clearInterval(pollTimerId);
+    pollTimerId = null;
+  }
+}
+
+function startPolling() {
+  if (pollTimerId !== null || document.hidden) return;
+  pollTimerId = setInterval(() => {
+    if (!document.hidden) loadState();
+  }, POLL_INTERVAL_MS);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    loadState();
+    startPolling();
+  }
+});
+
+if (!document.hidden) {
+  loadState();
+  startPolling();
+}

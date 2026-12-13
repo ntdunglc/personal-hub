@@ -1173,7 +1173,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=33') && uiHtml.includes('/app.js?v=33'));
+      assert.ok(uiHtml.includes('/styles.css?v=34') && uiHtml.includes('/app.js?v=34'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -4576,6 +4576,222 @@ if (op === 'spawn') {
       else process.env.PERSONAL_HUB_FEDERATION_NAME = prevFedName;
       if (prevFedDisc === undefined) delete process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
       else process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = prevFedDisc;
+    }
+  }
+
+  // 22. Weekly audit hardening: projectId fallback inference + startup backfill, O(N) directReports, and UI visibility pause
+  {
+    const dirProj = join(tmpDir, 'audit-project-infer');
+    mkdirSync(dirProj, { recursive: true });
+
+    // Seed SQLite directly with legacy pre-fix state (one agent has projectId, sibling in same workspace has empty projectId)
+    const seedStore = createStore({ dataDir: dirProj });
+    const seedNow = Date.now();
+    seedStore.upsertAgent({
+      name: 'ws-startup-seed',
+      displayName: 'ws-startup-seed',
+      conversationId: randomUUID(),
+      agentType: 'lead',
+      reportsTo: '',
+      runtime: '',
+      homeDir: '',
+      capabilities: [],
+      projectId: 'proj-startup-1',
+      discoverable: true,
+      generation: 1,
+      previousConversationId: '',
+      handoffHistory: [],
+      stretchStartedAt: seedNow,
+      role: 'Lead',
+      description: '',
+      tags: [],
+      subscriptions: [],
+      workspace: '/tmp/ws-startup/',
+      status: 'online',
+      ttlMinutes: 120,
+      metadata: {},
+      registeredAt: seedNow,
+      lastHeartbeatAt: seedNow,
+    });
+    seedStore.upsertAgent({
+      name: 'ws-startup-missing',
+      displayName: 'ws-startup-missing',
+      conversationId: randomUUID(),
+      agentType: 'worker',
+      reportsTo: 'ws-startup-seed',
+      runtime: '',
+      homeDir: '',
+      capabilities: [],
+      projectId: '',
+      discoverable: true,
+      generation: 1,
+      previousConversationId: '',
+      handoffHistory: [],
+      stretchStartedAt: seedNow,
+      role: 'Worker',
+      description: '',
+      tags: [],
+      subscriptions: [],
+      workspace: '/tmp/ws-startup',
+      status: 'online',
+      ttlMinutes: 120,
+      metadata: {},
+      registeredAt: seedNow,
+      lastHeartbeatAt: seedNow,
+    });
+    seedStore.upsertAgent({
+      name: 'ws-unrelated-missing',
+      displayName: 'ws-unrelated-missing',
+      conversationId: randomUUID(),
+      agentType: 'worker',
+      reportsTo: '',
+      runtime: '',
+      homeDir: '',
+      capabilities: [],
+      projectId: '',
+      discoverable: true,
+      generation: 1,
+      previousConversationId: '',
+      handoffHistory: [],
+      stretchStartedAt: seedNow,
+      role: 'Worker',
+      description: '',
+      tags: [],
+      subscriptions: [],
+      workspace: '/tmp/ws-other',
+      status: 'online',
+      ttlMinutes: 120,
+      metadata: {},
+      registeredAt: seedNow,
+      lastHeartbeatAt: seedNow,
+    });
+    seedStore.close({ checkpoint: true });
+
+    let getConvCalls = 0;
+    const mockAgyAdapter = createAntigravityAdapter({
+      lsAddress: '127.0.0.1:49999',
+      csrfToken: 'test-csrf-token',
+      fetchFn: async (url, init) => {
+        getConvCalls += 1;
+        assert.ok(String(url).endsWith('/product.v1.ConversationService/GetConversation'));
+        assert.equal(init.headers['x-antigravity-csrf-token'], 'test-csrf-token');
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ metadata: { projectId: 'proj-from-ls-api' } });
+          },
+        };
+      },
+    });
+
+    const hubAudit = createHub({ dataDir: dirProj, adapter: mockAgyAdapter });
+    try {
+      // 22a. Startup backfill populated ws-startup-missing from ws-startup-seed, left unrelated workspace empty
+      const startupDisc = hubAudit.ops.discoverAgents({ projectId: 'proj-startup-1', includePeers: false });
+      const startupNames = startupDisc.agents.map((a) => a.name).sort();
+      assert.deepEqual(startupNames, ['ws-startup-missing', 'ws-startup-seed'], 'Startup backfill must populate missing projectId for matching normalized workspace');
+      const unrelatedAgent = hubAudit.ops.discoverAgents({ query: 'ws-unrelated-missing', includePeers: false }).agents[0];
+      assert.equal(unrelatedAgent.projectId, '', 'Startup backfill must not cross-contaminate unrelated workspaces');
+
+      // 22b. registerAgent infers projectId synchronously from matching workspace peers
+      const regInferred = hubAudit.ops.registerAgent({
+        name: 'ws-new-worker',
+        conversationId: randomUUID(),
+        agentType: 'worker',
+        workspace: '/tmp/ws-startup',
+        status: 'online',
+      });
+      assert.equal(regInferred.ok, true);
+      assert.equal(regInferred.agent.projectId, 'proj-startup-1', 'registerAgent must infer projectId from matching workspace');
+
+      // 22c. Late registration with projectId backfills earlier workspace peer with empty projectId
+      const regEarly = hubAudit.ops.registerAgent({
+        name: 'ws-beta-early',
+        agentType: 'worker',
+        workspace: '/tmp/ws-beta',
+        status: 'online',
+      });
+      assert.equal(regEarly.agent.projectId, '');
+      const regLate = hubAudit.ops.registerAgent({
+        name: 'ws-beta-late',
+        agentType: 'lead',
+        workspace: '/tmp/ws-beta/',
+        projectId: 'proj-beta-2',
+        status: 'online',
+      });
+      assert.equal(regLate.agent.projectId, 'proj-beta-2');
+      const betaDisc = hubAudit.ops.discoverAgents({ projectId: 'proj-beta-2', includePeers: false });
+      assert.deepEqual(betaDisc.agents.map((a) => a.name).sort(), ['ws-beta-early', 'ws-beta-late'], 'Registering with projectId must backfill earlier peers in same workspace');
+
+      // 22d. Adapter getConversationProjectId non-blocking fallback populates projectId when workspace has no seed yet
+      const lsConvId = randomUUID();
+      hubAudit.ops.registerAgent({
+        name: 'ws-gamma-peer',
+        agentType: 'worker',
+        workspace: '/tmp/ws-gamma',
+        status: 'online',
+      });
+      hubAudit.ops.registerAgent({
+        name: 'ws-gamma-ls',
+        conversationId: lsConvId,
+        agentType: 'lead',
+        workspace: '/tmp/ws-gamma',
+        status: 'online',
+      });
+      for (let i = 0; i < 40; i++) {
+        const g = hubAudit.ops.discoverAgents({ projectId: 'proj-from-ls-api', includePeers: false });
+        if (g.agents.length === 2) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(getConvCalls >= 1, 'Adapter getConversationProjectId must be called when workspace has no projectId yet');
+      const gammaDisc = hubAudit.ops.discoverAgents({ projectId: 'proj-from-ls-api', includePeers: false });
+      assert.deepEqual(gammaDisc.agents.map((a) => a.name).sort(), ['ws-gamma-ls', 'ws-gamma-peer'], 'Async adapter projectId resolution must update agent and backfill workspace peers');
+
+      // 22e. O(N) directReports accuracy & speed on 200-agent hierarchy
+      const chiefConv = randomUUID();
+      hubAudit.ops.registerAgent({ name: 'scale-chief', conversationId: chiefConv, agentType: 'chief-of-staff', status: 'online' });
+      const leadConvs = [];
+      for (let i = 0; i < 10; i++) {
+        const lc = randomUUID();
+        leadConvs.push(lc);
+        hubAudit.ops.registerAgent({
+          name: `scale-lead-${i}`,
+          conversationId: lc,
+          agentType: 'lead',
+          reportsTo: i % 2 === 0 ? '@scale-chief' : chiefConv,
+          status: 'online',
+        });
+      }
+      for (let i = 0; i < 189; i++) {
+        const leadIdx = i % 10;
+        hubAudit.ops.registerAgent({
+          name: `scale-worker-${String(i).padStart(3, '0')}`,
+          agentType: 'worker',
+          reportsTo: i % 3 === 0 ? leadConvs[leadIdx] : `scale-lead-${leadIdx}`,
+          status: 'online',
+        });
+      }
+      const tScale0 = performance.now();
+      const scaleDisc = hubAudit.ops.discoverAgents({ includePeers: false });
+      const scaleMs = performance.now() - tScale0;
+      const chiefRec = scaleDisc.agents.find((a) => a.name === 'scale-chief');
+      assert.equal(chiefRec.directReports.length, 10, 'Chief must list all 10 direct-report leads');
+      const lead0Rec = scaleDisc.agents.find((a) => a.name === 'scale-lead-0');
+      assert.equal(lead0Rec.directReports.length, 19, 'Lead 0 must list 19 direct-report workers');
+      assert.ok(scaleMs < 500, `O(N) discoverAgents across 200+ agents should stay fast (took ${scaleMs.toFixed(1)}ms)`);
+
+      // 22f. UI visibility pause + cache-bust check
+      const appJsSrc = readFileSync(join(ROOT, 'ui', 'app.js'), 'utf8');
+      const indexHtmlSrc = readFileSync(join(ROOT, 'ui', 'index.html'), 'utf8');
+      assert.match(appJsSrc, /addEventListener\(['"]visibilitychange['"]/, 'ui/app.js must pause/resume polling on visibilitychange');
+      assert.match(appJsSrc, /document\.hidden/, 'ui/app.js must check document.hidden to pause polling');
+      assert.match(appJsSrc, /clearInterval\(/, 'ui/app.js must clear poll interval when hidden');
+      assert.match(indexHtmlSrc, /\/app\.js\?v=34/, 'ui/index.html must bump app.js cache-bust version');
+
+      console.log(`[test-isolated] Weekly audit fixes verified (projectId workspace inference + startup/peer/LS backfill, O(N) directReports across 200+ agents in ${scaleMs.toFixed(1)}ms, UI visibilitychange poll pause).`);
+    } finally {
+      try { hubAudit.stop({ flush: false }); } catch {}
     }
   }
 

@@ -122,7 +122,55 @@ function getAgentIdentifiers(a) {
   return ids;
 }
 
+function buildDirectReportsMap(allAgents) {
+  const idToManagers = new Map();
+  const reportsByName = new Map();
+
+  for (const agent of allAgents) {
+    if (!agent || !agent.name) continue;
+    reportsByName.set(agent.name, []);
+    for (const id of getAgentIdentifiers(agent)) {
+      let set = idToManagers.get(id);
+      if (!set) {
+        set = new Set();
+        idToManagers.set(id, set);
+      }
+      set.add(agent.name);
+    }
+  }
+
+  for (const other of allAgents) {
+    if (!other || !other.name) continue;
+    const r = String(other.reportsTo || '').trim().replace(/^@+/, '');
+    if (!r) continue;
+    const rLow = r.toLowerCase();
+    const rSlug = slugify(r);
+    const matched = new Set();
+    const byLow = idToManagers.get(rLow);
+    if (byLow) {
+      for (const m of byLow) matched.add(m);
+    }
+    if (rSlug && rSlug !== rLow) {
+      const bySlug = idToManagers.get(rSlug);
+      if (bySlug) {
+        for (const m of bySlug) matched.add(m);
+      }
+    }
+    for (const mgrName of matched) {
+      if (mgrName !== other.name) {
+        reportsByName.get(mgrName)?.push(other.name);
+      }
+    }
+  }
+
+  for (const list of reportsByName.values()) {
+    if (list.length > 1) list.sort();
+  }
+  return reportsByName;
+}
+
 function computeDirectReports(agent, allAgents) {
+  if (!agent || !agent.name) return [];
   const ids = getAgentIdentifiers(agent);
   const reports = [];
   for (const other of allAgents) {
@@ -512,6 +560,73 @@ export function createHub({
     );
   }
 
+  function inferProjectIdForWorkspace(workspace) {
+    const targetWs = normalizeWorkspacePath(workspace);
+    if (!targetWs) return '';
+    const counts = new Map();
+    for (const a of Object.values(state.agents)) {
+      if (!a) continue;
+      const pid = String(a.projectId || '').trim();
+      if (!pid) continue;
+      if (normalizeWorkspacePath(a.workspace) !== targetWs) continue;
+      const rec = counts.get(pid) || { count: 0, latest: 0 };
+      rec.count += 1;
+      const hb = Number(a.lastHeartbeatAt || a.registeredAt || 0);
+      if (hb > rec.latest) rec.latest = hb;
+      counts.set(pid, rec);
+    }
+    if (!counts.size) return '';
+    let bestPid = '';
+    let bestCount = -1;
+    let bestLatest = -1;
+    for (const [pid, rec] of counts.entries()) {
+      if (rec.count > bestCount || (rec.count === bestCount && rec.latest > bestLatest)) {
+        bestPid = pid;
+        bestCount = rec.count;
+        bestLatest = rec.latest;
+      }
+    }
+    return bestPid;
+  }
+
+  function backfillWorkspaceProjectIds(workspace, projectId, { excludeName = '' } = {}) {
+    const targetWs = normalizeWorkspacePath(workspace);
+    const pid = String(projectId || '').trim();
+    if (!targetWs || !pid) return 0;
+    let updated = 0;
+    for (const a of Object.values(state.agents)) {
+      if (!a || a.name === excludeName) continue;
+      if (String(a.projectId || '').trim()) continue;
+      if (normalizeWorkspacePath(a.workspace) !== targetWs) continue;
+      a.projectId = pid;
+      store.upsertAgent(a);
+      updated += 1;
+    }
+    return updated;
+  }
+
+  function backfillAllMissingProjectIds() {
+    const byWs = new Map();
+    for (const a of Object.values(state.agents)) {
+      if (!a) continue;
+      const ws = normalizeWorkspacePath(a.workspace);
+      if (!ws) continue;
+      if (!String(a.projectId || '').trim() && !byWs.has(ws)) {
+        byWs.set(ws, inferProjectIdForWorkspace(ws));
+      }
+    }
+    let backfilled = 0;
+    for (const [ws, pid] of byWs.entries()) {
+      if (pid) backfilled += backfillWorkspaceProjectIds(ws, pid);
+    }
+    if (backfilled > 0) {
+      addLog(`Backfilled missing projectId for ${backfilled} agent(s) from matching workspace peers`);
+    }
+    return backfilled;
+  }
+
+  backfillAllMissingProjectIds();
+
   function pushNotification(entry) {
     const id = String(entry.id || randomUUID()).trim();
     const item = {
@@ -539,12 +654,13 @@ export function createHub({
     return item;
   }
 
-  function enrichAgent(a) {
-    const allAgents = Object.values(state.agents);
-    const now = Date.now();
+  function enrichAgent(a, { directReportsMap = null, now = Date.now() } = {}) {
     const ageMs = now - (a.lastHeartbeatAt || a.registeredAt || now);
     const ttlMs = (a.ttlMinutes || 120) * 60 * 1000;
     const effectiveStatus = a.status === 'offline' ? 'offline' : (ageMs > ttlMs ? 'stale' : (a.status || 'online'));
+    const directReports = directReportsMap
+      ? [...(directReportsMap.get(a.name) || [])]
+      : computeDirectReports(a, Object.values(state.agents));
     return {
       ...a,
       sessionId: a.conversationId || '',
@@ -559,10 +675,16 @@ export function createHub({
       previousConversationId: a.previousConversationId || '',
       handoffHistory: Array.isArray(a.handoffHistory) ? a.handoffHistory : [],
       stretchStartedAt: a.stretchStartedAt || a.registeredAt || now,
-      directReports: computeDirectReports(a, allAgents),
+      directReports,
       effectiveStatus,
       lastSeenAgoMs: ageMs,
     };
+  }
+
+  function enrichAllAgents(list = Object.values(state.agents)) {
+    const directReportsMap = buildDirectReportsMap(list);
+    const now = Date.now();
+    return list.map((a) => enrichAgent(a, { directReportsMap, now }));
   }
 
   function resolveAgentTarget(target) {
@@ -1027,8 +1149,7 @@ export function createHub({
 
   function getDiscoverableAgentsSummary() {
     const cfg = getEffectiveFederationConfig();
-    return Object.values(state.agents)
-      .map(enrichAgent)
+    return enrichAllAgents()
       .filter((a) => a.discoverable !== false)
       .map((a) => ({
         name: a.name,
@@ -1728,7 +1849,7 @@ export function createHub({
 
   const ops = {
     status() {
-      const agents = Object.values(state.agents).map(enrichAgent);
+      const agents = enrichAllAgents();
       const activeSchedules = state.schedules.filter((s) => s.enabled).length;
       const unreadNotifications = state.notifications.filter((n) => !n.read).length;
       const inboxItems = state.notifications.filter(
@@ -1826,8 +1947,7 @@ export function createHub({
       return {
         ...ops.status(),
         quota: ops.getQuota(),
-        agents: Object.values(state.agents)
-          .map(enrichAgent)
+        agents: enrichAllAgents()
           .sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0)),
         schedules: state.schedules.map(enrichSchedule),
         peers: state.peers.map(sanitizePeerPublic),
@@ -1929,11 +2049,10 @@ export function createHub({
           cursor = String(anc.reportsTo || '').trim().replace(/^@+/, '');
         }
 
-        const allExisting = Object.values(state.agents);
+        const directReportsMap = buildDirectReportsMap(Object.values(state.agents));
         const computeSubtreeDepth = (nodeName, seen = new Set([nodeName])) => {
-          const targetObj = state.agents[nodeName];
-          if (!targetObj) return 0;
-          const children = computeDirectReports(targetObj, allExisting);
+          if (!state.agents[nodeName]) return 0;
+          const children = directReportsMap.get(nodeName) || [];
           let maxChild = 0;
           for (const child of children) {
             if (seen.has(child)) continue;
@@ -1962,9 +2081,13 @@ export function createHub({
       const capabilities = params.capabilities !== undefined
         ? normalizeList(params.capabilities)
         : (prev.capabilities || []);
-      const projectId = params.projectId !== undefined
-        ? String(params.projectId).trim()
-        : (prev.projectId || '');
+      const workspace = String(params.workspace ?? prev.workspace ?? '').trim();
+      const explicitProjectId = params.projectId !== undefined ? String(params.projectId).trim() : undefined;
+      const explicitlyClearedProjectId = Boolean(prev.projectId) && explicitProjectId === '';
+      let projectId = explicitProjectId !== undefined ? explicitProjectId : (prev.projectId || '');
+      if (!projectId && workspace && !explicitlyClearedProjectId) {
+        projectId = inferProjectIdForWorkspace(workspace);
+      }
       const discoverable = parseBool(
         params.discoverable,
         prev.discoverable !== undefined ? Boolean(prev.discoverable) : true
@@ -2036,7 +2159,7 @@ export function createHub({
         description: String(params.description ?? prev.description ?? '').trim(),
         tags: params.tags !== undefined ? normalizeList(params.tags) : (prev.tags || []),
         subscriptions: params.subscriptions !== undefined ? normalizeList(params.subscriptions) : (prev.subscriptions || []),
-        workspace: String(params.workspace ?? prev.workspace ?? '').trim(),
+        workspace,
         status: String(params.status || prev.status || 'online').trim().toLowerCase(),
         ttlMinutes,
         metadata: params.metadata !== undefined ? params.metadata : (prev.metadata || {}),
@@ -2045,6 +2168,26 @@ export function createHub({
       };
       state.agents[name] = agent;
       store.upsertAgent(agent);
+      if (projectId && workspace) {
+        backfillWorkspaceProjectIds(workspace, projectId, { excludeName: name });
+      } else if (!projectId && !explicitlyClearedProjectId && !generatedSessionId && conversationId) {
+        const rt = resolveRuntimeAdapter(runtime, agent);
+        const targetAdapter = rt.ok ? rt.adapter : activeAdapter;
+        if (typeof targetAdapter?.getConversationProjectId === 'function') {
+          const expectedConvId = conversationId;
+          Promise.resolve()
+            .then(() => targetAdapter.getConversationProjectId(expectedConvId))
+            .then((resolvedPid) => {
+              const pid = String(resolvedPid || '').trim();
+              const cur = state.agents[name];
+              if (!pid || !cur || cur.conversationId !== expectedConvId || String(cur.projectId || '').trim()) return;
+              cur.projectId = pid;
+              store.upsertAgent(cur);
+              if (cur.workspace) backfillWorkspaceProjectIds(cur.workspace, pid, { excludeName: name });
+            })
+            .catch(() => {});
+        }
+      }
       addLog(`Agent registered/heartbeat: "${name}" (${conversationId.slice(0, 8)}…) [${agent.agentType}/${agent.status}]`);
       return {
         ok: true,
@@ -2535,7 +2678,7 @@ export function createHub({
 
       const localFiltered = peerFilter
         ? []
-        : filterList(Object.values(state.agents).map(enrichAgent), false);
+        : filterList(enrichAllAgents(), false);
 
       const peersToQuery = peerFilter
         ? (() => {
@@ -2959,8 +3102,7 @@ export function createHub({
         deliveries.push({ target: process.platform === 'darwin' ? 'user (macOS)' : 'user (desktop)', ...mac });
       }
 
-      const subscribers = Object.values(state.agents)
-        .map(enrichAgent)
+      const subscribers = enrichAllAgents()
         .filter(
           (a) =>
             a.effectiveStatus !== 'offline' &&
