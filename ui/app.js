@@ -623,11 +623,29 @@ function renderAgents() {
   }).join('');
 }
 
+function getScheduleBadgeState(s) {
+  const isWatcher = s.triggerType === 'watcher';
+  const w = s.watcher || null;
+  const wState = isWatcher ? (w?.watcherState || s.watcherState || (s.enabled ? 'stopped' : 'disabled')) : null;
+  const isCompleted = !s.enabled && Boolean(s.maxRuns) && (Number(s.runCount) || 0) >= Number(s.maxRuns);
+  if (isCompleted) {
+    if (s.lastStatus === 'error') return { label: 'error', cls: 'err', isCompleted: true, wState };
+    return { label: 'completed', cls: 'ok', isCompleted: true, wState };
+  }
+  if (isWatcher) {
+    const cls = !s.enabled ? '' : (wState === 'running' ? 'ok' : wState === 'backoff' ? 'warn' : 'err');
+    return { label: wState, cls, isCompleted: false, wState };
+  }
+  if (!s.enabled) return { label: 'paused', cls: '', isCompleted: false, wState };
+  return { label: s.lastStatus || 'active', cls: s.lastStatus === 'error' ? 'err' : 'ok', isCompleted: false, wState };
+}
+
 function renderSchedules() {
   const q = scheduleQuery.trim().toLowerCase();
   const list = (hubState.schedules || []).filter((s) => {
+    const isCompleted = !s.enabled && Boolean(s.maxRuns) && (Number(s.runCount) || 0) >= Number(s.maxRuns);
     if (scheduleFilter === 'active' && !s.enabled) return false;
-    if (scheduleFilter === 'paused' && s.enabled) return false;
+    if (scheduleFilter === 'paused' && (s.enabled || isCompleted)) return false;
     if (['cron', 'once', 'event', 'watcher'].includes(scheduleFilter) && s.triggerType !== scheduleFilter) return false;
     if (q) {
       const hay = [
@@ -665,13 +683,10 @@ function renderSchedules() {
         : isWatcher
           ? `watcher: ${cmdLine}`
           : `event: ${s.eventTopic}`;
-    const wState = isWatcher ? (w?.watcherState || s.watcherState || (s.enabled ? 'stopped' : 'disabled')) : null;
-    const statusLabel = isWatcher ? wState : (s.enabled ? (s.lastStatus || 'active') : 'paused');
-    const stClass = !s.enabled
-      ? ''
-      : isWatcher
-        ? (wState === 'running' ? 'ok' : wState === 'backoff' ? 'warn' : 'err')
-        : (s.lastStatus === 'error' ? 'err' : 'ok');
+    const badgeState = getScheduleBadgeState(s);
+    const wState = badgeState.wState;
+    const statusLabel = badgeState.label;
+    const stClass = badgeState.cls;
     const errLine = (isWatcher && w?.lastError) || s.lastError || '';
     const stderrLines = isWatcher && Array.isArray(w?.stderrTail) ? w.stderrTail : [];
     return `

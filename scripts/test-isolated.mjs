@@ -696,15 +696,15 @@ try {
   assert.ok(schedMap['catchup-missed'].lastBucket, 'lastBucket must be set after catch-up');
   assert.equal(schedMap['optout-missed'].runCount, 0, 'catchUp: false must skip missed cron windows');
   assert.equal(schedMap['ontime-every-min'].runCount, 1, 'on-time cron must run once without double-firing');
-  assert.equal(schedMap['legacy-once-undefined'].runCount, 1, 'legacy once without catchUp field must default to catchUp=true');
-  assert.equal(schedMap['legacy-once-undefined'].lastStatus, 'ok');
-  assert.equal(schedMap['legacy-once-undefined'].enabled, false);
+  assert.equal(schedMap['legacy-once-undefined'], undefined, 'legacy once without deleteOnComplete=false must auto-delete after clean 1/1 completion');
 
   const inboxRes = await mcp.callTool('hub_inbox', { limit: 20 });
   const catchupNotif = inboxRes.data.items.find((n) => n.topic === 'schedule.catchup-missed');
   const ontimeNotif = inboxRes.data.items.find((n) => n.topic === 'schedule.ontime-every-min');
+  const legacyOnceNotif = inboxRes.data.items.find((n) => n.topic === 'schedule.legacy-once-undefined');
   assert.ok(catchupNotif?.subtitle.includes(`cron-catchup:${missedCron}`), 'catch-up reason must be cron-catchup:<expr>');
   assert.ok(ontimeNotif?.subtitle.includes('cron:* * * * *'), 'on-time reason must remain cron:<expr>');
+  assert.ok(legacyOnceNotif && legacyOnceNotif.kind === 'schedule_run' && legacyOnceNotif.delivery?.ok === true, 'legacy once without catchUp must fire and preserve schedule_run Inbox history after auto-delete');
 
   // Re-enabling a paused schedule resets baseline and must NOT fire historical catch-up
   const enPaused = await mcp.callTool('hub_schedule_manage', { id: 'paused-old', op: 'enable' });
@@ -744,16 +744,15 @@ try {
   assert.equal(rOnce.retryCount, 1, 'must respect nextRetryAt backoff');
   assert.equal(rOnce.runCount, 0);
 
-  // Clear failure sentinel, wait past 120ms backoff, and retry succeeds
+  // Clear failure sentinel, wait past 120ms backoff, and retry succeeds -> auto-deletes while preserving Inbox history
   rmSync(failFlagPath, { force: true });
   await new Promise((r) => setTimeout(r, 150));
   await rpc('tick');
   rOnce = (await mcp.callTool('hub_schedule_list')).data.schedules.find((s) => s.id === retryOnceId);
-  assert.equal(rOnce.lastStatus, 'ok');
-  assert.equal(rOnce.runCount, 1);
-  assert.equal(rOnce.retryCount, 0);
-  assert.equal(rOnce.nextRetryAt, null);
-  assert.equal(rOnce.enabled, false, 'maxRuns: 1 must auto-disable after retry succeeds');
+  assert.equal(rOnce, undefined, 'default once schedule must auto-delete after retry recovers and completes 1/1');
+  const retryInbox = await mcp.callTool('hub_inbox', { limit: 20 });
+  const retryRunRec = retryInbox.data.items.find((n) => n.topic === `schedule.${retryOnceId}` && n.kind === 'schedule_run');
+  assert.ok(retryRunRec && retryRunRec.delivery?.ok === true, 'recovered auto-deleted once schedule must preserve ok schedule_run in Inbox');
 
   // 15. Exhausting all 3 retries transitions cleanly to error without infinite loop (cron)
   writeFileSync(failFlagPath, '1');
@@ -1173,7 +1172,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=34') && uiHtml.includes('/app.js?v=34'));
+      assert.ok(uiHtml.includes('/styles.css?v=35') && uiHtml.includes('/app.js?v=35'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -2292,6 +2291,7 @@ if (op === 'spawn') {
         targetAgent: 'cmd-worker',
         prompt: 'Verify standalone catch-up and retry.',
         fallbackNewConversation: false,
+        deleteOnComplete: false,
       });
       assert.equal(cmdOnce.data.ok, true);
 
@@ -4787,11 +4787,265 @@ if (op === 'spawn') {
       assert.match(appJsSrc, /addEventListener\(['"]visibilitychange['"]/, 'ui/app.js must pause/resume polling on visibilitychange');
       assert.match(appJsSrc, /document\.hidden/, 'ui/app.js must check document.hidden to pause polling');
       assert.match(appJsSrc, /clearInterval\(/, 'ui/app.js must clear poll interval when hidden');
-      assert.match(indexHtmlSrc, /\/app\.js\?v=34/, 'ui/index.html must bump app.js cache-bust version');
+      assert.match(indexHtmlSrc, /\/app\.js\?v=35/, 'ui/index.html must bump app.js cache-bust version');
 
       console.log(`[test-isolated] Weekly audit fixes verified (projectId workspace inference + startup/peer/LS backfill, O(N) directReports across 200+ agents in ${scaleMs.toFixed(1)}ms, UI visibilitychange poll pause).`);
     } finally {
       try { hubAudit.stop({ flush: false }); } catch {}
+    }
+  }
+
+  // 23. Auto-delete completed one-time schedules (default + deleteOnComplete:false + failure preservation + startup prune + UI completed badge)
+  {
+    const dirOnce = join(tmpDir, 'audit-once-autodelete');
+    mkdirSync(dirOnce, { recursive: true });
+    const prevRetryEnv = process.env.PERSONAL_HUB_RETRY_DELAYS_MS;
+    process.env.PERSONAL_HUB_RETRY_DELAYS_MS = '10,10,10';
+
+    // Seed SQLite directly to verify startup auto-prune behavior
+    const onceSeedStore = createStore({ dataDir: dirOnce });
+    const nowMs = Date.now();
+    onceSeedStore.syncSchedulesBatch([
+      {
+        id: 'startup-prune-completed',
+        name: 'Startup Prune Completed Once',
+        enabled: false,
+        triggerType: 'once',
+        cron: '',
+        timezone: 'UTC',
+        runAt: new Date(nowMs - 60000).toISOString(),
+        eventTopic: '',
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        conversationId: randomUUID(),
+        fallbackNewConversation: false,
+        model: '',
+        title: 'Startup Prune',
+        prompt: 'Already done',
+        sound: 'Glass',
+        maxRuns: 1,
+        runCount: 1,
+        catchUp: true,
+        retryCount: 0,
+        nextRetryAt: null,
+        lastRunAt: nowMs - 30000,
+        lastBucket: null,
+        lastStatus: 'ok',
+        lastError: null,
+        createdAt: nowMs - 120000,
+      },
+      {
+        id: 'startup-keep-optout',
+        name: 'Startup Keep Opt-Out Once',
+        enabled: false,
+        triggerType: 'once',
+        cron: '',
+        timezone: 'UTC',
+        runAt: new Date(nowMs - 60000).toISOString(),
+        eventTopic: '',
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        conversationId: randomUUID(),
+        fallbackNewConversation: false,
+        model: '',
+        title: 'Keep Opt-Out',
+        prompt: 'Keep me',
+        sound: 'Glass',
+        maxRuns: 1,
+        deleteOnComplete: false,
+        runCount: 1,
+        catchUp: true,
+        retryCount: 0,
+        nextRetryAt: null,
+        lastRunAt: nowMs - 30000,
+        lastBucket: null,
+        lastStatus: 'ok',
+        lastError: null,
+        createdAt: nowMs - 120000,
+      },
+      {
+        id: 'startup-keep-failed',
+        name: 'Startup Keep Failed Once',
+        enabled: false,
+        triggerType: 'once',
+        cron: '',
+        timezone: 'UTC',
+        runAt: new Date(nowMs - 60000).toISOString(),
+        eventTopic: '',
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        conversationId: randomUUID(),
+        fallbackNewConversation: false,
+        model: '',
+        title: 'Keep Failed',
+        prompt: 'Failed run',
+        sound: 'Glass',
+        maxRuns: 1,
+        runCount: 1,
+        catchUp: true,
+        retryCount: 3,
+        nextRetryAt: null,
+        lastRunAt: nowMs - 30000,
+        lastBucket: null,
+        lastStatus: 'error',
+        lastError: 'Simulated error',
+        createdAt: nowMs - 120000,
+      },
+      {
+        id: 'startup-keep-paused',
+        name: 'Startup Keep Paused Once',
+        enabled: false,
+        triggerType: 'once',
+        cron: '',
+        timezone: 'UTC',
+        runAt: new Date(nowMs + 3600000).toISOString(),
+        eventTopic: '',
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        conversationId: randomUUID(),
+        fallbackNewConversation: false,
+        model: '',
+        title: 'Keep Paused',
+        prompt: 'Paused future run',
+        sound: 'Glass',
+        maxRuns: 1,
+        runCount: 0,
+        catchUp: true,
+        retryCount: 0,
+        nextRetryAt: null,
+        lastRunAt: null,
+        lastBucket: null,
+        lastStatus: 'pending',
+        lastError: null,
+        createdAt: nowMs - 120000,
+      },
+    ]);
+    onceSeedStore.close({ checkpoint: true });
+
+    let shouldFailSend = false;
+    const onceAdapter = {
+      name: 'mock-once',
+      async sendMessage() {
+        if (shouldFailSend) return { ok: false, error: 'Simulated transient delivery error' };
+        return { ok: true, adapter: 'mock-once' };
+      },
+      async spawnSession() {
+        return { ok: true, sessionId: randomUUID(), conversationId: randomUUID() };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    };
+
+    const hubOnce = createHub({ dataDir: dirOnce, adapter: onceAdapter });
+    try {
+      hubOnce.ops.registerAgent({ name: 'once-worker', conversationId: randomUUID(), agentType: 'worker', status: 'online' });
+
+      // 23a. Startup auto-prune removed completed legacy once, preserved opt-out, failed, and paused
+      const startupIds = hubOnce.ops.listSchedules().schedules.map((s) => s.id);
+      assert.ok(!startupIds.includes('startup-prune-completed'), 'Startup must auto-prune completed once schedule without deleteOnComplete=false');
+      assert.ok(startupIds.includes('startup-keep-optout'), 'Startup must keep completed once schedule with deleteOnComplete=false');
+      assert.ok(startupIds.includes('startup-keep-failed'), 'Startup must keep failed once schedule (lastStatus=error)');
+      assert.ok(startupIds.includes('startup-keep-paused'), 'Startup must keep intentionally paused once schedule (runCount=0)');
+
+      // 23b. Default once auto-deletes on clean completion while preserving Inbox schedule_run record
+      const autoOnce = hubOnce.ops.createSchedule({
+        name: 'Auto-Delete Default Once',
+        triggerType: 'once',
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        fallbackNewConversation: false,
+        prompt: 'Fire once and clean up.',
+      });
+      assert.equal(autoOnce.ok, true);
+      assert.equal(autoOnce.schedule.deleteOnComplete, true, 'once schedules must default deleteOnComplete=true');
+      await hubOnce.schedulerTick();
+      assert.ok(
+        !hubOnce.ops.listSchedules().schedules.some((s) => s.id === autoOnce.schedule.id),
+        'Completed once schedule must auto-delete from active schedules'
+      );
+      const autoInbox = hubOnce.ops.inbox({ kind: 'schedule_run', limit: 20 });
+      assert.ok(
+        autoInbox.items.some((n) => n.topic === `schedule.${autoOnce.schedule.id}` && n.delivery?.ok === true),
+        'schedule_run Inbox history must remain intact after auto-delete'
+      );
+
+      // 23c. Opt-out deleteOnComplete: false preserves completed once schedule
+      const keepOnce = hubOnce.ops.createSchedule({
+        name: 'Keep Opt-Out Once',
+        triggerType: 'once',
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        fallbackNewConversation: false,
+        deleteOnComplete: false,
+        prompt: 'Fire once and stay in list.',
+      });
+      assert.equal(keepOnce.ok, true);
+      assert.equal(keepOnce.schedule.deleteOnComplete, false);
+      await hubOnce.schedulerTick();
+      const keptSched = hubOnce.ops.listSchedules().schedules.find((s) => s.id === keepOnce.schedule.id);
+      assert.ok(keptSched, 'once schedule with deleteOnComplete=false must remain after completion');
+      assert.equal(keptSched.enabled, false);
+      assert.equal(keptSched.runCount, 1);
+      assert.equal(keptSched.maxRuns, 1);
+      assert.equal(keptSched.lastStatus, 'ok');
+
+      // 23d. Failed once schedule must NOT auto-delete on retries or retry exhaustion
+      shouldFailSend = true;
+      const failOnce = hubOnce.ops.createSchedule({
+        name: 'Fail No-Autodelete Once',
+        triggerType: 'once',
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'once-worker',
+        fallbackNewConversation: false,
+        prompt: 'Will fail all retries.',
+      });
+      assert.equal(failOnce.ok, true);
+      for (let i = 0; i < 3; i++) {
+        await hubOnce.schedulerTick();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const failedSched = hubOnce.ops.listSchedules().schedules.find((s) => s.id === failOnce.schedule.id);
+      assert.ok(failedSched, 'Failed once schedule must NOT be auto-deleted after retry exhaustion');
+      assert.equal(failedSched.enabled, false);
+      assert.equal(failedSched.lastStatus, 'error');
+      assert.equal(failedSched.runCount, 1);
+
+      // 23e. UI completed vs paused badge helper logic
+      const uiAppSrc = readFileSync(join(ROOT, 'ui', 'app.js'), 'utf8');
+      const badgeFnMatch = uiAppSrc.match(/function getScheduleBadgeState\(s\) \{[\s\S]*?\n\}/);
+      assert.ok(badgeFnMatch, 'ui/app.js must define getScheduleBadgeState(s)');
+      const getScheduleBadgeState = new Function(`${badgeFnMatch[0]}; return getScheduleBadgeState;`)();
+      assert.deepEqual(
+        getScheduleBadgeState({ triggerType: 'once', enabled: false, maxRuns: 1, runCount: 1, lastStatus: 'ok' }),
+        { label: 'completed', cls: 'ok', isCompleted: true, wState: null },
+        'Completed once schedule must display completed badge instead of paused'
+      );
+      assert.deepEqual(
+        getScheduleBadgeState({ triggerType: 'once', enabled: false, maxRuns: 1, runCount: 1, lastStatus: 'error' }),
+        { label: 'error', cls: 'err', isCompleted: true, wState: null },
+        'Failed exhausted schedule must display error badge'
+      );
+      assert.deepEqual(
+        getScheduleBadgeState({ triggerType: 'cron', enabled: false, maxRuns: null, runCount: 3, lastStatus: 'ok' }),
+        { label: 'paused', cls: '', isCompleted: false, wState: null },
+        'Intentionally disabled schedule must display paused badge'
+      );
+      assert.deepEqual(
+        getScheduleBadgeState({ triggerType: 'once', enabled: false, maxRuns: 1, runCount: 0, lastStatus: 'pending' }),
+        { label: 'paused', cls: '', isCompleted: false, wState: null },
+        'Disabled unrun once schedule must display paused badge'
+      );
+      assert.match(uiAppSrc, /scheduleFilter === 'paused' && \(s\.enabled \|\| isCompleted\)/, 'Paused filter must exclude completed schedules');
+
+      console.log('[test-isolated] One-time schedule auto-delete (default, opt-out, failure preservation, startup prune) & UI completed badge verified.');
+    } finally {
+      try { hubOnce.stop({ flush: false }); } catch {}
+      if (prevRetryEnv === undefined) delete process.env.PERSONAL_HUB_RETRY_DELAYS_MS;
+      else process.env.PERSONAL_HUB_RETRY_DELAYS_MS = prevRetryEnv;
     }
   }
 

@@ -627,6 +627,40 @@ export function createHub({
 
   backfillAllMissingProjectIds();
 
+  function shouldAutoDeleteCompletedSchedule(s) {
+    if (!s || !s.maxRuns) return false;
+    if ((Number(s.runCount) || 0) < Number(s.maxRuns)) return false;
+    if (s.deleteOnComplete === false) return false;
+    return s.triggerType === 'once' || s.deleteOnComplete === true;
+  }
+
+  function removeScheduleFromState(schedId) {
+    const idx = state.schedules.findIndex((s) => s.id === schedId);
+    if (idx !== -1) state.schedules.splice(idx, 1);
+    store.deleteSchedule(schedId);
+  }
+
+  function pruneCompletedOnceSchedulesOnStartup() {
+    const toRemove = state.schedules.filter(
+      (s) =>
+        s &&
+        s.triggerType === 'once' &&
+        s.enabled === false &&
+        s.deleteOnComplete !== false &&
+        s.lastStatus !== 'error' &&
+        Boolean(s.maxRuns) &&
+        (Number(s.runCount) || 0) >= Number(s.maxRuns)
+    );
+    if (!toRemove.length) return 0;
+    for (const s of toRemove) {
+      removeScheduleFromState(s.id);
+    }
+    addLog(`Auto-pruned ${toRemove.length} completed one-time schedule(s) on startup`);
+    return toRemove.length;
+  }
+
+  pruneCompletedOnceSchedulesOnStartup();
+
   function pushNotification(entry) {
     const id = String(entry.id || randomUUID()).trim();
     const item = {
@@ -1713,6 +1747,7 @@ export function createHub({
         });
       }
 
+      let autoDeleted = false;
       if (result.ok) {
         sched.lastRunAt = now;
         sched.runCount = prevRunCount + 1;
@@ -1723,7 +1758,13 @@ export function createHub({
         sched.lastError = null;
         if (sched.maxRuns && sched.runCount >= sched.maxRuns) {
           sched.enabled = false;
-          addLog(`Schedule "${sched.name}" reached maxRuns (${sched.maxRuns}) and auto-disabled.`);
+          if (shouldAutoDeleteCompletedSchedule(sched)) {
+            removeScheduleFromState(sched.id);
+            autoDeleted = true;
+            addLog(`Schedule "${sched.name}" completed (${sched.runCount}/${sched.maxRuns}) and auto-deleted (history preserved in Inbox).`);
+          } else {
+            addLog(`Schedule "${sched.name}" reached maxRuns (${sched.maxRuns}) and auto-disabled.`);
+          }
         }
       } else {
         finalizeScheduleFailure(sched, {
@@ -1737,9 +1778,11 @@ export function createHub({
           now,
         });
       }
-      store.upsertSchedule(sched, computeNextScheduleRun(sched));
-      addLog(`Schedule "${sched.name}" executed (${reason}) → ${sched.lastStatus}`);
-      return result;
+      if (!autoDeleted) {
+        store.upsertSchedule(sched, computeNextScheduleRun(sched));
+      }
+      addLog(`Schedule "${sched.name}" executed (${reason}) → ${sched.lastStatus}${autoDeleted ? ' (auto-deleted)' : ''}`);
+      return autoDeleted ? { ...result, autoDeleted: true } : result;
     } catch (err) {
       const errorMsg = String(err?.message || err);
       finalizeScheduleFailure(sched, {
@@ -3289,6 +3332,9 @@ export function createHub({
         prompt,
         sound: String(params.sound ?? 'Glass'),
         maxRuns: params.maxRuns ? Number(params.maxRuns) : (triggerType === 'once' ? 1 : null),
+        deleteOnComplete: params.deleteOnComplete !== undefined
+          ? parseBool(params.deleteOnComplete, triggerType === 'once')
+          : (triggerType === 'once'),
         runCount: 0,
         catchUp: triggerType === 'watcher' ? false : params.catchUp !== false,
         retryCount: 0,
@@ -3380,7 +3426,13 @@ export function createHub({
         sched.retryCount = 0;
         sched.nextRetryAt = null;
         const res = await executeSchedule(sched, { reason: 'manual' });
-        return { ok: res.ok, schedule: enrichSchedule(sched), execution: res };
+        const autoDeleted = Boolean(res?.autoDeleted) || !state.schedules.some((s) => s.id === sched.id);
+        return {
+          ok: res.ok,
+          schedule: enrichSchedule(sched),
+          execution: res,
+          ...(autoDeleted ? { autoDeleted: true } : {}),
+        };
       }
       return { ok: false, error: `Unknown schedule op "${rawOp}" (use enable, disable, pause, resume, run_now, restart, or delete)` };
     },
