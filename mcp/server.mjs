@@ -230,6 +230,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'hub_rename_session',
+    description: 'Rename an agent session title via its Personal Hub runtime adapter (accepts a registered agent name, sessionId, or conversationId).',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        target: { type: 'string', description: 'Registered agent name, sessionId, or conversationId to rename.' },
+        sessionId: { type: 'string', description: 'Explicit sessionId to rename (alias for conversationId).' },
+        conversationId: { type: 'string', description: 'Explicit conversationId to rename.' },
+        title: { type: 'string', description: 'New human-friendly sidebar/session title (must be non-empty).' },
+        runtime: { type: 'string', description: 'Optional explicit runtime adapter slug override (auto-resolved from registered agent when omitted).' },
+        from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
+      },
+    },
+  },
+  {
     name: 'hub_discover_agents',
     description:
       'Discover registered agents in Personal Hub (enriched with directReports and effectiveStatus), filtering by agentType, reportsTo, capability, workspace, projectId, tag, status, subscription, visibility, or search query.',
@@ -408,7 +425,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         unreadOnly: { type: 'boolean', description: 'Only return unread items.' },
-        kind: { type: 'string', description: 'Filter by item kind (e.g. "user_notification", "agent_message", "schedule_run", "event", "agent_spawn", "agent_archive", "handoff").' },
+        kind: { type: 'string', description: 'Filter by item kind (e.g. "user_notification", "agent_message", "schedule_run", "event", "agent_spawn", "agent_archive", "agent_rename", "handoff").' },
         threadId: { type: 'string', description: 'Filter to items belonging to this conversation threadId.' },
         participant: { type: 'string', description: 'Filter to items where from, to, or replyTo matches this agent/user slug.' },
         limit: { type: 'number', description: 'Max items to return (default: 40, max: 200).' },
@@ -424,6 +441,7 @@ const TOOL_TO_OP = {
   hub_handoff_agent: 'handoffAgent',
   hub_unregister_agent: 'unregisterAgent',
   hub_archive_session: 'archiveSession',
+  hub_rename_session: 'renameSession',
   hub_discover_agents: 'discoverAgents',
   hub_send_to_agent: 'sendToAgent',
   hub_notify_user: 'notifyUser',

@@ -60,6 +60,10 @@ export function createNoopAdapter() {
       return true;
     },
 
+    canRenameSession() {
+      return true;
+    },
+
     async archiveSession(sessionId, { archived = true } = {}) {
       const sid = String(sessionId || '').trim();
       if (!sid) return { ok: false, error: 'sessionId is required' };
@@ -70,6 +74,21 @@ export function createNoopAdapter() {
         sessionId: sid,
         conversationId: sid,
         archived: Boolean(archived),
+      };
+    },
+
+    async renameSession(sessionId, title) {
+      const sid = String(sessionId || '').trim();
+      const cleanTitle = String(title ?? '').trim();
+      if (!sid) return { ok: false, error: 'sessionId is required' };
+      if (!cleanTitle) return { ok: false, error: 'title is required' };
+      pushCall({ op: 'renameSession', sessionId: sid, title: cleanTitle, at: Date.now() });
+      return {
+        ok: true,
+        noop: true,
+        sessionId: sid,
+        conversationId: sid,
+        title: cleanTitle,
       };
     },
   };

@@ -4,7 +4,7 @@ import { createAntigravityAdapter, hasAgentApiAvailable } from './antigravity.mj
 import { createCommandAdapter } from './command.mjs';
 import { createNoopAdapter } from './noop.mjs';
 
-const CUSTOM_RUNTIME_ENV_RE = /^PERSONAL_HUB_RUNTIME_([A-Z0-9_]+)_(SPAWN|SEND|META|ARCHIVE|QUOTA)$/;
+const CUSTOM_RUNTIME_ENV_RE = /^PERSONAL_HUB_RUNTIME_([A-Z0-9_]+)_(SPAWN|SEND|META|ARCHIVE|RENAME|QUOTA)$/;
 
 export function normalizeRuntimeName(name) {
   return String(name || '')
@@ -35,6 +35,7 @@ export function discoverCustomRuntimeConfigs(env = process.env) {
     else if (field === 'SEND') cfg.sendCmd = val;
     else if (field === 'META') cfg.metaCmd = val;
     else if (field === 'ARCHIVE') cfg.archiveCmd = val;
+    else if (field === 'RENAME') cfg.renameCmd = val;
     else if (field === 'QUOTA') cfg.quotaCmd = val;
   }
   return configs;
@@ -73,7 +74,7 @@ export function createAdapterRegistry({ defaultAdapter, env = process.env } = {}
   if (hasAgentApiAvailable()) {
     adapters.set('antigravity', createAntigravityAdapter());
   }
-  if (env?.PERSONAL_HUB_CMD_SPAWN || env?.PERSONAL_HUB_CMD_SEND || env?.PERSONAL_HUB_CMD_META || env?.PERSONAL_HUB_CMD_ARCHIVE || env?.PERSONAL_HUB_CMD_QUOTA) {
+  if (env?.PERSONAL_HUB_CMD_SPAWN || env?.PERSONAL_HUB_CMD_SEND || env?.PERSONAL_HUB_CMD_META || env?.PERSONAL_HUB_CMD_ARCHIVE || env?.PERSONAL_HUB_CMD_RENAME || env?.PERSONAL_HUB_CMD_QUOTA) {
     adapters.set('command', createCommandAdapter());
   }
 

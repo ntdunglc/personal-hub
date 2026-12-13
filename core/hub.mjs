@@ -867,7 +867,11 @@ export function createHub({
       typeof activeAdapter.canArchiveSession === 'function'
         ? Boolean(activeAdapter.canArchiveSession())
         : typeof activeAdapter.archiveSession === 'function';
-    return { archiveSession };
+    const renameSession =
+      typeof activeAdapter.canRenameSession === 'function'
+        ? Boolean(activeAdapter.canRenameSession())
+        : typeof activeAdapter.renameSession === 'function';
+    return { archiveSession, renameSession };
   }
 
   const ops = {
@@ -1460,6 +1464,75 @@ export function createHub({
         ...(unregistered ? { unregistered } : {}),
         ...(res?.noop ? { noop: true } : {}),
         ...(res?.unsupported ? { unsupported: true } : {}),
+        ...(res?.error ? { error: res.error } : {}),
+      };
+    },
+
+    async renameSession(params = {}) {
+      const rawTarget = String(params.target || params.name || params.sessionId || params.conversationId || '').trim();
+      if (!rawTarget) {
+        return { ok: false, statusCode: 400, error: 'target, sessionId, or conversationId is required' };
+      }
+      const title = String(params.title ?? '').trim();
+      if (!title) {
+        return { ok: false, statusCode: 400, error: 'title is required' };
+      }
+      const resolved = resolveAgentTarget(rawTarget);
+      const sessionId = String(resolved?.conversationId || rawTarget).trim();
+      const agentName = resolved && !resolved.unregistered ? resolved.name : '';
+      const from = String(params.from || 'personal-hub').trim();
+
+      const rt = resolveRuntimeAdapter(params.runtime ?? params.adapter, resolved);
+      if (!rt.ok) return { ok: false, statusCode: rt.statusCode || 400, error: rt.error };
+      const chosenAdapter = rt.adapter;
+
+      if (typeof chosenAdapter.renameSession !== 'function') {
+        return {
+          ok: false,
+          unsupported: true,
+          error: `Adapter "${chosenAdapter.name}" does not support session renaming`,
+        };
+      }
+
+      const res = await chosenAdapter.renameSession(sessionId, title);
+      pushNotification({
+        kind: 'agent_rename',
+        topic: 'agent.renamed',
+        from,
+        to: agentName || sessionId,
+        title: `Renamed ${agentName ? `@${agentName}` : sessionId.slice(0, 8) + '…'}`,
+        subtitle: `${chosenAdapter.name} → ${title}`,
+        message: res?.ok
+          ? `Renamed session ${sessionId} to "${title}".`
+          : `Failed: ${res?.error || 'rename failed'}`,
+        payload: {
+          adapter: chosenAdapter.name,
+          runtime: chosenAdapter.name,
+          sessionId,
+          title,
+          ...(agentName ? { agent: agentName } : {}),
+        },
+        delivery: { adapter: chosenAdapter.name, ...res },
+        read: true,
+      });
+
+      addLog(
+        `Session rename [${chosenAdapter.name}] ${agentName || sessionId.slice(0, 8) + '…'} → "${title}": ${
+          res?.ok ? 'OK' : `FAILED (${res?.error || 'error'})`
+        }`
+      );
+
+      return {
+        ok: Boolean(res?.ok),
+        sessionId,
+        conversationId: sessionId,
+        title,
+        adapter: chosenAdapter.name,
+        runtime: chosenAdapter.name,
+        ...(agentName ? { agent: agentName } : {}),
+        ...(res?.noop ? { noop: true } : {}),
+        ...(res?.unsupported ? { unsupported: true } : {}),
+        ...(res?.conversation ? { conversation: res.conversation } : {}),
         ...(res?.error ? { error: res.error } : {}),
       };
     },

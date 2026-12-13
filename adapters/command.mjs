@@ -178,6 +178,7 @@ export function createCommandAdapter({
   metaCmd,
   quotaCmd,
   archiveCmd,
+  renameCmd,
   fallbackToEnv,
   execFn = execCommand,
 } = {}) {
@@ -191,12 +192,17 @@ export function createCommandAdapter({
 
   const hasQuotaCmd = () => Boolean(parseCommandTemplate(readCmd(quotaCmd, 'PERSONAL_HUB_CMD_QUOTA')));
   const hasArchiveCmd = () => Boolean(parseCommandTemplate(readCmd(archiveCmd, 'PERSONAL_HUB_CMD_ARCHIVE')));
+  const hasRenameCmd = () => Boolean(parseCommandTemplate(readCmd(renameCmd, 'PERSONAL_HUB_CMD_RENAME')));
 
   return {
     name: adapterName,
 
     canArchiveSession() {
       return hasArchiveCmd();
+    },
+
+    canRenameSession() {
+      return hasRenameCmd();
     },
 
     async archiveSession(sessionId, { archived = true } = {}) {
@@ -239,6 +245,51 @@ export function createCommandAdapter({
         sessionId: sid,
         conversationId: sid,
         archived: Boolean(archived),
+        result: parseJsonOrRaw(res.stdout),
+      };
+    },
+
+    async renameSession(sessionId, title) {
+      const sid = String(sessionId || '').trim();
+      const cleanTitle = String(title ?? '').trim();
+      if (!sid) return { ok: false, error: 'sessionId is required' };
+      if (!cleanTitle) return { ok: false, error: 'title is required' };
+      const tpl = parseCommandTemplate(readCmd(renameCmd, 'PERSONAL_HUB_CMD_RENAME'));
+      if (!tpl) {
+        return {
+          ok: false,
+          unsupported: true,
+          error: missingHint('rename', 'PERSONAL_HUB_CMD_RENAME'),
+        };
+      }
+      const vars = {
+        SESSION_ID: sid,
+        CONVERSATION_ID: sid,
+        TITLE: cleanTitle,
+      };
+      const [file, ...rawArgs] = substituteTokens(tpl, vars);
+      const env = {
+        ...process.env,
+        HUB_OP: 'rename',
+        HUB_SESSION_ID: sid,
+        HUB_CONVERSATION_ID: sid,
+        HUB_TITLE: cleanTitle,
+      };
+      const res = await execFn(file, rawArgs, {
+        timeoutMs: resolveTimeoutMs('PERSONAL_HUB_CMD_RENAME_TIMEOUT_MS', 30000),
+        env,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: (res.stderr || res.stdout || res.error || 'Command rename failed').trim(),
+        };
+      }
+      return {
+        ok: true,
+        sessionId: sid,
+        conversationId: sid,
+        title: cleanTitle,
         result: parseJsonOrRaw(res.stdout),
       };
     },

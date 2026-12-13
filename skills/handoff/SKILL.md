@@ -36,11 +36,12 @@ Before cutting over, audit **every owned resource** so nothing is left dangling:
    - Note any in-flight worker tasks in `handoff.md`; once the slug rebinds in Phase 3, future `hub_send_to_agent` reports to `<agent-name>` route automatically to the new session.
 5. **Spawn Replacement Standalone Session**:
    - Always launch a standalone session via **`hub_spawn_session`** rather than ephemeral in-turn subagents, and capture the returned `sessionId` (`newSessionId` / `newConversationId`):
+   - **Clean sidebar `title` guideline**: Always pass a concise, human-friendly sidebar `title` (for example, `"Daily Digest & Research"` or `"Mobile App Builder"`). Do **not** put `@slug`, `(Gen 2)`, or `— workspace` in the conversation title (if a title needs cleanup later, use `hub_rename_session`).
 
 ```json
 {
   "prompt": "<Structured Handoff Brief — see template below>",
-  "title": "<Clear Session Title>",
+  "title": "<Clean Human-Friendly Sidebar Title>",
   "from": "<agent-name>"
 }
 ```

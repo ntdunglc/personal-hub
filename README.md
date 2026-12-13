@@ -21,7 +21,7 @@ personal-hub/
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
-│   └── server.mjs             # Zero-dependency 14-tool stdio JSON-RPC 2.0 MCP server
+│   └── server.mjs             # Zero-dependency 15-tool stdio JSON-RPC 2.0 MCP server
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
@@ -65,6 +65,7 @@ personal-hub/
 | `hub_handoff_agent` | Atomically cut over agent to a new session, update `handoffHistory`, and migrate schedules |
 | `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` (optional `archive: true`) |
 | `hub_archive_session` | Archive or unarchive a session via its runtime adapter (optional `unregister: true`) |
+| `hub_rename_session` | Rename a session's sidebar/conversation title via its runtime adapter |
 | `hub_discover_agents` | Search, filter, and paginate registered agents (`compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
 | `hub_send_to_agent` | Wake and message one agent (`target`) or multicast (`targets`, shared `threadId`) |
 | `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
@@ -151,6 +152,7 @@ Set `PERSONAL_HUB_ADAPTER=command` (or `--adapter command`) with shell-free comm
 | `PERSONAL_HUB_CMD_META` | Optional session metadata lookup | `HUB_OP=metadata`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}` |
 | `PERSONAL_HUB_CMD_QUOTA` | Optional quota refresh hook | `HUB_OP=quota`, `HUB_DATA_DIR` | `{{DATA_DIR}}` |
 | `PERSONAL_HUB_CMD_ARCHIVE` | Optional session archive/unarchive hook | `HUB_OP=archive`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID`, `HUB_ARCHIVED` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}`, `{{ARCHIVED}}` |
+| `PERSONAL_HUB_CMD_RENAME` | Optional session rename hook | `HUB_OP=rename`, `HUB_SESSION_ID`, `HUB_CONVERSATION_ID`, `HUB_TITLE` | `{{SESSION_ID}}`, `{{CONVERSATION_ID}}`, `{{TITLE}}` |
 
 - **Configurable timeouts**: Override default command timeouts via `PERSONAL_HUB_CMD_TIMEOUT_MS` (global fallback), `PERSONAL_HUB_CMD_SPAWN_TIMEOUT_MS` (default `120000` ms), or `PERSONAL_HUB_CMD_SEND_TIMEOUT_MS` (default `120000` ms).
 - **`spawn` stdout contract**: To populate `sessionId` (and support `registerAs` + later wake/resume), print one of:
@@ -185,7 +187,7 @@ node core/daemon.mjs --data-dir "$HOME/.personal-hub" --http-port 3777
 
 #### Named Multi-Runtime Routing (`PERSONAL_HUB_RUNTIME_<NAME>_*`)
 
-Register multiple CLI runtimes side-by-side in a single Personal Hub daemon by defining `PERSONAL_HUB_RUNTIME_<NAME>_SPAWN`, `_SEND`, `_META`, `_ARCHIVE`, and/or `_QUOTA` (where `<NAME>` becomes the lowercase runtime slug, e.g. `CLAUDE` → `claude`, `CODEX` → `codex`, `PI` → `pi`). Each runtime uses the same shell-free template and `HUB_*` contract as `PERSONAL_HUB_CMD_*`, appears in `hub_status` (`availableRuntimes`), and can be selected per agent/spawn/schedule via `runtime`:
+Register multiple CLI runtimes side-by-side in a single Personal Hub daemon by defining `PERSONAL_HUB_RUNTIME_<NAME>_SPAWN`, `_SEND`, `_META`, `_ARCHIVE`, `_RENAME`, and/or `_QUOTA` (where `<NAME>` becomes the lowercase runtime slug, e.g. `CLAUDE` → `claude`, `CODEX` → `codex`, `PI` → `pi`). Each runtime uses the same shell-free template and `HUB_*` contract as `PERSONAL_HUB_CMD_*`, appears in `hub_status` (`availableRuntimes`), and can be selected per agent/spawn/schedule via `runtime`:
 
 ```bash
 PERSONAL_HUB_RUNTIME_CLAUDE_SPAWN='["claude","-p","{{PROMPT}}","--output-format","json","--permission-mode","bypassPermissions"]' \
@@ -247,11 +249,11 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, exposes the 14 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Aux-Pane Web UI at `sidecar://personal-hub/hub/`, exposes the 15 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 20 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 20 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test

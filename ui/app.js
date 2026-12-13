@@ -1505,10 +1505,12 @@ function renderLogs() {
     n.kind === 'agent_spawn' ||
     n.kind === 'handoff' ||
     n.kind === 'agent_archive' ||
+    n.kind === 'agent_rename' ||
     n.topic === 'agent.handoff' ||
     n.topic === 'agent.spawn' ||
     n.topic === 'agent.archived' ||
-    n.topic === 'agent.unarchived';
+    n.topic === 'agent.unarchived' ||
+    n.topic === 'agent.renamed';
 
   const activities = activityFilter === 'daemon_log'
     ? []

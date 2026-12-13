@@ -51,6 +51,7 @@ Environment variables:
   PERSONAL_HUB_CMD_META    Command template for command adapter getSessionMetadata
   PERSONAL_HUB_CMD_QUOTA   Command template for command adapter refreshQuota
   PERSONAL_HUB_CMD_ARCHIVE Command template for command adapter archiveSession
+  PERSONAL_HUB_CMD_RENAME  Command template for command adapter renameSession
 `
   );
 }

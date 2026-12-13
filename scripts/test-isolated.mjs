@@ -275,7 +275,7 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 14, 'Expected 14 MCP tools');
+  assert.equal(tools.length, 15, 'Expected 15 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
@@ -290,9 +290,11 @@ try {
   assert.ok(unregSchema?.properties?.archive, 'hub_unregister_agent schema must expose optional archive boolean');
   const archiveSchema = tools.find((t) => t.name === 'hub_archive_session')?.inputSchema;
   assert.ok(archiveSchema?.properties?.target && archiveSchema?.properties?.archived && archiveSchema?.properties?.unregister, 'hub_archive_session schema must exist');
+  const renameSchema = tools.find((t) => t.name === 'hub_rename_session')?.inputSchema;
+  assert.ok(renameSchema?.properties?.target && renameSchema?.properties?.title && renameSchema?.properties?.sessionId, 'hub_rename_session schema must exist');
   const emitSchema = tools.find((t) => t.name === 'hub_emit_event')?.inputSchema;
 
-  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 14 tools
+  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 15 tools
   assert.deepEqual(regSchema?.properties?.metadata?.properties, {}, 'hub_register_agent.metadata must declare properties: {}');
   assert.deepEqual(spawnSchema?.properties?.registerAs?.anyOf?.[0]?.properties, {}, 'hub_spawn_session.registerAs.anyOf[0] must declare properties: {}');
   assert.deepEqual(emitSchema?.properties?.payload?.properties, {}, 'hub_emit_event.payload must declare properties: {}');
@@ -307,6 +309,8 @@ try {
   }
   assert.equal(tools.find((t) => t.name === 'hub_unregister_agent')?.annotations?.destructiveHint, true);
   assert.equal(tools.find((t) => t.name === 'hub_archive_session')?.annotations?.destructiveHint, false);
+  assert.equal(tools.find((t) => t.name === 'hub_rename_session')?.annotations?.destructiveHint, false);
+  assert.equal(tools.find((t) => t.name === 'hub_rename_session')?.annotations?.idempotentHint, true);
 
   // 4. Verify clean defaultState via hub_status
   const st = await mcp.callTool('hub_status');
@@ -948,12 +952,16 @@ try {
     const resBare = await agyBareAdapter.spawnSession('bare');
     assert.equal(resBare.sessionId, bareUuidId);
 
-    // Direct unit regression tests for archiveSession in adapters/antigravity.mjs (unsupported without env + mock ConversationService)
+    // Direct unit regression tests for archiveSession & renameSession in adapters/antigravity.mjs (unsupported without env + mock ConversationService)
     const agyNoEnvAdapter = createAntigravityAdapter({ lsAddress: '', csrfToken: '' });
     assert.equal(agyNoEnvAdapter.canArchiveSession(), false);
+    assert.equal(agyNoEnvAdapter.canRenameSession(), false);
     const noEnvArch = await agyNoEnvAdapter.archiveSession(realNewId);
     assert.equal(noEnvArch.ok, false);
     assert.equal(noEnvArch.unsupported, true);
+    const noEnvRename = await agyNoEnvAdapter.renameSession(realNewId, 'Clean Title');
+    assert.equal(noEnvRename.ok, false);
+    assert.equal(noEnvRename.unsupported, true);
 
     const receivedCalls = [];
     const mockCsServer = createHttpServer((req, res) => {
@@ -987,6 +995,7 @@ try {
         csrfToken: testToken,
       });
       assert.equal(agyArchiveAdapter.canArchiveSession(), true);
+      assert.equal(agyArchiveAdapter.canRenameSession(), true);
       const archOk = await agyArchiveAdapter.archiveSession(realNewId, { archived: true });
       assert.equal(archOk.ok, true);
       assert.equal(archOk.sessionId, realNewId);
@@ -1008,6 +1017,19 @@ try {
         conversationId: realNewId,
         annotations: { archived: false },
       });
+
+      const renameOk = await agyArchiveAdapter.renameSession(realNewId, 'Daily Digest & Research');
+      assert.equal(renameOk.ok, true);
+      assert.equal(renameOk.sessionId, realNewId);
+      assert.equal(renameOk.title, 'Daily Digest & Research');
+      assert.deepEqual(receivedCalls[2].body, {
+        conversationId: realNewId,
+        annotations: { title: 'Daily Digest & Research' },
+      });
+
+      const emptyRename = await agyArchiveAdapter.renameSession(realNewId, '   ');
+      assert.equal(emptyRename.ok, false);
+      assert.match(String(emptyRename.error || ''), /title is required/i);
     } finally {
       await new Promise((r) => mockCsServer.close(r));
     }
@@ -1132,9 +1154,10 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=28') && uiHtml.includes('/app.js?v=28'));
+      assert.ok(uiHtml.includes('/styles.css?v=29') && uiHtml.includes('/app.js?v=29'));
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
+      assert.ok(uiHtml.includes('<code>hub_rename_session</code>'), 'Store card must list hub_rename_session');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
         assert.ok(
@@ -1160,7 +1183,7 @@ try {
       const faviconRes = await fetch(`${noopHttpUrl}/favicon.ico`);
       assert.ok(faviconRes.status === 204 || faviconRes.status === 200, 'GET /favicon.ico must not return 404');
 
-      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=28`);
+      const uiJsRes = await fetch(`${noopHttpUrl}/app.js?v=29`);
       assert.equal(uiJsRes.status, 200);
       const uiJsText = await uiJsRes.text();
       assert.ok(
@@ -1183,7 +1206,7 @@ try {
       const reportValidityCount = (uiJsText.match(/form\.reportValidity\(\)/g) || []).length;
       assert.ok(reportValidityCount >= 5, `Expected reportValidity() on all 5 modal submit handlers, found ${reportValidityCount}`);
 
-      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=28`);
+      const uiCssRes = await fetch(`${noopHttpUrl}/styles.css?v=29`);
       assert.equal(uiCssRes.status, 200);
       const uiCssText = await uiCssRes.text();
       assert.ok(
@@ -1335,9 +1358,46 @@ try {
         });
         assert.equal(tcpRpcRes.status, 404, 'TCP HTTP POST /rpc must return 404');
 
-        // Unix socket /rpc must still work
+        // Unix socket /rpc must still work (including renameSession + HTTP POST /api/sessions/rename + MCP hub_rename_session)
         const unixRpcRes = await rpcOnSocket(noopSock, 'status');
         assert.equal(unixRpcRes.ok, true);
+        assert.equal(unixRpcRes.capabilities?.renameSession, true);
+
+        const rpcRename = await rpcOnSocket(noopSock, 'renameSession', {
+          target: 'claude-lead',
+          title: 'Clean Research Lead',
+          from: 'tester',
+        });
+        assert.equal(rpcRename.ok, true);
+        assert.equal(rpcRename.agent, 'claude-lead');
+        assert.equal(rpcRename.title, 'Clean Research Lead');
+        assert.equal(rpcRename.adapter, 'noop');
+
+        const httpRenameRes = await fetch(`${noopHttpUrl}/api/sessions/rename`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: noopHttpUrl },
+          body: JSON.stringify({ target: 'claude-lead', title: 'HTTP Renamed Lead' }),
+        });
+        assert.equal(httpRenameRes.status, 200);
+        const httpRenameJson = await httpRenameRes.json();
+        assert.equal(httpRenameJson.ok, true);
+        assert.equal(httpRenameJson.title, 'HTTP Renamed Lead');
+
+        const httpRenameBad = await fetch(`${noopHttpUrl}/api/sessions/rename`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: noopHttpUrl },
+          body: JSON.stringify({ target: 'claude-lead', title: '   ' }),
+        });
+        assert.equal(httpRenameBad.status, 400, 'POST /api/sessions/rename with blank title must return HTTP 400');
+
+        const mcpRename = await noopMcp.callTool('hub_rename_session', {
+          target: 'claude-lead',
+          title: 'MCP Renamed Lead',
+          from: 'tester',
+        });
+        assert.equal(mcpRename.data.ok, true);
+        assert.equal(mcpRename.data.title, 'MCP Renamed Lead');
+        assert.equal(mcpRename.data.agent, 'claude-lead');
 
         const legitPostRes = await fetch(`${noopHttpUrl}/api/agents/register`, {
           method: 'POST',
@@ -2702,7 +2762,7 @@ if (op === 'spawn') {
       scaleHub.stop({ flush: false });
     }
 
-    // README.md MCP tools table must document all 14 MCP tools
+    // README.md MCP tools table must document all 15 MCP tools
     const readmeText = readFileSync(join(ROOT, 'README.md'), 'utf8');
     for (const toolName of [
       'hub_status',
@@ -2711,6 +2771,7 @@ if (op === 'spawn') {
       'hub_handoff_agent',
       'hub_unregister_agent',
       'hub_archive_session',
+      'hub_rename_session',
       'hub_discover_agents',
       'hub_send_to_agent',
       'hub_notify_user',
@@ -2755,9 +2816,11 @@ if (op === 'spawn') {
     const savedMockSpawn = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SPAWN;
     const savedMockSend = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND;
     const savedMockArchive = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE;
+    const savedMockRename = process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_RENAME;
     process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SPAWN = JSON.stringify([process.execPath, mockCliScript, 'spawn']);
     process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND = JSON.stringify([process.execPath, mockCliScript, 'send']);
     process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE = JSON.stringify([process.execPath, mockCliScript, 'archive']);
+    process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_RENAME = JSON.stringify([process.execPath, mockCliScript, 'rename']);
 
     let defaultSendCalls = 0;
     const countingNoop = {
@@ -2861,7 +2924,12 @@ if (op === 'spawn') {
       assert.equal(mockWake.runtime, 'mockcli');
       assert.equal(defaultSendCalls, beforeMockSendNoopCount, 'mockcli agent wake must route to mockcli, NOT default noop');
 
-      // Archive via mockcli runtime
+      // Rename & archive via mockcli runtime
+      const mockRename = await pbHub.ops.renameSession({ target: 'mockcli-worker', title: 'MockCLI Clean Title' });
+      assert.equal(mockRename.ok, true);
+      assert.equal(mockRename.adapter, 'mockcli');
+      assert.equal(mockRename.title, 'MockCLI Clean Title');
+
       const mockArch = await pbHub.ops.archiveSession({ target: 'mockcli-worker', archived: true });
       assert.equal(mockArch.ok, true);
       assert.equal(mockArch.adapter, 'mockcli');
@@ -2872,9 +2940,10 @@ if (op === 'spawn') {
         .map((line) => JSON.parse(line));
       assert.deepEqual(
         mockCliEntries.map((e) => e.op),
-        ['spawn', 'send', 'archive'],
-        'mockcli script must have received spawn, send, and archive operations in order',
+        ['spawn', 'send', 'rename', 'archive'],
+        'mockcli script must have received spawn, send, rename, and archive operations in order',
       );
+      assert.equal(mockCliEntries[2].title, 'MockCLI Clean Title');
 
       // Unknown explicit runtime returns clean error
       const badRtSpawn = await pbHub.ops.spawnSession({ prompt: 'Should fail', runtime: 'does-not-exist' });
@@ -2981,6 +3050,8 @@ if (op === 'spawn') {
       else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_SEND = savedMockSend;
       if (savedMockArchive === undefined) delete process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE;
       else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_ARCHIVE = savedMockArchive;
+      if (savedMockRename === undefined) delete process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_RENAME;
+      else process.env.PERSONAL_HUB_RUNTIME_MOCKCLI_RENAME = savedMockRename;
     }
     console.log('[test-isolated] Phase B scaling architecture verified (worker->worker, always-waking send, multicast, multi-runtime, notifyUser aliases).');
   }
