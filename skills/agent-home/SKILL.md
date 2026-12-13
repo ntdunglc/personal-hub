@@ -71,19 +71,27 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 
 When `notes.md`, `state.json`, or workspace domain outputs grow beyond trivial
 size, avoid loading or scanning large flat files—or scraping rendered HTML—on
-every turn.
+every turn. Keep a clear separation between per-agent structured state and
+shared Markdown memory:
 
-- **Choose the right queryable format for your growth stage** rather than
-  forcing one rigid schema:
+- **`state.json` & workspace domain data (strictly per-agent)**: Do not force
+  one shared schema. Each agent chooses the queryable format that fits its
+  domain and growth stage:
   - **Lightweight structured companions**: split queryable data into small JSON
     files in the workspace (e.g., `schedule.json`, `catalog.json`, `index.json`)
     alongside rendered outputs so reads stay fast and deterministic.
-  - **Topic-split docs**: graduate a large `notes.md` into focused topic files
-    under `docs/` so only the relevant document is read per task.
   - **Embedded index or database**: for larger catalogs, logs, or search-heavy
-    state in the workspace, use SQLite (with FTS when full-text search helps).
+    workspace state, use SQLite (with FTS when full-text search helps).
   - **Small query helpers**: place concise lookup or filtering helpers under
     `scripts/` so turns fetch only the exact slice needed.
+- **`notes.md` / `docs/` Markdown memory (shared convention)**: Markdown memory
+  is the layer where a common organization convention and a general-purpose
+  memory search/query tool make sense across agents:
+  - Structure `notes.md` with clear headings, dates, and consistent tags or
+    sections so entries stay scannable and searchable.
+  - Graduate growing notes into focused topic files (`docs/<topic>.md`) using
+    the same heading/tag structure so turns or shared search tools retrieve
+    only the relevant topic instead of reading one monolithic file.
 - **Keep `homeDir` lean**: follow Section 3—bulky catalogs, databases, caches,
   and generated deliverables belong in the workspace project directory, with
   only lightweight pointers kept in `state.json`.
