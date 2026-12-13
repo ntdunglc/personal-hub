@@ -88,10 +88,16 @@ shared Markdown memory:
   is the layer where a common organization convention and a general-purpose
   memory search/query tool make sense across agents:
   - Structure `notes.md` with clear headings, dates, and consistent tags or
-    sections so entries stay scannable and searchable.
-  - Graduate growing notes into focused topic files (`docs/<topic>.md`) using
-    the same heading/tag structure so turns or shared search tools retrieve
-    only the relevant topic instead of reading one monolithic file.
+    sections (`tags:` frontmatter or `Tags:` / `#tag` markers) so entries stay
+    scannable and searchable.
+  - Graduate growing notes (for example, once `notes.md` exceeds ~300 lines)
+    into focused topic files (`docs/<topic>.md`) using the same heading/tag
+    structure so turns retrieve only the relevant topic instead of reading one
+    monolithic file.
+  - Query across your own memory, peers' `homeDir`s, or extra Markdown folders
+    using **`hub_memory_search`** (`mode: "search" | "outline" | "stats"`,
+    incremental SQLite FTS5 across both headings and section content — never
+    indexes `state.json`) or the CLI (`personal-hub memory search|outline|stats`).
 - **Keep `homeDir` lean**: follow Section 3—bulky catalogs, databases, caches,
   and generated deliverables belong in the workspace project directory, with
   only lightweight pointers kept in `state.json`.

@@ -72,6 +72,7 @@ export function getApiRouteTable(ops) {
     { method: 'POST', path: '/api/notifications/reply', handler: (d) => ops.replyToNotification(d) },
     { method: 'POST', path: '/api/notifications/rethread', handler: (d) => ops.rethreadNotifications(d) },
     { method: 'POST', path: '/api/events/emit', handler: (d) => ops.emitEvent(d) },
+    { method: 'POST', path: '/api/memory/search', handler: (d) => ops.memorySearch(d) },
   ];
 }
 

@@ -26,6 +26,7 @@ import {
   parseCron,
 } from './cron.mjs';
 import { createStore } from './store.mjs';
+import { createMemoryIndex } from './memory.mjs';
 import { createWatcherManager, parseWatcherArgs, parseWatcherEnv } from './watcher.mjs';
 
 const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
@@ -542,6 +543,14 @@ export function createHub({
     }
     return null;
   }
+
+  // -------------------------------------------------------------------------
+  // Markdown memory FTS5 index (core/memory.mjs — opens lazily on first query)
+  // -------------------------------------------------------------------------
+  const memoryIndex = createMemoryIndex({
+    dataDir: DATA_DIR,
+    getAgents: () => Object.values(state.agents),
+  });
 
   // -------------------------------------------------------------------------
   // Managed output-gated watcher subprocesses (core/watcher.mjs)
@@ -2383,6 +2392,51 @@ export function createHub({
       return { ok: true, updated, missing };
     },
 
+    memorySearch(params = {}) {
+      const mode = String(params.mode || 'search').trim().toLowerCase();
+      const agent = String(params.agent || '').trim();
+      const dirs = params.dirs ?? params.dir ?? [];
+      if (mode === 'search') {
+        return memoryIndex.search(params.query, {
+          agent,
+          dirs,
+          limit: params.limit,
+          full: Boolean(params.full),
+        });
+      }
+      if (mode === 'outline') {
+        return memoryIndex.outline({
+          agent,
+          path: params.path,
+          dirs,
+        });
+      }
+      if (mode === 'stats') {
+        return memoryIndex.stats({
+          agent,
+          dirs,
+          oversizedLines: params.oversizedLines,
+        });
+      }
+      return { ok: false, statusCode: 400, error: `Unknown memory mode "${mode}" (use "search", "outline", or "stats")` };
+    },
+
+    memoryOutline(params = {}) {
+      return memoryIndex.outline({
+        agent: String(params.agent || '').trim(),
+        path: params.path,
+        dirs: params.dirs ?? params.dir ?? [],
+      });
+    },
+
+    memoryStats(params = {}) {
+      return memoryIndex.stats({
+        agent: String(params.agent || '').trim(),
+        dirs: params.dirs ?? params.dir ?? [],
+        oversizedLines: params.oversizedLines,
+      });
+    },
+
     reload() {
       addLog('Graceful reload requested; stopping watchers, checkpointing SQLite WAL, and exiting for supervisor restart');
       store.checkpoint();
@@ -2524,6 +2578,7 @@ export function createHub({
 
   function stop({ flush = true } = {}) {
     try { watcherManager.stopAll(); } catch {}
+    try { memoryIndex.close(); } catch {}
     if (tickTimerRef) {
       clearInterval(tickTimerRef);
       tickTimerRef = null;

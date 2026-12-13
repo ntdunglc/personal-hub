@@ -2,7 +2,7 @@
 // Standalone runtime-agnostic Personal Hub daemon (zero sidecar_sdk dependency).
 // Suitable for Claude Code, Codex, Gemini CLI, OpenCode, or headless/localhost dashboard hosts.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -11,6 +11,8 @@ import { createAdapter } from '../adapters/index.mjs';
 import { isValidTimeZone } from './cron.mjs';
 import { createHttpHandler } from './http.mjs';
 import { createHub } from './hub.mjs';
+import { createMemoryIndex } from './memory.mjs';
+import { readStoreSnapshot } from './store.mjs';
 
 const PKG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 
@@ -29,7 +31,13 @@ function printHelp() {
 
 Usage:
   personal-hub [options]
+  personal-hub memory <search|outline|stats> [options]
   node core/daemon.mjs [options]
+
+Memory CLI Subcommands:
+  personal-hub memory search "<query>" [--agent <name>] [--dir <path>] [--limit N] [--full] [--json]
+  personal-hub memory outline [--agent <name>] [--path <file>] [--dir <path>] [--json]
+  personal-hub memory stats [--agent <name>] [--dir <path>] [--json]
 
 Options:
   --data-dir <path>      Data directory for state.db (SQLite WAL) & hub.sock (default: ~/.personal-hub)
@@ -42,6 +50,7 @@ Options:
 
 Environment variables:
   PERSONAL_HUB_DATA_DIR    Override default data directory (supports leading ~/)
+  PERSONAL_HUB_MEMORY_DIRS Colon-separated extra Markdown directories for memory search
   PERSONAL_HUB_ADAPTER     Default adapter (noop | command | antigravity | auto)
   PERSONAL_HUB_TIMEZONE    Default IANA timezone for cron schedules
   PERSONAL_HUB_HTTP_PORT   Default HTTP dashboard port
@@ -116,6 +125,226 @@ function parseHttpPort(raw) {
   return n;
 }
 
+function expandHome(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+function resolveMemoryDataDir(explicitDir) {
+  if (explicitDir) return expandHome(explicitDir);
+  if (process.env.PERSONAL_HUB_DATA_DIR) return expandHome(process.env.PERSONAL_HUB_DATA_DIR);
+  const standaloneDir = join(homedir(), '.personal-hub');
+  const agyDir = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
+  if (
+    existsSync(join(standaloneDir, 'hub.sock')) ||
+    existsSync(join(standaloneDir, 'state.db')) ||
+    existsSync(join(standaloneDir, 'state.json'))
+  ) {
+    return standaloneDir;
+  }
+  if (
+    existsSync(join(agyDir, 'hub.sock')) ||
+    existsSync(join(agyDir, 'state.db')) ||
+    existsSync(join(agyDir, 'state.json'))
+  ) {
+    return agyDir;
+  }
+  return standaloneDir;
+}
+
+function printMemoryHelp() {
+  process.stdout.write(
+    `personal-hub memory — Incremental SQLite FTS5 Markdown memory query tool
+
+Usage:
+  personal-hub memory search "<query>" [--agent <name>] [--dir <path>] [--data-dir <path>] [--limit N] [--full] [--json]
+  personal-hub memory outline [--agent <name>] [--path <file>] [--dir <path>] [--data-dir <path>] [--json]
+  personal-hub memory stats [--agent <name>] [--dir <path>] [--data-dir <path>] [--json]
+
+Options:
+  --agent <name>         Filter to a specific registered agent's homeDir
+  --dir <path>           Include an extra Markdown directory (repeatable; expands ~/)
+  --path <file>          Filter outline to a matching relative or absolute path
+  --limit <N>            Max search results (default: 10, max: 50)
+  --full                 Include full section body text in search results
+  --data-dir <path>      Personal Hub data directory (default: auto-detected)
+  --json                 Output structured JSON
+  -h, --help             Show this help message and exit
+`
+  );
+}
+
+function runMemoryCli(argv) {
+  if (!argv.length || argv[0] === '-h' || argv[0] === '--help') {
+    printMemoryHelp();
+    process.exit(0);
+  }
+  const sub = String(argv[0] || '').trim().toLowerCase();
+  if (!['search', 'outline', 'stats'].includes(sub)) {
+    process.stderr.write(`Error: Unknown memory subcommand "${argv[0]}". Expected search, outline, or stats.\n`);
+    process.exit(2);
+  }
+
+  const opts = { dirs: [], full: false, json: false, positionals: [] };
+  const requireVal = (val, flag) => {
+    if (!String(val ?? '').trim()) throw new Error(`${flag} requires a non-empty value`);
+    return val;
+  };
+  const takeVal = (i, flag) => {
+    if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return requireVal(argv[i + 1], flag);
+  };
+
+  try {
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === '-h' || a === '--help') {
+        printMemoryHelp();
+        process.exit(0);
+      } else if (a === '--json') {
+        opts.json = true;
+      } else if (a === '--full') {
+        opts.full = true;
+      } else if (a.startsWith('--agent=')) {
+        opts.agent = requireVal(a.slice('--agent='.length), '--agent');
+      } else if (a === '--agent') {
+        opts.agent = takeVal(i++, '--agent');
+      } else if (a.startsWith('--dir=')) {
+        opts.dirs.push(requireVal(a.slice('--dir='.length), '--dir'));
+      } else if (a === '--dir') {
+        opts.dirs.push(takeVal(i++, '--dir'));
+      } else if (a.startsWith('--path=')) {
+        opts.path = requireVal(a.slice('--path='.length), '--path');
+      } else if (a === '--path') {
+        opts.path = takeVal(i++, '--path');
+      } else if (a.startsWith('--data-dir=')) {
+        opts.dataDir = requireVal(a.slice('--data-dir='.length), '--data-dir');
+      } else if (a === '--data-dir') {
+        opts.dataDir = takeVal(i++, '--data-dir');
+      } else if (a.startsWith('--limit=')) {
+        opts.limit = Number(requireVal(a.slice('--limit='.length), '--limit'));
+      } else if (a === '--limit') {
+        opts.limit = Number(takeVal(i++, '--limit'));
+      } else if (a.startsWith('-')) {
+        throw new Error(`Unknown option "${a}". Run "personal-hub memory --help" for usage.`);
+      } else {
+        opts.positionals.push(a);
+      }
+    }
+  } catch (err) {
+    process.stderr.write(`Error: ${err.message}\n`);
+    process.exit(2);
+  }
+
+  const memDataDir = resolveMemoryDataDir(opts.dataDir);
+  let snapshot = null;
+  try {
+    snapshot = readStoreSnapshot(memDataDir);
+  } catch {}
+  const agents = Object.values(snapshot?.agents || {});
+  const mem = createMemoryIndex({ dataDir: memDataDir, getAgents: () => agents });
+
+  let result;
+  try {
+    if (sub === 'search') {
+      const query = opts.positionals.join(' ').trim();
+      if (!query) {
+        process.stderr.write('Error: search requires a non-empty <query>. Run "personal-hub memory --help".\n');
+        process.exit(2);
+      }
+      result = mem.search(query, {
+        agent: opts.agent || '',
+        dirs: opts.dirs,
+        limit: opts.limit,
+        full: opts.full,
+      });
+    } else if (sub === 'outline') {
+      result = mem.outline({
+        agent: opts.agent || '',
+        path: opts.path || opts.positionals[0] || '',
+        dirs: opts.dirs,
+      });
+    } else {
+      result = mem.stats({
+        agent: opts.agent || '',
+        dirs: opts.dirs,
+      });
+    }
+  } finally {
+    mem.close();
+  }
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    process.exit(result.ok === false ? 1 : 0);
+  }
+
+  if (result.ok === false) {
+    process.stderr.write(`Error: ${result.error}\n`);
+    process.exit(1);
+  }
+
+  if (sub === 'search') {
+    if (!result.results.length) {
+      process.stdout.write(`No matches for "${result.query}" (${result.sync.scopedFiles} file(s) checked).\n`);
+      process.exit(0);
+    }
+    process.stdout.write(
+      `Found ${result.total} match(es) for "${result.query}" (showing ${result.count}${result.fallbackOr ? ', OR fallback' : ''}):\n\n`
+    );
+    for (const r of result.results) {
+      const owner = r.agent ? `@${r.agent}:` : '';
+      process.stdout.write(`- ${owner}${r.relPath}:${r.startLine}-${r.endLine}  [${r.headingPath}] (score ${r.score})\n`);
+      if (r.tags.length) process.stdout.write(`  tags: ${r.tags.join(', ')}\n`);
+      if (opts.full && r.body !== undefined) {
+        process.stdout.write(`  ${r.body.replace(/\n/g, '\n  ')}\n`);
+      } else if (r.snippet) {
+        process.stdout.write(`  ${r.snippet}\n`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (sub === 'outline') {
+    if (!result.files.length) {
+      process.stdout.write('No matching Markdown memory files found.\n');
+      process.exit(0);
+    }
+    for (const f of result.files) {
+      const owner = f.agent ? `@${f.agent}:` : '';
+      process.stdout.write(`${owner}${f.relPath} (${f.lineCount} lines, ${f.size} B)\n`);
+      for (const s of f.sections) {
+        const indent = '  '.repeat(Math.max(1, s.level || 1));
+        process.stdout.write(`${indent}${s.heading} (L${s.startLine}-${s.endLine}, ${s.bytes} B)\n`);
+      }
+    }
+    process.exit(0);
+  }
+
+  process.stdout.write(
+    `Memory stats: ${result.totalFiles} file(s), ${result.totalSections} section(s), ${result.totalLines} lines, ${result.totalBytes} B\n`
+  );
+  for (const a of result.byAgent) {
+    process.stdout.write(`  - ${a.label}: ${a.files} file(s), ${a.sections} section(s), ${a.lines} lines\n`);
+  }
+  if (result.advisories.length) {
+    process.stdout.write('\nAdvisories:\n');
+    for (const adv of result.advisories) {
+      const owner = adv.agent ? `@${adv.agent}:` : '';
+      process.stdout.write(`  - ${owner}${adv.relPath}: ${adv.recommendation}\n`);
+    }
+  }
+  process.exit(0);
+}
+
+if (process.argv[2] === 'memory') {
+  runMemoryCli(process.argv.slice(3));
+}
+
 let args;
 try {
   args = parseArgs(process.argv.slice(2));
@@ -131,13 +360,6 @@ if (args.help) {
 if (args.version) {
   process.stdout.write(`personal-hub v${readPackageVersion()}\n`);
   process.exit(0);
-}
-
-function expandHome(rawPath) {
-  const trimmed = String(rawPath || '').trim();
-  if (trimmed === '~') return homedir();
-  if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2));
-  return trimmed;
 }
 
 const dataDir = expandHome(args.dataDir || process.env.PERSONAL_HUB_DATA_DIR || join(homedir(), '.personal-hub'));

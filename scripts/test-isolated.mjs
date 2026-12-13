@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_CRON_MJS = join(ROOT, 'core', 'cron.mjs');
 const CORE_STORE_MJS = join(ROOT, 'core', 'store.mjs');
+const CORE_MEMORY_MJS = join(ROOT, 'core', 'memory.mjs');
 const CORE_WATCHER_MJS = join(ROOT, 'core', 'watcher.mjs');
 const CORE_HUB_MJS = join(ROOT, 'core', 'hub.mjs');
 const CORE_HTTP_MJS = join(ROOT, 'core', 'http.mjs');
@@ -38,6 +39,7 @@ const CLI_INTEROP_MJS = join(ROOT, 'scripts', 'test-cli-interop.mjs');
 const ALL_JS_FILES = [
   CORE_CRON_MJS,
   CORE_STORE_MJS,
+  CORE_MEMORY_MJS,
   CORE_WATCHER_MJS,
   CORE_HUB_MJS,
   CORE_HTTP_MJS,
@@ -277,7 +279,7 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 15, 'Expected 15 MCP tools');
+  assert.equal(tools.length, 16, 'Expected 16 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
@@ -295,8 +297,10 @@ try {
   const renameSchema = tools.find((t) => t.name === 'hub_rename_session')?.inputSchema;
   assert.ok(renameSchema?.properties?.target && renameSchema?.properties?.title && renameSchema?.properties?.sessionId, 'hub_rename_session schema must exist');
   const emitSchema = tools.find((t) => t.name === 'hub_emit_event')?.inputSchema;
+  const memSchema = tools.find((t) => t.name === 'hub_memory_search')?.inputSchema;
+  assert.ok(memSchema?.properties?.mode && memSchema?.properties?.query && memSchema?.properties?.dirs, 'hub_memory_search schema must exist');
 
-  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 15 tools
+  // Strict JSON Schema checks (properties: {} on object schemas) & standard MCP tool annotations on all 16 tools
   assert.deepEqual(regSchema?.properties?.metadata?.properties, {}, 'hub_register_agent.metadata must declare properties: {}');
   assert.deepEqual(spawnSchema?.properties?.registerAs?.anyOf?.[0]?.properties, {}, 'hub_spawn_session.registerAs.anyOf[0] must declare properties: {}');
   assert.deepEqual(emitSchema?.properties?.payload?.properties, {}, 'hub_emit_event.payload must declare properties: {}');
@@ -306,7 +310,7 @@ try {
     assert.equal(typeof t.annotations?.idempotentHint, 'boolean', `${t.name} must define annotations.idempotentHint`);
     assert.equal(t.annotations?.openWorldHint, false, `${t.name} must define annotations.openWorldHint=false`);
   }
-  for (const roName of ['hub_status', 'hub_discover_agents', 'hub_schedule_list', 'hub_inbox']) {
+  for (const roName of ['hub_status', 'hub_discover_agents', 'hub_schedule_list', 'hub_inbox', 'hub_memory_search']) {
     assert.equal(tools.find((t) => t.name === roName)?.annotations?.readOnlyHint, true, `${roName} must be readOnlyHint=true`);
   }
   assert.equal(tools.find((t) => t.name === 'hub_unregister_agent')?.annotations?.destructiveHint, true);
@@ -1162,6 +1166,7 @@ try {
       assert.ok(uiHtml.includes('id="runtime-names-datalist"'), 'Register modal must expose runtime-names-datalist');
       assert.ok(uiHtml.includes('<code>hub_archive_session</code>'), 'Store card must list hub_archive_session');
       assert.ok(uiHtml.includes('<code>hub_rename_session</code>'), 'Store card must list hub_rename_session');
+      assert.ok(uiHtml.includes('<code>hub_memory_search</code>'), 'Store card must list hub_memory_search');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event']) {
         assert.ok(
@@ -2766,7 +2771,7 @@ if (op === 'spawn') {
       scaleHub.stop({ flush: false });
     }
 
-    // README.md MCP tools table must document all 15 MCP tools
+    // README.md MCP tools table must document all 16 MCP tools
     const readmeText = readFileSync(join(ROOT, 'README.md'), 'utf8');
     for (const toolName of [
       'hub_status',
@@ -2784,6 +2789,7 @@ if (op === 'spawn') {
       'hub_schedule_list',
       'hub_schedule_manage',
       'hub_inbox',
+      'hub_memory_search',
     ]) {
       assert.ok(readmeText.includes(`\`${toolName}\``), `README.md must list MCP tool ${toolName}`);
     }
@@ -3695,6 +3701,232 @@ if (op === 'spawn') {
       else process.env.PERSONAL_HUB_WATCHER_BACKOFF_MAX_MS = prevMax;
       if (prevGrace === undefined) delete process.env.PERSONAL_HUB_WATCHER_KILL_GRACE_MS;
       else process.env.PERSONAL_HUB_WATCHER_KILL_GRACE_MS = prevGrace;
+    }
+  }
+
+  // Markdown memory FTS5 indexer, CLI (`personal-hub memory`), and MCP (`hub_memory_search`)
+  {
+    const { parseMarkdownSections, buildSafeFtsQuery } = await import(pathToFileURL(CORE_MEMORY_MJS).href);
+    const parsedSample = parseMarkdownSections([
+      '---',
+      'title: Sample Guide',
+      'tags: [ops, networking]',
+      '---',
+      'Introductory overview before first heading.',
+      '',
+      '# Setup',
+      'Run the service.',
+      '```bash',
+      '# Not a heading inside fenced code',
+      'echo ok',
+      '```',
+      '## Networking',
+      'Connect via hub.sock on path a/b-c with C++ client.',
+    ].join('\n'));
+    assert.equal(parsedSample.sections.length, 3, 'Must capture intro + 2 headings while ignoring fenced code # comments');
+    assert.equal(parsedSample.sections[0].level, 0);
+    assert.equal(parsedSample.sections[0].heading, 'Sample Guide');
+    assert.equal(parsedSample.sections[1].headingPath, 'Setup');
+    assert.equal(parsedSample.sections[2].headingPath, 'Setup > Networking');
+    assert.ok(parsedSample.sections[2].tags.includes('ops') && parsedSample.sections[2].tags.includes('networking'));
+    assert.ok(buildSafeFtsQuery('C++ hub.sock a/b-c http://localhost:3777')?.andQuery);
+    assert.equal(buildSafeFtsQuery('--- ??? !!!'), null);
+
+    const memDataDir = join(tmpDir, 'memory-fts-e2e');
+    const alphaHome = join(memDataDir, 'agents', 'alpha-lead');
+    const betaHome = join(memDataDir, 'agents', 'beta-lead');
+    const extraWiki = join(tmpDir, 'extra-wiki');
+    mkdirSync(join(alphaHome, 'docs'), { recursive: true });
+    mkdirSync(betaHome, { recursive: true });
+    mkdirSync(join(extraWiki, 'guides'), { recursive: true });
+
+    writeFileSync(
+      join(alphaHome, 'notes.md'),
+      [
+        '---',
+        'tags: [architecture, ipc]',
+        '---',
+        'Alpha lead running notes.',
+        '',
+        '# Transport',
+        'Uses Unix domain sockets at hub.sock for local IPC.',
+        '',
+        '## C++ Interop',
+        'Bridge path a/b-c connects C++ clients to http://localhost:3777 cleanly.',
+      ].join('\n')
+    );
+    writeFileSync(
+      join(alphaHome, 'docs', 'deploy.md'),
+      [
+        '# Deployment Checklist',
+        '## Zero-Downtime Reload',
+        'Checkpoint WAL before restarting supervised workers. #release',
+      ].join('\n')
+    );
+    // state.json must NEVER be indexed by memory search
+    writeFileSync(
+      join(alphaHome, 'state.json'),
+      JSON.stringify({ secretTokenMarker: 'NEVER_INDEX_STATE_JSON_TOKEN_991' })
+    );
+    // Oversized notes.md (> 300 lines) for beta-lead to verify stats advisory
+    const bigLines = ['# Beta Notes', '## Telemetry', 'Configured metric collectors for cluster latency.'];
+    for (let i = 0; i < 310; i++) bigLines.push(`Log entry ${i}: routine verification note.`);
+    writeFileSync(join(betaHome, 'notes.md'), bigLines.join('\n') + '\n');
+    writeFileSync(
+      join(extraWiki, 'guides', 'handbook.md'),
+      '# Shared Handbook\n## Escalation Policy\nRoute outbound publications through the coordinator.\n'
+    );
+
+    const memHub = createHub({ dataDir: memDataDir, adapter: createNoopAdapter() });
+    let memMcp = null;
+    try {
+      memHub.ops.registerAgent({
+        name: 'alpha-lead',
+        conversationId: randomUUID(),
+        agentType: 'lead',
+        homeDir: alphaHome,
+        status: 'online',
+      });
+      memHub.ops.registerAgent({
+        name: 'beta-lead',
+        conversationId: randomUUID(),
+        agentType: 'lead',
+        homeDir: betaHome,
+        status: 'online',
+      });
+
+      // 1. Search across headings + body content + Porter stemming
+      const sHeadingBody = memHub.ops.memorySearch({ query: 'checkpointing restart' });
+      assert.equal(sHeadingBody.ok, true);
+      assert.ok(sHeadingBody.count >= 1, 'Porter stemming ("checkpointing" -> "Checkpoint", "restart" -> "restarting") must match');
+      assert.equal(sHeadingBody.results[0].agent, 'alpha-lead');
+      assert.equal(sHeadingBody.results[0].relPath, 'docs/deploy.md');
+      assert.equal(sHeadingBody.results[0].headingPath, 'Deployment Checklist > Zero-Downtime Reload');
+
+      // 2. Punctuation-safe queries must never throw FTS syntax errors
+      for (const tricky of ['hub.sock', 'C++', 'a/b-c', 'http://localhost:3777', '"unclosed quote', 'NOT OR AND']) {
+        const res = memHub.ops.memorySearch({ query: tricky });
+        assert.equal(res.ok, true, `Tricky FTS query "${tricky}" must succeed without syntax error`);
+      }
+      assert.ok(memHub.ops.memorySearch({ query: 'hub.sock' }).count >= 1, 'hub.sock must match');
+      assert.ok(memHub.ops.memorySearch({ query: 'a/b-c' }).count >= 1, 'a/b-c must match');
+
+      // 3. state.json must never be indexed
+      const stateHit = memHub.ops.memorySearch({ query: 'NEVER_INDEX_STATE_JSON_TOKEN_991' });
+      assert.equal(stateHit.ok, true);
+      assert.equal(stateHit.count, 0, 'state.json must never be indexed by memory search');
+
+      // 4. Agent filter isolates results
+      const betaOnly = memHub.ops.memorySearch({ query: 'collector', agent: 'beta-lead' });
+      assert.equal(betaOnly.ok, true);
+      assert.equal(betaOnly.count, 1);
+      assert.equal(betaOnly.results[0].agent, 'beta-lead');
+      const alphaMiss = memHub.ops.memorySearch({ query: 'collector', agent: 'alpha-lead' });
+      assert.equal(alphaMiss.count, 0, 'agent filter must exclude other agents');
+
+      // 5. Extra directory search
+      const extraHit = memHub.ops.memorySearch({ query: 'escalation coordinator', dirs: [extraWiki], full: true });
+      assert.equal(extraHit.ok, true);
+      assert.equal(extraHit.count, 1);
+      assert.equal(extraHit.results[0].relPath, 'guides/handbook.md');
+      assert.ok(extraHit.results[0].body.includes('Route outbound publications'), 'full: true must include section body');
+
+      // 6. Incremental mtime re-index: unchanged -> edit -> delete
+      const unchangedRun = memHub.ops.memorySearch({ query: 'hub.sock' });
+      assert.equal(unchangedRun.sync.added, 0);
+      assert.equal(unchangedRun.sync.updated, 0);
+      assert.ok(unchangedRun.sync.unchanged >= 3, 'Unchanged files must not be re-indexed');
+
+      const dynDoc = join(alphaHome, 'docs', 'dynamic.md');
+      writeFileSync(dynDoc, '# Dynamic Topic\nInitial phrase alpha_marker_one.\n');
+      const dynHit1 = memHub.ops.memorySearch({ query: 'alpha_marker_one' });
+      assert.equal(dynHit1.count, 1);
+      assert.equal(dynHit1.sync.added, 1);
+
+      // Edit file (change size & mtime)
+      await new Promise((r) => setTimeout(r, 25));
+      writeFileSync(dynDoc, '# Dynamic Topic\nUpdated phrase alpha_marker_two with extra details.\n');
+      assert.equal(memHub.ops.memorySearch({ query: 'alpha_marker_one' }).count, 0, 'Old content must be removed on update');
+      const dynHit2 = memHub.ops.memorySearch({ query: 'alpha_marker_two' });
+      assert.equal(dynHit2.count, 1);
+
+      // Delete file -> removed from index immediately
+      rmSync(dynDoc);
+      assert.equal(memHub.ops.memorySearch({ query: 'alpha_marker_two' }).count, 0, 'Deleted file must be pruned from FTS index');
+
+      // 7. Outline & stats (including oversized notes.md advisory)
+      const outlineRes = memHub.ops.memorySearch({ mode: 'outline', agent: 'alpha-lead', path: 'docs/deploy.md' });
+      assert.equal(outlineRes.ok, true);
+      assert.equal(outlineRes.fileCount, 1);
+      assert.equal(outlineRes.files[0].sections.length, 2);
+
+      const statsRes = memHub.ops.memorySearch({ mode: 'stats' });
+      assert.equal(statsRes.ok, true);
+      assert.ok(statsRes.totalFiles >= 3);
+      assert.ok(
+        statsRes.advisories.some((a) => a.agent === 'beta-lead' && a.relPath === 'notes.md' && a.lineCount > 300),
+        'stats must flag notes.md > 300 lines with an advisory'
+      );
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(join(memDataDir, 'memory-index.db')).mode & 0o777, 0o600, 'memory-index.db must be 0600');
+      }
+
+      // 8. CLI (`node core/daemon.mjs memory search|outline|stats --json`)
+      const cliSearch = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [DAEMON_MJS, 'memory', 'search', 'escalation', '--data-dir', memDataDir, '--dir', extraWiki, '--json'],
+          { encoding: 'utf8' }
+        )
+      );
+      assert.equal(cliSearch.ok, true);
+      assert.equal(cliSearch.count, 1);
+
+      const cliOutline = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [DAEMON_MJS, 'memory', 'outline', '--data-dir', memDataDir, '--agent', 'alpha-lead', '--json'],
+          { encoding: 'utf8' }
+        )
+      );
+      assert.equal(cliOutline.ok, true);
+      assert.equal(cliOutline.fileCount, 2);
+
+      const cliStats = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [DAEMON_MJS, 'memory', 'stats', '--data-dir', memDataDir, '--json'],
+          { encoding: 'utf8' }
+        )
+      );
+      assert.equal(cliStats.ok, true);
+      assert.ok(cliStats.advisories.length >= 1);
+
+      // 9. Live MCP tool (`hub_memory_search`) online over hub.sock AND offline fallback
+      await memHub.startIpcServer();
+      memMcp = createMcpClient({}, memDataDir, MCP_MJS);
+      await memMcp.request('initialize', { protocolVersion: '2024-11-05' });
+      const mcpOnlineRes = await memMcp.callTool('hub_memory_search', {
+        query: 'Zero-Downtime Reload',
+        agent: 'alpha-lead',
+      });
+      assert.equal(mcpOnlineRes.data.ok, true);
+      assert.equal(mcpOnlineRes.data.count, 1);
+      assert.equal(mcpOnlineRes.data.results[0].relPath, 'docs/deploy.md');
+
+      // Stop daemon -> offlineFallback must still serve hub_memory_search cleanly
+      memHub.stop({ flush: true });
+      const mcpOfflineRes = await memMcp.callTool('hub_memory_search', {
+        mode: 'stats',
+      });
+      assert.equal(mcpOfflineRes.data.ok, true);
+      assert.equal(mcpOfflineRes.data.running, false);
+      assert.ok(mcpOfflineRes.data.advisories.length >= 1);
+
+      console.log('[test-isolated] Markdown memory FTS5 indexer, CLI (search/outline/stats), and hub_memory_search MCP (online + offline) verified.');
+    } finally {
+      if (memMcp) await memMcp.close().catch(() => {});
+      try { memHub.stop({ flush: false }); } catch {}
     }
   }
 

@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { matchTopic } from '../core/cron.mjs';
+import { createMemoryIndex } from '../core/memory.mjs';
 import { readStoreSnapshot } from '../core/store.mjs';
 
 const PKG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
@@ -443,6 +444,34 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_memory_search',
+    description:
+      'Search, outline, or inspect Markdown memory across registered agents\' homeDirs (notes.md, docs/**/*.md, mandate.md, rules.md, handoff.md — never state.json) plus optional extra directories via incremental SQLite FTS5 full-text search across both headings and section content.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['search', 'outline', 'stats'],
+          description: 'Operation mode: "search" (default, ranked FTS5 across headings + body), "outline" (compact heading tree with line ranges), or "stats" (file/section/line counts and oversized notes.md advisories).',
+        },
+        query: { type: 'string', description: 'Search query (required for mode="search"; punctuation-safe with Porter stemming).' },
+        agent: { type: 'string', description: 'Optional registered agent slug to restrict search/outline/stats to that agent\'s homeDir.' },
+        path: { type: 'string', description: 'Optional relative or absolute file path filter (for mode="outline").' },
+        dirs: {
+          description: 'Optional extra Markdown directories to include alongside agent homeDirs (array of paths or delimiter-separated string; expands leading ~/).',
+          anyOf: [
+            { type: 'array', items: { type: 'string' }, description: 'List of directory paths.' },
+            { type: 'string', description: 'Single directory path or delimiter-separated list.' },
+          ],
+        },
+        limit: { type: 'number', description: 'Maximum search results to return (default: 10, max: 50).' },
+        full: { type: 'boolean', description: 'Include full section body text in search results instead of snippets only (default: false).' },
+      },
+    },
+  },
 ];
 
 const TOOL_TO_OP = {
@@ -461,6 +490,7 @@ const TOOL_TO_OP = {
   hub_schedule_list: 'listSchedules',
   hub_schedule_manage: 'manageSchedule',
   hub_inbox: 'inbox',
+  hub_memory_search: 'memorySearch',
 };
 
 function resolveIpcTimeoutMs() {
@@ -717,6 +747,39 @@ function offlineFallback(toolName, args = {}) {
       });
     }
     return { ok: true, running: false, hint, total: items.length, items: items.slice(0, limit) };
+  }
+  if (toolName === 'hub_memory_search') {
+    const mode = String(args.mode || 'search').trim().toLowerCase();
+    const agents = Object.values(snapshot?.agents || {});
+    const mem = createMemoryIndex({ dataDir: DATA_DIR, getAgents: () => agents });
+    try {
+      let res;
+      if (mode === 'search') {
+        res = mem.search(args.query, {
+          agent: String(args.agent || '').trim(),
+          dirs: args.dirs ?? args.dir ?? [],
+          limit: args.limit,
+          full: Boolean(args.full),
+        });
+      } else if (mode === 'outline') {
+        res = mem.outline({
+          agent: String(args.agent || '').trim(),
+          path: args.path,
+          dirs: args.dirs ?? args.dir ?? [],
+        });
+      } else if (mode === 'stats') {
+        res = mem.stats({
+          agent: String(args.agent || '').trim(),
+          dirs: args.dirs ?? args.dir ?? [],
+          oversizedLines: args.oversizedLines,
+        });
+      } else {
+        res = { ok: false, error: `Unknown memory mode "${mode}" (use "search", "outline", or "stats")` };
+      }
+      return { ...res, running: false };
+    } finally {
+      mem.close();
+    }
   }
   return { ok: false, running: false, error: hint };
 }

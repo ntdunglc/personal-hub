@@ -55,6 +55,7 @@ Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_
   - For structured multi-item approvals or questions, pass `replyTo` (agent name or `sessionId` to wake when replied to; defaults to `from` when resolvable) and `items` (`[{ id, title, body, suggestions }]`, up to **3 suggestions per item**). The user can toggle suggestions, enter custom replies per item, add an optional note, and send a **single-click batch Markdown reply** back to your session.
 - Call `hub_emit_event` with a dot-separated `topic` (e.g. `calendar.alert`, `ci.failed`) to broadcast to all subscribed agents, trigger matching event schedules, and optionally alert the user.
 - Call `hub_inbox` to read recent notifications, messages, and activity records.
+- Call `hub_memory_search` (or run `personal-hub memory search|outline|stats`) to run incremental SQLite FTS5 full-text search across headings and section content in registered agents' Markdown memory (`notes.md`, `docs/**/*.md`, `mandate.md`, `rules.md`, `handoff.md` — never `state.json`) plus optional extra `dirs` (`PERSONAL_HUB_MEMORY_DIRS`). Supports `mode: "search"` (ranked snippets or `full: true`), `mode: "outline"` (heading tree with line ranges), and `mode: "stats"` (file/section/line counts and oversized `notes.md` advisories).
 
 ## Bundled Skills
 

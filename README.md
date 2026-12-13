@@ -9,6 +9,7 @@ personal-hub/
 ├── core/                      # 100% runtime-agnostic Hub engine, SQLite store, cron parser, HTTP UI/API, daemon
 │   ├── hub.mjs                # createHub() engine, registry, scheduler, IPC, ops.spawnSession
 │   ├── store.mjs              # Zero-dependency node:sqlite (WAL) persistence & legacy state.json migration
+│   ├── memory.mjs             # Incremental node:sqlite FTS5 Markdown memory indexer & search (headings + content)
 │   ├── cron.mjs               # Zero-dependency 5-field cron & wildcard topic matcher
 │   ├── watcher.mjs            # Managed output-gated watcher subprocess supervisor (NDJSON stdout, backoff, pgid teardown)
 │   ├── http.mjs               # Shared REST API route table & UI loader (for daemon & host wrappers)
@@ -22,7 +23,7 @@ personal-hub/
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
-│   └── server.mjs             # Zero-dependency 15-tool stdio JSON-RPC 2.0 MCP server
+│   └── server.mjs             # Zero-dependency 16-tool stdio JSON-RPC 2.0 MCP server
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
@@ -54,6 +55,7 @@ personal-hub/
 - **Per-Agent Multi-Runtime Adapter Routing**: One Personal Hub daemon can host agents across multiple runtimes simultaneously (`noop`, `antigravity`, `command`, plus any named `PERSONAL_HUB_RUNTIME_<NAME>_*` CLI runtimes such as `claude`, `codex`, or `pi`), routing spawns, wakes, schedules, metadata lookups, and archiving automatically by `agent.runtime` (exposed via `hub_status` `availableRuntimes`).
 - **Linked Handoff Chain & Atomic Cutover (`hub_handoff_agent`)**: Tracks `generation`, `previousConversationId`, and `handoffHistory` across 3-phase confirmed session rotations (`kind: "handoff"`), atomically migrates schedules, and supports historical stretch queries (`kind: "query"`).
 - **Peer Learning & External Communications Gate**: Peers in any role share discoveries directly via `hub_send_to_agent` or `learning.*` events, while task completions report cleanly upward and all outbound/external write actions route through `chief-of-staff` for approval.
+- **Incremental Markdown Memory Search (`core/memory.mjs`, SQLite FTS5)**: Full-text search (`porter unicode61` + BM25 heading-boosted ranking + excerpts) across headings and section content in registered agents' Markdown memory (`notes.md`, `docs/**/*.md`, `mandate.md`, `rules.md`, `handoff.md` — keeping `state.json` strictly per-agent and excluded) plus optional extra directories (`--dir` / `dirs` / `PERSONAL_HUB_MEMORY_DIRS`). Exposed via `hub_memory_search` (`search` / `outline` / `stats`) and `personal-hub memory` CLI, backed by incremental `(absPath, mtimeMs, size)` syncing in `<DATA_DIR>/memory-index.db` (`0600`).
 - **Primary Threaded Inbox & Logs Split (`ui/`)**: Inbox is the default communication view grouping human↔agent and agent↔agent conversations into Gmail-style chronological threads (`threadId` / `inReplyTo` + fallback participant/subject grouping), with XSS-safe Markdown rendering, multi-item decision cards (up to 3 suggestions + custom typed reply per item + single-click batch reply via `POST /api/notifications/reply`), inline thread quick-reply, and a dedicated **Logs & Events** tab for operational events, schedule runs, spawns, and daemon logs.
 
 ## MCP Tools (`personal_hub_mcp`)
@@ -75,6 +77,7 @@ personal-hub/
 | `hub_schedule_list` | List all schedules and watchers with next run time, live runtime status, and status |
 | `hub_schedule_manage` | `enable`/`resume`, `disable`/`pause`, `run_now`/`restart`, or `delete` a schedule or watcher |
 | `hub_inbox` | Read recent notifications, events, spawns, and agent messages |
+| `hub_memory_search` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5) |
 
 ## Usage
 
@@ -93,6 +96,11 @@ node mcp/server.mjs --help
 # Optional standalone migration CLI (legacy state.json -> state.db with --dry-run / --force / --keep-json):
 npm run migrate:sqlite -- --data-dir ~/.personal-hub --dry-run
 npm run migrate:sqlite -- --data-dir ~/.personal-hub
+
+# Markdown memory query & outline CLI (incremental SQLite FTS5 across agent homeDirs & extra dirs):
+node core/daemon.mjs memory search "socket configuration" --limit 5
+node core/daemon.mjs memory outline --agent my-agent
+node core/daemon.mjs memory stats --dir ~/notes --json
 ```
 
 > **Security note**: The HTTP dashboard binds to `127.0.0.1` by default and enforces localhost-only `Host`, same-origin `Origin`/`Referer`, and `Content-Type: application/json` checks on mutating requests.
@@ -250,11 +258,11 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 15 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 16 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
-Run the zero-dependency isolated test suite (verifies all 21 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/watcher.mjs` managed output-gated watcher subprocesses, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
+Run the zero-dependency isolated test suite (verifies all 22 JS/MJS files, `core/store.mjs` SQLite WAL persistence & `scripts/migrate-json-to-sqlite.mjs` CLI migration, `core/memory.mjs` FTS5 Markdown memory search/outline/stats & CLI, `core/watcher.mjs` managed output-gated watcher subprocesses, `core/daemon.mjs` localhost HTTP dashboard & CSRF hardening, `noop`/`command` adapters, JSON/JSONL session-ID extraction, `plugins/antigravity/sidecars/hub/main.mjs` directly and via symlink with `/preload.js` injection, `hub_spawn_session`, `hub_archive_session`, `hub_rename_session`, `sessionId`/`conversationId` aliases, `hub_handoff_agent`, missed-once `catchUp` + wake-retry, quota snapshot & refresh, duplicate daemon protection, `offlineFallback`, and host-agnostic portability across `skills/` and `ui/`):
 
 ```bash
 npm test
