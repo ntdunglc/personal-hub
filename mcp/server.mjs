@@ -181,6 +181,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Optional human-readable title for the spawned session.' },
         model: { type: 'string', description: 'Optional model identifier (defaults to active adapter default when omitted).' },
         profile: { type: 'string', description: 'Optional runtime profile name.' },
+        projectId: { type: 'string', description: 'Optional host workspace/project ID (defaults to registerAs.projectId or ANTIGRAVITY_PROJECT_ID when omitted).' },
         runtime: { type: 'string', description: 'Optional runtime adapter slug override (defaults to daemon default adapter; see hub_status availableRuntimes).' },
         from: { type: 'string', description: 'Calling agent name for audit logs (default: "personal-hub").' },
         registerAs: {
@@ -924,6 +925,15 @@ async function handleRequest(msg) {
           callArgs.conversationId = envSessionId;
         }
         if (!String(callArgs.projectId || '').trim() && envProjectId) {
+          callArgs.projectId = envProjectId;
+        }
+      } else if (toolName === 'hub_spawn_session') {
+        const allowAgyEnv = process.env.PERSONAL_HUB_HOST === 'antigravity' || !IS_ISOLATED_NON_AGY_DIR;
+        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_PROJECT_ID : '');
+        const regProjectId = typeof callArgs.registerAs === 'object' && callArgs.registerAs && !Array.isArray(callArgs.registerAs)
+          ? String(callArgs.registerAs.projectId || '').trim()
+          : '';
+        if (callArgs.projectId === undefined && !regProjectId && envProjectId) {
           callArgs.projectId = envProjectId;
         }
       }

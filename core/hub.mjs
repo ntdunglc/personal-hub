@@ -1761,6 +1761,7 @@ export function createHub({
             result = await rt.adapter.spawnSession(body, {
               model: sched.model || '',
               title: sched.title || sched.name,
+              ...(target?.projectId ? { projectId: target.projectId } : {}),
             });
             if (result && typeof result === 'object' && !result.adapter) {
               result = { adapter: rt.adapter.name, ...result };
@@ -2335,16 +2336,38 @@ export function createHub({
       const model = String(params.model || '').trim();
       const profile = String(params.profile || '').trim();
       const from = String(params.from || 'personal-hub').trim();
-      const regRuntime = typeof params.registerAs === 'object' && params.registerAs && !Array.isArray(params.registerAs)
-        ? (params.registerAs.runtime ?? params.registerAs.adapter)
-        : undefined;
+      const regObj = typeof params.registerAs === 'object' && params.registerAs && !Array.isArray(params.registerAs)
+        ? params.registerAs
+        : null;
+      const regRuntime = regObj ? (regObj.runtime ?? regObj.adapter) : undefined;
       const explicitRuntime = params.runtime ?? params.adapter ?? regRuntime;
       const rt = resolveRuntimeAdapter(explicitRuntime);
       if (!rt.ok) return { ok: false, statusCode: rt.statusCode || 400, error: rt.error };
       const chosenAdapter = rt.adapter;
 
-      const res = await chosenAdapter.spawnSession(prompt, { model, title, profile });
+      const explicitProjectId = params.projectId !== undefined ? String(params.projectId).trim() : undefined;
+      const regProjectId = regObj ? String(regObj.projectId || '').trim() : '';
+      const regWorkspace = regObj ? String(regObj.workspace || '').trim() : '';
+      let projectId = explicitProjectId !== undefined ? explicitProjectId : regProjectId;
+      if (!projectId && explicitProjectId === undefined && regWorkspace) {
+        projectId = inferProjectIdForWorkspace(regWorkspace);
+      }
+      if (!projectId && explicitProjectId === undefined && from && from !== 'personal-hub') {
+        const caller = resolveAgentTarget(from);
+        if (caller && !caller.unregistered && caller.projectId) {
+          projectId = String(caller.projectId).trim();
+        }
+      }
+
+      const spawnOpts = { model, title, profile };
+      if (explicitProjectId !== undefined) {
+        spawnOpts.projectId = explicitProjectId;
+      } else if (projectId) {
+        spawnOpts.projectId = projectId;
+      }
+      const res = await chosenAdapter.spawnSession(prompt, spawnOpts);
       const sessionId = res.sessionId || res.conversationId || null;
+      const effectiveProjectId = projectId || String(res.projectId || '').trim();
 
       let registeredAgent = null;
       let registrationError = null;
@@ -2370,6 +2393,7 @@ export function createHub({
           } else {
             const regRes = ops.registerAgent({
               ...regSpec,
+              ...(effectiveProjectId && regSpec.projectId === undefined ? { projectId: effectiveProjectId } : {}),
               ...(explicitRuntime !== undefined && String(explicitRuntime).trim() !== '' && regSpec.runtime === undefined && regSpec.adapter === undefined
                 ? { runtime: chosenAdapter.name }
                 : {}),
@@ -2400,6 +2424,8 @@ export function createHub({
           runtime: chosenAdapter.name,
           sessionId,
           model,
+          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+          ...(res.transport ? { transport: res.transport } : {}),
           ...(registeredAgent ? { registeredAgent: registeredAgent.name } : {}),
           ...(registrationError ? { registrationError } : {}),
         },
@@ -2417,6 +2443,8 @@ export function createHub({
         ok: Boolean(res.ok),
         sessionId,
         conversationId: sessionId,
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+        ...(res.transport ? { transport: res.transport } : {}),
         adapter: chosenAdapter.name,
         runtime: chosenAdapter.name,
         registeredAgent,

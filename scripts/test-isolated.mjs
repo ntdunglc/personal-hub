@@ -938,6 +938,8 @@ try {
     const decoyId = randomUUID();
     const realNewId = randomUUID();
     const agyJsonAdapter = createAntigravityAdapter({
+      lsAddress: '',
+      csrfToken: '',
       execFn: async () => ({
         ok: true,
         stdout: JSON.stringify({
@@ -958,6 +960,8 @@ try {
 
     const realFallbackId = randomUUID();
     const agyRegexFallbackAdapter = createAntigravityAdapter({
+      lsAddress: '',
+      csrfToken: '',
       execFn: async () => ({
         ok: true,
         stdout: `INFO spawned\n"prompt": "reporting to (${decoyId})"\n"conversationId": "${realFallbackId}"\n[truncated`,
@@ -969,6 +973,8 @@ try {
 
     const bareUuidId = randomUUID();
     const agyBareAdapter = createAntigravityAdapter({
+      lsAddress: '',
+      csrfToken: '',
       execFn: async () => ({ ok: true, stdout: `${bareUuidId}\n`, stderr: '' }),
     });
     const resBare = await agyBareAdapter.spawnSession('bare');
@@ -2446,6 +2452,8 @@ if (op === 'spawn') {
           // 4) Antigravity adapter retains internal "flash" default when model is omitted
           let agySpawnArgs = null;
           const agyModelAdapter = createAntigravityAdapter({
+            lsAddress: '',
+            csrfToken: '',
             execFn: async (_f, a) => {
               agySpawnArgs = a;
               return { ok: true, stdout: JSON.stringify({ conversationId: randomUUID() }), stderr: '' };
@@ -5415,6 +5423,262 @@ if (op === 'spawn') {
       console.log('[test-isolated] Optional fixed HTTP Web UI listener on Antigravity sidecar (sidecar.env + LAN-safe Host/Origin checks) verified.');
     } finally {
       if (fixedSidecar.exitCode === null) fixedSidecar.kill('SIGTERM');
+    }
+  }
+
+  // 26. Antigravity ConversationService/CreateConversation spawn + safe fallback + projectId propagation
+  {
+    const csCalls = [];
+    const execCalls = [];
+    let nextCsMode = 'ok';
+    const createdId = randomUUID();
+    const explicitProjId = randomUUID();
+    const regProjId = randomUUID();
+    const envProjId = randomUUID();
+    const callerProjId = randomUUID();
+    const fallbackExecId = randomUUID();
+    const testToken = `csrf-${randomUUID()}`;
+
+    const mockCreateServer = createHttpServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        csCalls.push({
+          method: req.method,
+          url: req.url,
+          contentType: req.headers['content-type'],
+          connectProtocol: req.headers['connect-protocol-version'],
+          csrfToken: req.headers['x-antigravity-csrf-token'],
+          body: parsed,
+        });
+        if (nextCsMode === 'unimplemented') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'unimplemented', message: 'CreateConversation not supported' }));
+          return;
+        }
+        if (nextCsMode === 'server_error') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'internal', message: 'Simulated internal error' }));
+          return;
+        }
+        const idToReturn = createdId;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id: idToReturn,
+            metadata: {
+              ...(parsed.projectId ? { projectId: parsed.projectId } : {}),
+            },
+          },
+        }));
+      });
+    });
+    await new Promise((r) => mockCreateServer.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = mockCreateServer.address();
+      const csAdapter = createAntigravityAdapter({
+        lsAddress: `127.0.0.1:${port}`,
+        csrfToken: testToken,
+        projectId: '',
+        execFn: async (file, args) => {
+          execCalls.push({ file, args });
+          return {
+            ok: true,
+            stdout: JSON.stringify({ conversationId: fallbackExecId }),
+            stderr: '',
+          };
+        },
+      });
+
+      // 26a. Happy path: uses ConversationService/CreateConversation and does NOT call agentapi
+      const spOk = await csAdapter.spawnSession('Inspect host metrics', {
+        title: 'Host Monitor',
+        model: 'pro',
+        projectId: explicitProjId,
+      });
+      assert.equal(spOk.ok, true);
+      assert.equal(spOk.sessionId, createdId);
+      assert.equal(spOk.conversationId, createdId);
+      assert.equal(spOk.projectId, explicitProjId);
+      assert.equal(spOk.transport, 'conversation-service');
+      assert.equal(execCalls.length, 0, 'CreateConversation happy path must not invoke agentapi');
+      assert.equal(csCalls.length, 1);
+      assert.equal(csCalls[0].method, 'POST');
+      assert.equal(csCalls[0].url, '/product.v1.ConversationService/CreateConversation');
+      assert.equal(csCalls[0].connectProtocol, '1');
+      assert.equal(csCalls[0].csrfToken, testToken);
+      assert.deepEqual(csCalls[0].body, {
+        model: 'pro',
+        title: 'Host Monitor',
+        projectId: explicitProjId,
+        prompt: [{ text: 'Inspect host metrics' }],
+      });
+
+      // 26b. Omitted model defaults to "flash"; omitted projectId omits projectId field when defaultProjectId is empty
+      const spDefault = await csAdapter.spawnSession('Quick check');
+      assert.equal(spDefault.ok, true);
+      assert.equal(csCalls.length, 2);
+      assert.deepEqual(csCalls[1].body, {
+        model: 'flash',
+        prompt: [{ text: 'Quick check' }],
+      });
+
+      // 26c. Explicit profile bypasses CreateConversation and uses agentapi new-conversation
+      const spProfile = await csAdapter.spawnSession('Profiled task', {
+        title: 'Profile Worker',
+        model: 'flash',
+        profile: 'custom-profile',
+        projectId: explicitProjId,
+      });
+      assert.equal(spProfile.ok, true);
+      assert.equal(spProfile.sessionId, fallbackExecId);
+      assert.equal(spProfile.transport, 'agentapi');
+      assert.equal(csCalls.length, 2, 'profile override must bypass ConversationService/CreateConversation');
+      assert.equal(execCalls.length, 1);
+      assert.ok(execCalls[0].args.includes('--profile=custom-profile'));
+
+      // 26d. HTTP 404/unimplemented safely falls back to agentapi
+      nextCsMode = 'unimplemented';
+      const spUnimpl = await csAdapter.spawnSession('Fallback on unimplemented');
+      assert.equal(spUnimpl.ok, true);
+      assert.equal(spUnimpl.sessionId, fallbackExecId);
+      assert.equal(spUnimpl.transport, 'agentapi');
+      assert.equal(csCalls.length, 3);
+      assert.equal(execCalls.length, 2);
+
+      // 26e. HTTP 500 must NOT double-spawn via agentapi
+      nextCsMode = 'server_error';
+      const spErr = await csAdapter.spawnSession('No double spawn on 500');
+      assert.equal(spErr.ok, false);
+      assert.equal(spErr.transport, 'conversation-service');
+      assert.match(String(spErr.error || ''), /Simulated internal error/);
+      assert.equal(execCalls.length, 2, 'HTTP 500 from CreateConversation must not double-spawn via agentapi');
+
+      // 26f. TimeoutError/AbortError must NOT double-spawn via agentapi; ECONNREFUSED safely falls back
+      let timeoutExecCount = 0;
+      const timeoutAdapter = createAntigravityAdapter({
+        lsAddress: `127.0.0.1:${port}`,
+        csrfToken: testToken,
+        projectId: '',
+        fetchFn: async () => {
+          const e = new Error('The operation was aborted due to timeout');
+          e.name = 'TimeoutError';
+          throw e;
+        },
+        execFn: async () => {
+          timeoutExecCount += 1;
+          return { ok: true, stdout: JSON.stringify({ conversationId: fallbackExecId }), stderr: '' };
+        },
+      });
+      const spTimeout = await timeoutAdapter.spawnSession('Timeout check');
+      assert.equal(spTimeout.ok, false);
+      assert.equal(spTimeout.transport, 'conversation-service');
+      assert.equal(timeoutExecCount, 0, 'TimeoutError must not double-spawn via agentapi');
+
+      let refusedExecCount = 0;
+      const refusedAdapter = createAntigravityAdapter({
+        lsAddress: `127.0.0.1:${port}`,
+        csrfToken: testToken,
+        projectId: '',
+        fetchFn: async () => {
+          const e = new TypeError('fetch failed');
+          e.cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+          throw e;
+        },
+        execFn: async () => {
+          refusedExecCount += 1;
+          return { ok: true, stdout: JSON.stringify({ conversationId: fallbackExecId }), stderr: '' };
+        },
+      });
+      const spRefused = await refusedAdapter.spawnSession('Conn refused fallback');
+      assert.equal(spRefused.ok, true);
+      assert.equal(spRefused.sessionId, fallbackExecId);
+      assert.equal(spRefused.transport, 'agentapi');
+      assert.equal(refusedExecCount, 1, 'ECONNREFUSED must safely fall back to agentapi');
+
+      // 26g. End-to-end projectId threading in core/hub.mjs + mcp/server.mjs
+      nextCsMode = 'ok';
+      const csDir = join(tmpDir, 'cs-spawn-hub');
+      const csHub = createHub({
+        dataDir: csDir,
+        adapter: csAdapter,
+      });
+      csHub.startIpcServer();
+      let csMcp = null;
+      try {
+        // Explicit projectId via ops.spawnSession propagates to CreateConversation and registerAs
+        const hubSp1 = await csHub.ops.spawnSession({
+          prompt: 'Spawn with explicit projectId',
+          title: 'Project Worker 1',
+          projectId: explicitProjId,
+          registerAs: { name: 'proj-worker-1', agentType: 'worker' },
+        });
+        assert.equal(hubSp1.ok, true);
+        assert.equal(hubSp1.projectId, explicitProjId);
+        assert.equal(hubSp1.transport, 'conversation-service');
+        assert.equal(hubSp1.registeredAgent?.projectId, explicitProjId);
+        assert.equal(csCalls[csCalls.length - 1].body.projectId, explicitProjId);
+
+        // registerAs.projectId propagates when top-level projectId is omitted
+        const hubSp2 = await csHub.ops.spawnSession({
+          prompt: 'Spawn with registerAs.projectId',
+          registerAs: { name: 'proj-worker-2', agentType: 'worker', projectId: regProjId },
+        });
+        assert.equal(hubSp2.ok, true);
+        assert.equal(hubSp2.projectId, regProjId);
+        assert.equal(csCalls[csCalls.length - 1].body.projectId, regProjId);
+
+        // Calling agent's registered projectId propagates when from matches a registered agent
+        csHub.ops.registerAgent({
+          name: 'proj-lead',
+          conversationId: randomUUID(),
+          agentType: 'lead',
+          projectId: callerProjId,
+        });
+        const hubSp3 = await csHub.ops.spawnSession({
+          prompt: 'Spawn inheriting caller projectId',
+          from: 'proj-lead',
+        });
+        assert.equal(hubSp3.ok, true);
+        assert.equal(hubSp3.projectId, callerProjId);
+        assert.equal(csCalls[csCalls.length - 1].body.projectId, callerProjId);
+
+        // MCP hub_spawn_session exposes projectId in schema and auto-populates ANTIGRAVITY_PROJECT_ID when PERSONAL_HUB_HOST=antigravity
+        csMcp = createMcpClient(
+          {
+            PERSONAL_HUB_HOST: 'antigravity',
+            ANTIGRAVITY_PROJECT_ID: envProjId,
+          },
+          csDir
+        );
+        const csTools = await csMcp.request('tools/list');
+        const spawnTool = (csTools.result?.tools || []).find((t) => t.name === 'hub_spawn_session');
+        assert.ok(spawnTool?.inputSchema?.properties?.projectId, 'hub_spawn_session schema must include projectId');
+
+        const mcpSpEnv = await csMcp.callTool('hub_spawn_session', {
+          prompt: 'MCP spawn auto projectId',
+          title: 'MCP Auto Project',
+        });
+        assert.equal(mcpSpEnv.data.ok, true);
+        assert.equal(mcpSpEnv.data.projectId, envProjId);
+        assert.equal(csCalls[csCalls.length - 1].body.projectId, envProjId);
+
+        const mcpSpExplicit = await csMcp.callTool('hub_spawn_session', {
+          prompt: 'MCP spawn explicit projectId override',
+          projectId: explicitProjId,
+        });
+        assert.equal(mcpSpExplicit.data.ok, true);
+        assert.equal(mcpSpExplicit.data.projectId, explicitProjId);
+        assert.equal(csCalls[csCalls.length - 1].body.projectId, explicitProjId);
+      } finally {
+        if (csMcp) await csMcp.close().catch(() => {});
+        csHub.stop();
+      }
+
+      console.log('[test-isolated] Antigravity ConversationService/CreateConversation spawn, fallback safety, and projectId propagation verified.');
+    } finally {
+      await new Promise((r) => mockCreateServer.close(r));
     }
   }
 

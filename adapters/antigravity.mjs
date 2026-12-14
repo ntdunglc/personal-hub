@@ -1,4 +1,4 @@
-// Antigravity runtime adapter: delegates session spawn, message delivery, and metadata lookup to agentapi CLI.
+// Antigravity runtime adapter: uses ConversationService HTTP+JSON (CreateConversation, UpdateConversation, GetConversation) with agentapi CLI fallback.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -153,12 +153,28 @@ export function hasAgentApiAvailable() {
   return existsSync(join(homedir(), '.gemini', 'antigravity', 'bin', 'agentapi'));
 }
 
+const SAFE_CREATE_FALLBACK_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'EPIPE',
+]);
+
+function isSafeCreateConversationFallbackError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return false;
+  const code = String(err.code || err.cause?.code || '').trim().toUpperCase();
+  return SAFE_CREATE_FALLBACK_ERROR_CODES.has(code);
+}
+
 /** Create the Antigravity runtime adapter. */
 export function createAntigravityAdapter({
   execFn = execCommand,
   fetchFn = globalThis.fetch,
   lsAddress,
   csrfToken,
+  projectId: defaultProjectId,
   quotaSnapshotPath,
   quotaStaleAfterMs,
   canRefreshQuota,
@@ -237,6 +253,98 @@ export function createAntigravityAdapter({
     }
   }
 
+  async function createConversationViaService(
+    prompt,
+    { model = 'flash', title, projectId, environmentId, tags } = {}
+  ) {
+    const { addr, token } = resolveConversationServiceConfig();
+    if (!addr || !token || typeof fetchFn !== 'function') {
+      return { ok: false, fallback: true, error: 'ConversationService is unavailable' };
+    }
+    const base = /^https?:\/\//i.test(addr) ? addr.replace(/\/+$/, '') : `http://${addr.replace(/\/+$/, '')}`;
+    const url = `${base}/product.v1.ConversationService/CreateConversation`;
+    const effectiveModel = String(model || '').trim() || 'flash';
+    const cleanTitle = String(title || '').trim();
+    const cleanProjectId = String(projectId || '').trim();
+    const cleanEnvironmentId = String(environmentId || '').trim();
+    const cleanTags = Array.isArray(tags)
+      ? tags.map((t) => String(t || '').trim()).filter(Boolean)
+      : [];
+
+    const payload = {
+      model: effectiveModel,
+      prompt: [{ text: String(prompt) }],
+    };
+    if (cleanTitle) payload.title = cleanTitle;
+    if (cleanProjectId) payload.projectId = cleanProjectId;
+    if (cleanEnvironmentId && cleanProjectId) payload.environmentId = cleanEnvironmentId;
+    if (cleanTags.length) payload.tags = cleanTags;
+
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': token,
+        },
+        body: JSON.stringify(payload),
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(30000) : undefined,
+      });
+      const text = await res.text();
+      let parsed = null;
+      if (text.trim()) {
+        try { parsed = JSON.parse(text); } catch {}
+      }
+      if (!res.ok) {
+        const unimplemented =
+          res.status === 404 ||
+          res.status === 405 ||
+          res.status === 501 ||
+          String(parsed?.code || '').trim().toLowerCase() === 'unimplemented';
+        return {
+          ok: false,
+          fallback: unimplemented,
+          transport: 'conversation-service',
+          error:
+            parsed?.message ||
+            parsed?.error ||
+            text.trim() ||
+            `ConversationService/CreateConversation failed (HTTP ${res.status})`,
+        };
+      }
+      const sessionId =
+        String(
+          parsed?.conversation?.id ||
+          parsed?.id ||
+          parsed?.conversationId ||
+          ''
+        ).trim() || null;
+      const returnedProjectId = String(
+        parsed?.conversation?.metadata?.projectId ||
+        parsed?.metadata?.projectId ||
+        cleanProjectId ||
+        ''
+      ).trim();
+      return {
+        ok: true,
+        sessionId,
+        conversationId: sessionId,
+        ...(returnedProjectId ? { projectId: returnedProjectId } : {}),
+        transport: 'conversation-service',
+        conversation: parsed?.conversation || parsed || null,
+        output: text.trim(),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        fallback: isSafeCreateConversationFallbackError(err),
+        transport: 'conversation-service',
+        error: String(err?.message || err),
+      };
+    }
+  }
+
   return {
     name: 'antigravity',
 
@@ -270,13 +378,33 @@ export function createAntigravityAdapter({
       return { ...res, title: cleanTitle };
     },
 
-    async spawnSession(prompt, { model = 'flash', title, profile } = {}) {
+    async spawnSession(prompt, { model = 'flash', title, profile, projectId, environmentId, tags } = {}) {
+      const cleanProfile = String(profile || '').trim();
+      const effectiveModel = String(model || '').trim() || 'flash';
+      const effectiveProjectId =
+        projectId !== undefined
+          ? String(projectId || '').trim()
+          : String(defaultProjectId ?? process.env.ANTIGRAVITY_PROJECT_ID ?? '').trim();
+
+      if (!cleanProfile && canUseConversationService()) {
+        const csRes = await createConversationViaService(prompt, {
+          model: effectiveModel,
+          title,
+          projectId: effectiveProjectId,
+          environmentId,
+          tags,
+        });
+        if (csRes.ok || !csRes.fallback) {
+          const { fallback: _ignored, ...cleanRes } = csRes;
+          return cleanRes;
+        }
+      }
+
       const { file, prefix } = getAgentApiInvoker();
       const args = [...prefix, 'new-conversation'];
-      const effectiveModel = String(model || '').trim() || 'flash';
       args.push(`--model=${effectiveModel}`);
       if (title) args.push(`--title=${title}`);
-      if (profile) args.push(`--profile=${profile}`);
+      if (cleanProfile) args.push(`--profile=${cleanProfile}`);
       args.push(String(prompt));
 
       const res = await execFn(file, args, { timeoutMs: 60000 });
@@ -286,6 +414,7 @@ export function createAntigravityAdapter({
           ok: false,
           sessionId,
           conversationId: sessionId,
+          transport: 'agentapi',
           error: (res.stderr || res.stdout || res.error || 'agentapi new-conversation failed').trim(),
         };
       }
@@ -293,6 +422,8 @@ export function createAntigravityAdapter({
         ok: true,
         sessionId,
         conversationId: sessionId,
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+        transport: 'agentapi',
         output: res.stdout.trim(),
       };
     },
