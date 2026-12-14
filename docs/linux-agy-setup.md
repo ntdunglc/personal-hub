@@ -1,28 +1,58 @@
-# Setting Up Antigravity CLI (`agy`) & Personal Hub on Headless Linux
+# Setting Up Antigravity & Personal Hub on Linux
 
-A recovery-grade guide for running **Antigravity CLI (`agy`)**, **Web Remote Control (`antigravity.google.com`)**, and **Personal Hub (`v2.0.0`)** 24/7 on a headless Linux server (verified on Ubuntu `24.04 LTS` `x86_64`), tuned so the Web Remote Control experience matches the macOS Antigravity Desktop App as closely as possible.
-
----
-
-## 1. Desktop vs. Linux Headless CLI UX Parity Matrix
-
-| Capability | macOS Antigravity Desktop | Linux Headless `agy` CLI + Personal Hub | Notes / How to Match Desktop |
-|---|---|---|---|
-| **Web / Mobile Remote Control UI** | `https://antigravity.google.com` | `https://antigravity.google.com/r/<instance-id>` (`agy remote-control start`) | Same web UI, live diffs, approvals, and artifacts; runs as a persistent systemd user daemon (`Linger=yes`, starts at boot without login). |
-| **Personal Hub MCP Tools (18 tools)** | Bundled via `plugins/antigravity` | Registered via `agy mcp add personal_hub_mcp` | Full 18-tool parity (`hub_status`, `hub_register_agent`, `hub_discover_agents`, `hub_send_to_agent`, `hub_schedule_create`, `hub_send_file`, `hub_peers`, etc.). |
-| **5 Portable Skills** | Loaded from plugin | Symlinked into `~/.gemini/config/skills/` | Identical skill workflows (`personal-hub`, `chief-of-staff`, `team-lead`, `agent-home`, `handoff`). |
-| **Workspace Trust, Auto Mode & Rules** | Desktop settings + `GEMINI.md` | `~/.gemini/antigravity-cli/settings.json` + `<workspace>/GEMINI.md` | Set `"agentMode": "auto"`, `"trustedWorkspaces": ["<workspace>", "/home/<user>"]`, and workspace `GEMINI.md` without `sidecar://` links. |
-| **Quota Snapshot Tracking** | CLI `statusLine` hook -> `quota-snapshot.json` | Same `statusline-personal-hub.sh` hook -> `~/.personal-hub/quota-snapshot.json` | Feeds live quota/plan tier into Personal Hub UI. |
-| **Cross-Machine Agent Federation** | `:4189` peer mesh | `:4189` peer mesh (`personal-hub.service`) | Full bidirectional discovery, `<peer>:<agent>` messaging, and SHA-256 streaming file transfers (`hub_send_file`). |
-| **Personal Hub Sidebar / Aux Pane UI** | Built-in Desktop Sidecar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) | **Not supported on CLI** (Sidecars are Desktop App-only) | Use **macOS Desktop's Personal Hub sidebar** (shows federated Linux agents) and/or SSH-tunnel the Linux host's identical Web UI (`ssh -L 3777:127.0.0.1:3777 <linux-host>` -> `http://127.0.0.1:3777`). |
-| **Live Session Appearance in Remote Control** | `agentapi` injects straight into Desktop App | Interactive Web Remote Control sessions appear live; out-of-band `agy -p` spawns appear after daemon restart | Start interactive sessions from the Web Remote Control UI when immediate live visibility is desired; run `systemctl --user restart antigravity-cli-daemon.service` to reconcile newly spawned `agy -p` sessions. |
-
-> **Why not install `plugins/antigravity` into `~/.gemini/config/plugins/` on Linux CLI?**
-> Antigravity Sidecars are Desktop App-only (`antigravity.google/docs/sidecars`). Additionally, `plugins/antigravity/mcp_config.json` invokes Desktop-only `agy-node` (missing on Linux `PATH`), `sidecar.json` calls `node` + Desktop `sidecar_sdk`, and `rules/AGENTS.md` contains `sidecar://` Desktop instructions. Standalone `personal-hub.service` + `agy mcp add` + symlinked skills avoids broken MCP entries and duplicate daemon conflicts.
+A recovery-grade guide for running **Antigravity** and **Personal Hub (`v2.0.0`)** 24/7 on a 64-bit Linux server (verified on Ubuntu `24.04 LTS` `x86_64`), recommending a **single unified setup** (`Connect over SSH` + native `personal-hub` plugin) for full Desktop UX parity, with an optional headless CLI-only alternative for servers without Antigravity Desktop access.
 
 ---
 
-## 2. Prerequisites
+## 1. Recommended Setup vs. Headless CLI Alternative
+
+Run **only one** Antigravity / Personal Hub setup per Linux host so daemons never compete for `:4189` or `hub.sock`:
+
+- **Recommended — Option A: Antigravity App `Connect over SSH` + Native `personal-hub` Plugin (Full Desktop UX Parity):**
+  Connect from macOS/Windows/Linux Antigravity App (`Cmd+Shift+P` -> **Connect to SSH Host…** -> `<linux-host>`). Antigravity automatically deploys `~/.antigravity-hub-server/` on the Linux host (`glibc >= 2.26`, `AllowTcpForwarding yes`) and runs the full `language_server --enable_sidecars --persistent_mode` directly on Linux.
+  - Native Personal Hub sidebar & Aux Pane UI relayed over SSH (`~/.gemini/config/plugins/personal-hub -> /srv/personal-hub/plugins/antigravity`)
+  - Native `antigravity` adapter (`agentapi` live session spawn, wake, archive, and rename)
+  - Built-in Web Remote Control (`Settings -> Application -> Enable Remote Control` inside the `(SSH: <linux-host>)` window)
+  - Agents and sidecars keep running 24/7 on Linux even after you close the window or sleep your laptop
+- **Alternative — Option B: Headless `agy` CLI + Standalone `personal-hub.service` (No Desktop App):**
+  Use only when you have no Antigravity Desktop App to connect over SSH. Uses standalone `systemd` `personal-hub.service` (`adapter: command`) + `agy remote-control start` + `agy mcp add` + 5 symlinked skills.
+
+| Capability | Option A: `Connect over SSH` + Native Plugin *(Recommended)* | Option B: Headless `agy` CLI + `personal-hub.service` |
+|---|---|---|
+| **Client** | Antigravity App `(SSH: <linux-host>)` + built-in Web Remote Control | Browser/mobile Web Remote Control (`antigravity.google.com/r/...`) |
+| **Agents run 24/7 when laptop sleeps** | **Yes** (`--persistent_mode` on Linux) | **Yes** (`systemd` + `Linger=yes`) |
+| **Personal Hub Sidebar / Aux Pane UI** | **Native Sidecar** (relayed over SSH) | **Not supported on CLI** (use peer Desktop sidebar or SSH tunnel `:3777`) |
+| **Live Session Appearance (`spawn` / `wake`)** | **Instant** (`antigravity` adapter / `agentapi`) | Web UI sessions live; external `agy -p` spawns require daemon restart |
+| **Personal Hub MCP Tools (18) & 5 Skills** | Bundled via `~/.gemini/config/plugins/personal-hub` | Manual `agy mcp add` + 5 symlinks in `~/.gemini/config/skills/` |
+| **Runtime Data Directory** | `~/.gemini/antigravity/personal-hub` | `~/.personal-hub` |
+| **Cross-Machine Federation (`:4189`)** | Built-in (`personal-hub/hub` sidecar) | Built-in (`personal-hub.service`) |
+
+---
+
+## 1B. Option A Setup (Recommended): `Connect over SSH` + Native `personal-hub` Plugin
+
+1. **Install Node.js `>= 22.5` LTS on Linux** (required for `node:sqlite`) and expose it on `PATH` (e.g., `/usr/local/bin/node -> /usr/local/node22/bin/node`; the plugin sidecar `launch.sh` automatically selects Node `>= 22.5` even if `/usr/bin/node` is older).
+2. **Verify OpenSSH forwarding:** Ensure `AllowTcpForwarding yes` (or `local`) in `/etc/ssh/sshd_config` and passwordless `ssh <linux-host>` works from your Desktop machine.
+3. **Connect from Antigravity Desktop App:** Press `Cmd+Shift+P` (or `Ctrl+Shift+P`) -> **Connect to SSH Host…** -> `<linux-host>` (or `--ssh-host=<linux-host>`). Sign in inside the `(SSH: <linux-host>)` window (supports a dedicated separate Google account).
+4. **Install the native `personal-hub` plugin on the Linux host:**
+   ```bash
+   mkdir -p ~/.gemini/config/plugins ~/.gemini/antigravity/personal-hub
+   ln -sfn /srv/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
+   ```
+   Ensure there are **no** duplicate standalone services or loose manual configs competing with the plugin:
+   - Do not run standalone `personal-hub.service` or `antigravity-cli-daemon.service`.
+   - Keep `~/.gemini/config/mcp_config.json` free of a manual `personal_hub_mcp` entry and remove any loose Personal Hub symlinks in `~/.gemini/config/skills/` (the plugin provides all 18 MCP tools, 5 skills, rules, and sidecar UI).
+5. **Optional — Enable Web Remote Control on `(SSH: <linux-host>)`:** Open **Settings -> Application -> Enable Remote Control** inside the `(SSH: <linux-host>)` window to also reach this Linux server from https://antigravity.google.com on mobile/web without needing a separate CLI daemon.
+6. **Optional — CLI Quota Hook & Standalone `agy` CLI:** If other host services invoke `~/.local/bin/agy` directly, keep the binary installed (without `antigravity-cli-daemon.service`) and point `statusline-personal-hub.sh` at `~/.gemini/antigravity/personal-hub` so quota snapshots flow into the native plugin UI.
+7. **Pair over `:4189`:** Use the Personal Hub sidebar (**Pair New Machine** / **Join Nearby Hub**) or `peer pair` / `peer join` with `--data-dir ~/.gemini/antigravity/personal-hub`.
+
+---
+
+## 2. Option B (Alternative): Headless `agy` CLI + Standalone `personal-hub.service`
+
+*(Use Sections 2–6 only on Linux hosts where you do not use Antigravity App `Connect over SSH`.)*
+
+### Prerequisites
 
 1. **Linux Host:** Ubuntu `20.04+` / Debian `10+` / Fedora `36+` (`glibc >= 2.28`, `x86_64` or `arm64`).
 2. **Node.js `>= 22.5` LTS** (required for built-in `node:sqlite`, zero npm dependencies):
