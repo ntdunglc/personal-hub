@@ -1,6 +1,6 @@
 {
-  "command": "node",
-  "args": ["main.mjs"],
+  "command": "/bin/sh",
+  "args": ["launch.sh"],
   "restart_policy": "always",
   "display_name": "Personal Hub",
   "description": "Always-on personal agent hub with persistent cron/event scheduling, macOS & agent-to-agent notifications, and collaborative agent registry & discovery.",
