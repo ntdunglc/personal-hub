@@ -300,7 +300,7 @@ Always pass `npm test` and PII/portability checks before reloading the live side
   3. **Plugin / sidecar re-link**: Re-create `ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub` and re-enable `personal-hub` in host settings if the plugin symlink is ever lost.
   4. **Re-pairing peer hubs**: If a paired machine changes IP/hostname, run `personal-hub peer update <peer> --url http://<new-ip>:4189` (or re-pair in seconds via `peer pair` + `peer join`).
 
-See **[docs/testing.md](docs/testing.md)** for full step-by-step guides covering live standalone browser UI verification, the macOS 104-byte Unix socket limit, quality/behavioral checklists, isolated `language_server` testing, and pre-push verification.
+See **[docs/testing.md](docs/testing.md)** for full step-by-step guides covering live standalone browser UI verification, the macOS 104-byte Unix socket limit, quality/behavioral checklists, isolated `language_server` testing, and pre-push verification, and **[docs/linux-agy-setup.md](docs/linux-agy-setup.md)** for running Personal Hub with headless Antigravity CLI (`agy`) and Remote Control on Linux (`systemd`).
 
 ## Requirements
 
