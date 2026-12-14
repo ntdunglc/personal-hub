@@ -1082,7 +1082,7 @@ try {
 hub.startScheduler({ initialDelayMs: 3000 });
 
 if (httpPort !== null) {
-  const handler = createHttpHandler(hub);
+  const handler = createHttpHandler(hub, { bindHost: httpHost });
   httpServer = createHttpServer((req, res) => {
     Promise.resolve(handler(req, res)).catch((err) => {
       if (!res.headersSent) {

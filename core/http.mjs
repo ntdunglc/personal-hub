@@ -1,6 +1,7 @@
 // Shared HTTP route table and Web UI asset loader used by both the standalone daemon and host wrappers.
 
 import { readFileSync } from 'node:fs';
+import { hostname as osHostname, networkInterfaces } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,38 +10,87 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const LOCALHOST_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 
-function isAllowedHostHeader(hostHeader) {
+function isLoopbackBindHost(bindHost) {
+  const h = String(bindHost || '127.0.0.1').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return !h || h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function parseHostHeader(hostHeader) {
+  const raw = String(hostHeader || '').trim();
+  if (!raw || /[\s/@\\]/.test(raw)) return null;
+  try {
+    const parsed = new URL(`http://${raw}`);
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!hostname) return null;
+    const port = parsed.port || '80';
+    return { hostname, port };
+  } catch {
+    return null;
+  }
+}
+
+function parseAllowedHostList(raw) {
+  const out = new Set();
+  const items = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,]+/);
+  for (const item of items) {
+    const clean = String(item || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+function collectLocalAllowedHostnames() {
+  const set = new Set(['127.0.0.1', 'localhost', '::1']);
+  const host = String(osHostname() || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (host) {
+    set.add(host);
+    const first = host.split('.')[0];
+    if (first) {
+      set.add(first);
+      set.add(`${first}.local`);
+      set.add(`${first}.lan`);
+    }
+  }
+  try {
+    const ifaces = networkInterfaces();
+    for (const list of Object.values(ifaces || {})) {
+      for (const addr of list || []) {
+        if (!addr?.address) continue;
+        const clean = String(addr.address).toLowerCase().split('%')[0];
+        if (clean) set.add(clean);
+      }
+    }
+  } catch {}
+  return set;
+}
+
+function isAllowedHostHeader(hostHeader, allowedHostSet = null) {
   const raw = String(hostHeader || '').trim();
   if (!raw) return false;
-  return LOCALHOST_HOST_RE.test(raw);
+  if (LOCALHOST_HOST_RE.test(raw)) return true;
+  if (!allowedHostSet || !allowedHostSet.size) return false;
+  const parsed = parseHostHeader(raw);
+  if (!parsed) return false;
+  return allowedHostSet.has(parsed.hostname);
 }
 
-function parseHostPort(hostHeader) {
-  const raw = String(hostHeader || '').trim();
-  if (!raw || !LOCALHOST_HOST_RE.test(raw)) return null;
-  if (raw.startsWith('[')) {
-    const closeIdx = raw.indexOf(']');
-    const rest = raw.slice(closeIdx + 1);
-    return rest.startsWith(':') ? rest.slice(1) : '80';
-  }
-  const colonIdx = raw.lastIndexOf(':');
-  return colonIdx !== -1 ? raw.slice(colonIdx + 1) : '80';
-}
-
-function isAllowedOriginForHost(originOrReferer, hostHeader) {
+function isAllowedOriginForHost(originOrReferer, hostHeader, allowedHostSet = null) {
   const raw = String(originOrReferer ?? '').trim();
   if (!raw || raw.toLowerCase() === 'null') return false;
   if (/^sidecar:\/\//i.test(raw)) return true;
-  const hostPort = parseHostPort(hostHeader);
-  if (!hostPort) return false;
+  const target = parseHostHeader(hostHeader);
+  if (!target || !isAllowedHostHeader(hostHeader, allowedHostSet)) return false;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === 'sidecar:') return true;
     if (parsed.protocol !== 'http:') return false;
-    const h = parsed.hostname.toLowerCase();
-    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return false;
+    const originHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const originPort = parsed.port || '80';
-    return originPort === hostPort;
+    if (allowedHostSet && allowedHostSet.size) {
+      return originHost === target.hostname && originPort === target.port;
+    }
+    const isLoopbackOrigin = originHost === '127.0.0.1' || originHost === 'localhost' || originHost === '::1';
+    return isLoopbackOrigin && originPort === target.port;
   } catch {
     return false;
   }
@@ -155,10 +205,32 @@ function readJsonBody(req, { requireJsonContentType = false } = {}) {
   });
 }
 
-/** Create a localhost HTTP handler serving the shared Web UI, REST API, and /health / /rpc endpoints. */
-export function createHttpHandler(hub, { uiDir = DEFAULT_UI_DIR, headInject = '' } = {}) {
+/** Create an HTTP handler serving the shared Web UI, REST API, and /health endpoints. */
+export function createHttpHandler(
+  hub,
+  {
+    uiDir = DEFAULT_UI_DIR,
+    headInject = '',
+    bindHost = '127.0.0.1',
+    allowedHosts,
+    allowNonLoopback = !isLoopbackBindHost(bindHost),
+  } = {}
+) {
   const routes = getApiRouteTable(hub.ops);
   const routeMap = new Map(routes.map((r) => [`${r.method} ${r.path}`, r.handler]));
+  const explicitAllowed = parseAllowedHostList(allowedHosts ?? process.env.PERSONAL_HUB_HTTP_ALLOWED_HOSTS);
+  let allowedHostSet = null;
+  if (allowNonLoopback || explicitAllowed.size > 0) {
+    allowedHostSet = allowNonLoopback ? collectLocalAllowedHostnames() : new Set(['127.0.0.1', 'localhost', '::1']);
+    const cleanBind = String(bindHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (cleanBind && cleanBind !== '0.0.0.0' && cleanBind !== '::' && cleanBind !== '::0') {
+      allowedHostSet.add(cleanBind);
+    }
+    for (const h of explicitAllowed) allowedHostSet.add(h);
+  }
+  const hostRejectMsg = allowedHostSet
+    ? 'Forbidden Host header'
+    : 'Forbidden Host header (localhost only)';
 
   return async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
@@ -171,26 +243,26 @@ export function createHttpHandler(hub, { uiDir = DEFAULT_UI_DIR, headInject = ''
       return;
     }
 
-    if (req.headers?.host !== undefined && !isAllowedHostHeader(req.headers.host)) {
+    if (req.headers?.host !== undefined && !isAllowedHostHeader(req.headers.host, allowedHostSet)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header (localhost only)' }));
+      res.end(JSON.stringify({ ok: false, error: hostRejectMsg }));
       return;
     }
 
     if (MUTATING_METHODS.has(method)) {
-      if (!isAllowedHostHeader(req.headers?.host)) {
+      if (!isAllowedHostHeader(req.headers?.host, allowedHostSet)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header (localhost only)' }));
+        res.end(JSON.stringify({ ok: false, error: hostRejectMsg }));
         return;
       }
       if (Object.prototype.hasOwnProperty.call(req.headers || {}, 'origin')) {
-        if (!isAllowedOriginForHost(req.headers.origin, req.headers.host)) {
+        if (!isAllowedOriginForHost(req.headers.origin, req.headers.host, allowedHostSet)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin request' }));
           return;
         }
       } else if (Object.prototype.hasOwnProperty.call(req.headers || {}, 'referer')) {
-        if (!isAllowedOriginForHost(req.headers.referer, req.headers.host)) {
+        if (!isAllowedOriginForHost(req.headers.referer, req.headers.host, allowedHostSet)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin referer' }));
           return;

@@ -5306,6 +5306,118 @@ if (op === 'spawn') {
     }
   }
 
+  // 25. Optional fixed HTTP Web UI listener on Antigravity sidecar (via sidecar.env + LAN-safe Host/Origin enforcement)
+  {
+    const dirSidecarHttp = join(tmpDir, 'agy-fixed-http');
+    mkdirSync(dirSidecarHttp, { recursive: true });
+    writeFileSync(
+      join(dirSidecarHttp, 'sidecar.env'),
+      [
+        '# Host-local sidecar override test',
+        'PERSONAL_HUB_HTTP_PORT=0',
+        'PERSONAL_HUB_HTTP_HOST=0.0.0.0',
+        'PERSONAL_HUB_HTTP_ALLOWED_HOSTS=lan-box.lan',
+      ].join('\n') + '\n',
+      { mode: 0o600 }
+    );
+    const fixedSidecarSock = join(dirSidecarHttp, 'hub.sock');
+    let fixedSidecarLogs = '';
+    const fixedSidecar = spawn(
+      process.execPath,
+      [MAIN_MJS],
+      {
+        env: {
+          ...process.env,
+          PERSONAL_HUB_DATA_DIR: dirSidecarHttp,
+          PERSONAL_HUB_SIDECAR_SDK: mockSidecarSdk,
+          ANTIGRAVITY_AGENTAPI_EXE: mockAgentApi,
+          PERSONAL_HUB_FEDERATION_ENABLED: '0',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    fixedSidecar.stdout.on('data', (c) => { fixedSidecarLogs += c.toString('utf8'); });
+    fixedSidecar.stderr.on('data', (c) => { fixedSidecarLogs += c.toString('utf8'); });
+    try {
+      let boundPort = null;
+      for (let i = 0; i < 60; i++) {
+        const m = fixedSidecarLogs.match(/Optional fixed Web UI & HTTP API listening at http:\/\/[^:]+:(\d+)/);
+        if (m && existsSync(fixedSidecarSock)) {
+          boundPort = Number(m[1]);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(boundPort && boundPort > 0, `Sidecar optional fixed HTTP listener did not start; logs=${fixedSidecarLogs.slice(0, 400)}`);
+
+      // Helper to send raw HTTP with custom Host/Origin headers
+      const rawHttp = (method, path, headers = {}, bodyStr = '') =>
+        new Promise((resolvePromise, rejectPromise) => {
+          const req = httpRequest(
+            { host: '127.0.0.1', port: boundPort, path, method, headers },
+            (res) => {
+              let data = '';
+              res.on('data', (c) => { data += c; });
+              res.on('end', () => resolvePromise({ status: res.statusCode, body: data }));
+            }
+          );
+          req.on('error', rejectPromise);
+          if (bodyStr) req.write(bodyStr);
+          req.end();
+        });
+
+      const uiLocal = await rawHttp('GET', '/', { Host: `127.0.0.1:${boundPort}` });
+      assert.equal(uiLocal.status, 200);
+      assert.ok(uiLocal.body.includes('<title>Personal Hub</title>'));
+      assert.ok(!uiLocal.body.includes('/preload.js'), 'Fixed browser HTTP UI must not inject sidecar /preload.js');
+
+      const uiLan = await rawHttp('GET', '/', { Host: `lan-box.lan:${boundPort}` });
+      assert.equal(uiLan.status, 200, 'Allowlisted LAN Host must return 200 OK');
+
+      const stateLan = await rawHttp('GET', '/api/state', { Host: `lan-box.lan:${boundPort}` });
+      assert.equal(stateLan.status, 200);
+      assert.equal(JSON.parse(stateLan.body).ok, true);
+
+      // DNS-rebinding rejection on non-allowlisted Host
+      const evilHost = await rawHttp('GET', '/api/state', { Host: `evil.example:${boundPort}` });
+      assert.equal(evilHost.status, 403, 'Non-allowlisted Host header must return 403 even on 0.0.0.0 bind');
+
+      // Cross-origin CSRF rejection on LAN host
+      const regBody = JSON.stringify({ name: 'lan-ui-agent', status: 'online' });
+      const evilOrigin = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: `lan-box.lan:${boundPort}`,
+          Origin: 'http://evil.example',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(evilOrigin.status, 403, 'Cross-origin POST to LAN Host must return 403');
+
+      // Same-origin POST to allowlisted LAN Host must succeed
+      const okOrigin = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: `lan-box.lan:${boundPort}`,
+          Origin: `http://lan-box.lan:${boundPort}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(okOrigin.status, 200, 'Same-origin POST to allowlisted LAN Host must return 200');
+      assert.equal(JSON.parse(okOrigin.body).ok, true);
+
+      console.log('[test-isolated] Optional fixed HTTP Web UI listener on Antigravity sidecar (sidecar.env + LAN-safe Host/Origin checks) verified.');
+    } finally {
+      if (fixedSidecar.exitCode === null) fixedSidecar.kill('SIGTERM');
+    }
+  }
+
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
 } finally {
   if (mcp) await mcp.close().catch(() => {});
