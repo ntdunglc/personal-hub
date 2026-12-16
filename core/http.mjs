@@ -15,14 +15,20 @@ function isLoopbackBindHost(bindHost) {
   return !h || h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
-function parseHostHeader(hostHeader) {
+function isLoopbackRemoteAddress(remoteAddress) {
+  const raw = String(remoteAddress || '').trim().toLowerCase().split('%')[0];
+  if (!raw) return false;
+  return raw === '127.0.0.1' || raw === '::1' || raw === '::ffff:127.0.0.1';
+}
+
+function parseHostHeader(hostHeader, defaultPort = '80') {
   const raw = String(hostHeader || '').trim();
   if (!raw || /[\s/@\\]/.test(raw)) return null;
   try {
     const parsed = new URL(`http://${raw}`);
     const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (!hostname) return null;
-    const port = parsed.port || '80';
+    const port = parsed.port || defaultPort;
     return { hostname, port };
   } catch {
     return null;
@@ -74,18 +80,44 @@ function isAllowedHostHeader(hostHeader, allowedHostSet = null) {
   return allowedHostSet.has(parsed.hostname);
 }
 
-function isAllowedOriginForHost(originOrReferer, hostHeader, allowedHostSet = null) {
+function isAllowedOriginForHost(
+  originOrReferer,
+  hostHeader,
+  allowedHostSet = null,
+  { explicitAllowedSet = null, isLoopbackPeer = false, forwardedHost = '', forwardedProto = '' } = {}
+) {
   const raw = String(originOrReferer ?? '').trim();
   if (!raw || raw.toLowerCase() === 'null') return false;
   if (/^sidecar:\/\//i.test(raw)) return true;
-  const target = parseHostHeader(hostHeader);
-  if (!target || !isAllowedHostHeader(hostHeader, allowedHostSet)) return false;
+
+  const firstHeaderVal = (v) => String(v || '').split(',')[0].trim();
+  const fwdHostRaw = isLoopbackPeer ? firstHeaderVal(forwardedHost) : '';
+  const fwdProtoRaw = isLoopbackPeer ? firstHeaderVal(forwardedProto).toLowerCase() : '';
+  const hasExplicit = Boolean(explicitAllowedSet && explicitAllowedSet.size > 0);
+
+  let effectiveProto = 'http:';
+  let effectiveHostRaw = hostHeader;
+
+  if (isLoopbackPeer && hasExplicit) {
+    const candidateHostRaw = fwdHostRaw || hostHeader;
+    const candidateParsed = parseHostHeader(candidateHostRaw);
+    if (candidateParsed && explicitAllowedSet.has(candidateParsed.hostname)) {
+      effectiveHostRaw = candidateHostRaw;
+      if (fwdProtoRaw === 'https') {
+        effectiveProto = 'https:';
+      }
+    }
+  }
+
+  const defaultPort = effectiveProto === 'https:' ? '443' : '80';
+  const target = parseHostHeader(effectiveHostRaw, defaultPort);
+  if (!target || !isAllowedHostHeader(effectiveHostRaw, allowedHostSet)) return false;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === 'sidecar:') return true;
-    if (parsed.protocol !== 'http:') return false;
+    if (parsed.protocol !== effectiveProto) return false;
     const originHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    const originPort = parsed.port || '80';
+    const originPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
     if (allowedHostSet && allowedHostSet.size) {
       return originHost === target.hostname && originPort === target.port;
     }
@@ -255,14 +287,20 @@ export function createHttpHandler(
         res.end(JSON.stringify({ ok: false, error: hostRejectMsg }));
         return;
       }
+      const originCheckOpts = {
+        explicitAllowedSet: explicitAllowed,
+        isLoopbackPeer: isLoopbackRemoteAddress(req.socket?.remoteAddress),
+        forwardedHost: req.headers?.['x-forwarded-host'],
+        forwardedProto: req.headers?.['x-forwarded-proto'],
+      };
       if (Object.prototype.hasOwnProperty.call(req.headers || {}, 'origin')) {
-        if (!isAllowedOriginForHost(req.headers.origin, req.headers.host, allowedHostSet)) {
+        if (!isAllowedOriginForHost(req.headers.origin, req.headers.host, allowedHostSet, originCheckOpts)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin request' }));
           return;
         }
       } else if (Object.prototype.hasOwnProperty.call(req.headers || {}, 'referer')) {
-        if (!isAllowedOriginForHost(req.headers.referer, req.headers.host, allowedHostSet)) {
+        if (!isAllowedOriginForHost(req.headers.referer, req.headers.host, allowedHostSet, originCheckOpts)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden cross-origin referer' }));
           return;

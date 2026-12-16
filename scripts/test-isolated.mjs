@@ -5420,7 +5420,98 @@ if (op === 'spawn') {
       assert.equal(okOrigin.status, 200, 'Same-origin POST to allowlisted LAN Host must return 200');
       assert.equal(JSON.parse(okOrigin.body).ok, true);
 
-      console.log('[test-isolated] Optional fixed HTTP Web UI listener on Antigravity sidecar (sidecar.env + LAN-safe Host/Origin checks) verified.');
+      // Local TLS reverse proxy (loopback peer + X-Forwarded-Proto: https + explicit allowlisted host)
+      const okProxyRewrittenHost = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: `localhost:${boundPort}`,
+          'X-Forwarded-Host': 'lan-box.lan',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'https://lan-box.lan',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(okProxyRewrittenHost.status, 200, 'Loopback TLS reverse-proxy POST with allowlisted X-Forwarded-Host must return 200');
+
+      const okProxyPreservedHost = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: 'lan-box.lan',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'https://lan-box.lan',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(okProxyPreservedHost.status, 200, 'Loopback TLS reverse-proxy POST with preserved allowlisted Host must return 200');
+
+      // Cross-origin POST via TLS reverse proxy must still return 403
+      const evilProxyOrigin = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: `localhost:${boundPort}`,
+          'X-Forwarded-Host': 'lan-box.lan',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(evilProxyOrigin.status, 403, 'Cross-origin HTTPS POST through reverse proxy must return 403');
+
+      // Non-allowlisted X-Forwarded-Host must return 403
+      const evilProxyFwdHost = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: `localhost:${boundPort}`,
+          'X-Forwarded-Host': 'evil.example',
+          'X-Forwarded-Proto': 'https',
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(evilProxyFwdHost.status, 403, 'Non-allowlisted X-Forwarded-Host must return 403');
+
+      // HTTPS Origin without X-Forwarded-Proto: https must still return 403
+      const plainHttpHttpsOrigin = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: 'lan-box.lan',
+          Origin: 'https://lan-box.lan',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(plainHttpHttpsOrigin.status, 403, 'HTTPS Origin without X-Forwarded-Proto: https must return 403');
+
+      // HTTPS localhost Origin with X-Forwarded-Proto: https must still return 403 when localhost is not explicitly allowlisted
+      const httpsLocalhostFwd = await rawHttp(
+        'POST',
+        '/api/agents/register',
+        {
+          Host: `localhost:${boundPort}`,
+          'X-Forwarded-Proto': 'https',
+          Origin: `https://localhost:${boundPort}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(regBody)),
+        },
+        regBody
+      );
+      assert.equal(httpsLocalhostFwd.status, 403, 'HTTPS localhost Origin must return 403 when not in explicit allowlist');
+
+      console.log('[test-isolated] Optional fixed HTTP Web UI listener on Antigravity sidecar (sidecar.env + LAN-safe Host/Origin + TLS reverse-proxy checks) verified.');
     } finally {
       if (fixedSidecar.exitCode === null) fixedSidecar.kill('SIGTERM');
     }
