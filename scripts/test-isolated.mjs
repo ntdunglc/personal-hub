@@ -1182,7 +1182,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=37') && uiHtml.includes('/app.js?v=37'));
+      assert.ok(uiHtml.includes('/styles.css?v=38') && uiHtml.includes('/app.js?v=38'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -4799,7 +4799,7 @@ if (op === 'spawn') {
       assert.match(appJsSrc, /addEventListener\(['"]visibilitychange['"]/, 'ui/app.js must pause/resume polling on visibilitychange');
       assert.match(appJsSrc, /document\.hidden/, 'ui/app.js must check document.hidden to pause polling');
       assert.match(appJsSrc, /clearInterval\(/, 'ui/app.js must clear poll interval when hidden');
-      assert.match(indexHtmlSrc, /\/app\.js\?v=37/, 'ui/index.html must bump app.js cache-bust version');
+      assert.match(indexHtmlSrc, /\/app\.js\?v=38/, 'ui/index.html must bump app.js cache-bust version');
       const stylesCssSrc = readFileSync(join(ROOT, 'ui', 'styles.css'), 'utf8');
       assert.match(stylesCssSrc, /\.card-row > :first-child\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-inline-size:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/, 'card-row left column must shrink and wrap long paths');
       assert.match(stylesCssSrc, /\.card-row > \.badge\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?white-space:\s*nowrap;[\s\S]*?width:\s*max-content;/, 'card-row status pill must never shrink or overflow its border');
@@ -5770,6 +5770,374 @@ if (op === 'spawn') {
       console.log('[test-isolated] Antigravity ConversationService/CreateConversation spawn, fallback safety, and projectId propagation verified.');
     } finally {
       await new Promise((r) => mockCreateServer.close(r));
+    }
+  }
+
+  // 27. Durable Federation Outbox Queue, FIFO Backoff, Instant Wake-Flush, Sleep-Jump Hello & Receiver Deduplication
+  {
+    const savedFedEnabled = process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+    const savedFedDiscovery = process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+    const savedFedHost = process.env.PERSONAL_HUB_FEDERATION_HOST;
+    const savedFedPort = process.env.PERSONAL_HUB_FEDERATION_PORT;
+    process.env.PERSONAL_HUB_FEDERATION_ENABLED = '1';
+    process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = '0';
+    process.env.PERSONAL_HUB_FEDERATION_HOST = '127.0.0.1';
+    delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+
+    const obDirA = join(tmpDir, 'outbox-hub-a');
+    const obDirB = join(tmpDir, 'outbox-hub-b');
+    const deliveredToB = [];
+    const makeRecAdapter = (arr) => ({
+      name: 'recording',
+      async sendMessage(conversationId, body, opts = {}) {
+        arr.push({ conversationId, body, title: opts.title || '', at: Date.now() });
+        return { ok: true, adapter: 'recording' };
+      },
+      async spawnSession() {
+        const sid = randomUUID();
+        return { ok: true, adapter: 'recording', sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, adapter: 'recording', metadata: {} };
+      },
+    });
+
+    // Reserve a deterministic ephemeral port for hub-b so we can stop & restart hub-b on the same port
+    const probeSrv = createHttpServer((_req, res) => { res.end(); });
+    await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+    const portB = probeSrv.address().port;
+    await new Promise((r) => probeSrv.close(r));
+
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'ob-hub-a', '--port', '0', '--host', '127.0.0.1', '--data-dir', obDirA, '--json']);
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'ob-hub-b', '--port', String(portB), '--host', '127.0.0.1', '--data-dir', obDirB, '--json']);
+
+    let hubA = null;
+    let hubB = null;
+    let httpSrvA = null;
+    try {
+      const startHubA = async (extraOpts = {}) => {
+        const h = createHub({
+          dataDir: obDirA,
+          adapter: makeRecAdapter([]),
+          outboxBackoffMs: [15000, 30000, 60000],
+          outboxTtlMs: 7 * 24 * 60 * 60 * 1000,
+          outboxMaxPerPeer: 5,
+          outboxMaxTotal: 10,
+          enableWakeHello: false,
+          ...extraOpts,
+        });
+        const st = await h.startFederation();
+        assert.equal(st.ok, true, `ob-hub-a federation failed: ${st.error}`);
+        return { hub: h, url: `http://127.0.0.1:${st.port}` };
+      };
+      const startHubB = async (extraOpts = {}) => {
+        const h = createHub({
+          dataDir: obDirB,
+          adapter: makeRecAdapter(deliveredToB),
+          wakeJumpThresholdMs: 30000,
+          enableWakeHello: true,
+          ...extraOpts,
+        });
+        const st = await h.startFederation();
+        assert.equal(st.ok, true, `ob-hub-b federation failed: ${st.error}`);
+        return { hub: h, url: `http://127.0.0.1:${st.port}` };
+      };
+
+      const startedA = await startHubA();
+      hubA = startedA.hub;
+      const urlA = startedA.url;
+      const startedB = await startHubB({ enableWakeHello: false });
+      hubB = startedB.hub;
+      const urlB = startedB.url;
+      const tokenA = hubA.ops.getPairInfo().token;
+      const tokenB = hubB.ops.getPairInfo().token;
+
+      // Pair mutually & register target worker on hub-b
+      const workerBConv = randomUUID();
+      hubB.ops.registerAgent({ name: 'laptop-lead', conversationId: workerBConv, agentType: 'lead', status: 'online' });
+      await hubA.ops.peers({ op: 'add', name: 'ob-hub-b', url: urlB, token: tokenB, ping: true });
+      await hubB.ops.peers({ op: 'add', name: 'ob-hub-a', url: urlA, token: tokenA, ping: true });
+
+      // 27a. Permanent errors (404 unknown agent, 401 bad token) must NOT be queued
+      const perm404 = await hubA.ops.sendToAgent({
+        target: 'ob-hub-b:does-not-exist',
+        from: 'media-worker',
+        title: 'Unknown target',
+        message: 'Should fail permanently without queuing',
+      });
+      assert.equal(perm404.ok, false);
+      assert.equal(perm404.queued, false);
+      assert.equal(hubA.ops.listOutbox({ status: 'queued' }).queuedCount, 0, '404 must never enqueue into outbox');
+
+      await hubA.ops.peers({ op: 'add', name: 'bad-auth-peer', url: urlB, token: 'wrong-token-1234567890', ping: false });
+      const perm401 = await hubA.ops.sendToAgent({
+        target: 'bad-auth-peer:laptop-lead',
+        from: 'media-worker',
+        title: 'Bad auth',
+        message: 'Should fail 401 without queuing',
+      });
+      assert.equal(perm401.ok, false);
+      assert.equal(perm401.queued, false);
+      assert.equal(hubA.ops.listOutbox({ status: 'queued' }).queuedCount, 0, '401 must never enqueue into outbox');
+      await hubA.ops.peers({ op: 'remove', name: 'bad-auth-peer' });
+
+      // 27b. Take hub-b offline (simulating sleeping laptop), enqueue 2 FIFO messages, verify SQLite durability across hub-a restart
+      hubB.stop();
+      hubB = null;
+
+      const obThread = `outbox-thread-${randomUUID().slice(0, 8)}`;
+      const q1 = await hubA.ops.sendToAgent({
+        target: 'ob-hub-b:laptop-lead',
+        from: 'media-worker',
+        kind: 'report',
+        threadId: obThread,
+        title: 'Report 1',
+        message: 'FIRST_FIFO_MESSAGE',
+      });
+      assert.equal(q1.ok, true, 'Transient offline failure must return ok: true with queued: true');
+      assert.equal(q1.queued, true);
+      assert.equal(q1.delivered, false);
+      assert.ok(q1.deliveryId, 'Queued response must include deliveryId');
+      assert.equal(q1.delivery.ok, false);
+      assert.equal(q1.delivery.queued, true);
+      assert.equal(q1.delivery.status, 'queued');
+
+      const q2 = await hubA.ops.sendToAgent({
+        target: 'ob-hub-b:laptop-lead',
+        from: 'media-worker',
+        kind: 'report',
+        threadId: obThread,
+        title: 'Report 2',
+        message: 'SECOND_FIFO_MESSAGE',
+      });
+      assert.equal(q2.ok, true);
+      assert.equal(q2.queued, true);
+      assert.equal(hubA.ops.status().counts.outboxQueued, 2);
+      assert.equal((await hubA.ops.peers({ op: 'list' })).peers[0].queuedCount, 2);
+
+      // Restart hub-a on the same SQLite state.db -> queued messages must survive cleanly
+      hubA.stop();
+      const restartedA = await startHubA();
+      hubA = restartedA.hub;
+      const restartedUrlA = restartedA.url;
+      assert.equal(hubA.ops.status().counts.outboxQueued, 2, 'Queued outbox items must survive daemon restart in SQLite');
+      const reloadedOutbox = hubA.ops.listOutbox({ peer: 'ob-hub-b', status: 'queued' });
+      assert.equal(reloadedOutbox.count, 2);
+      assert.equal(reloadedOutbox.items[0].deliveryId, q1.deliveryId);
+      assert.equal(reloadedOutbox.items[1].deliveryId, q2.deliveryId);
+
+      // Verify HTTP GET /api/federation/outbox and POST /api/federation/outbox/flush routes
+      const { createHttpHandler } = await import(pathToFileURL(CORE_HTTP_MJS).href);
+      httpSrvA = createHttpServer(createHttpHandler(hubA));
+      await new Promise((r) => httpSrvA.listen(0, '127.0.0.1', r));
+      const httpPortA = httpSrvA.address().port;
+      const obHttpList = await (await fetch(`http://127.0.0.1:${httpPortA}/api/federation/outbox`)).json();
+      assert.equal(obHttpList.ok, true);
+      assert.equal(obHttpList.queuedCount, 2);
+      assert.equal(obHttpList.items.length, 2);
+      const obHttpFlushOffline = await (await fetch(`http://127.0.0.1:${httpPortA}/api/federation/outbox/flush`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ peer: 'ob-hub-b', force: true }),
+      })).json();
+      assert.equal(obHttpFlushOffline.ok, true);
+      assert.equal(obHttpFlushOffline.remaining, 2, 'Manual flush while peer still offline must keep both items queued');
+
+      // 27c. Bring hub-b back online and run scheduled backoff retry tick -> strict FIFO delivery + sender Inbox updated to delivered
+      hubB = (await startHubB({ enableWakeHello: false })).hub;
+      // Update hub-b's pointer to hub-a's restarted port
+      await hubB.ops.peers({ op: 'update', name: 'ob-hub-a', url: restartedUrlA, ping: false });
+
+      // Before nextRetryAt (bumped to +30s after manual offline flush attempt #2), non-forced tick at +20s must respect backoff
+      await hubA.ops.tick({ nowMs: Date.now() + 20000 });
+      assert.equal(deliveredToB.length, 0, 'Non-forced tick before 30s second backoff must wait');
+      assert.equal(hubA.ops.status().counts.outboxQueued, 2);
+
+      // Advance clock past 30s second backoff -> both messages deliver in strict FIFO order
+      await hubA.ops.tick({ nowMs: Date.now() + 35000 });
+      assert.equal(hubA.ops.status().counts.outboxQueued, 0, 'Both messages must drain on backoff tick once peer is online');
+      assert.equal(deliveredToB.length, 2);
+      assert.ok(deliveredToB[0].body.includes('FIRST_FIFO_MESSAGE'), 'Message 1 must arrive first (FIFO)');
+      assert.ok(deliveredToB[1].body.includes('SECOND_FIFO_MESSAGE'), 'Message 2 must arrive second (FIFO)');
+
+      // Verify sender Inbox notifications updated in-place from queued -> delivered
+      const senderInbox = hubA.ops.inbox({ threadId: obThread, limit: 10 }).items;
+      const notif1 = senderInbox.find((n) => n.id === q1.notification.id);
+      const notif2 = senderInbox.find((n) => n.id === q2.notification.id);
+      assert.equal(notif1?.delivery?.ok, true);
+      assert.equal(notif1?.delivery?.queued, false);
+      assert.equal(notif1?.delivery?.status, 'delivered');
+      assert.equal(notif2?.delivery?.ok, true);
+      assert.equal(notif2?.delivery?.status, 'delivered');
+
+      // 27d. Receiver-side idempotent deduplication (same deliveryId twice + across receiver restart)
+      const dupDeliveryId = randomUUID();
+      const dupPayload = {
+        deliveryId: dupDeliveryId,
+        targetAgent: 'laptop-lead',
+        from: 'ob-hub-a:media-worker',
+        fromNode: 'ob-hub-a',
+        kind: 'report',
+        title: 'Idempotent Check',
+        message: 'ONLY_ONCE_PAYLOAD',
+        threadId: obThread,
+      };
+      const prevCount = deliveredToB.length;
+      const firstDeliver = await (await fetch(`${urlB}/api/federation/deliver`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenB}`, 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify(dupPayload),
+      })).json();
+      assert.equal(firstDeliver.ok, true);
+      assert.ok(!firstDeliver.duplicate);
+      assert.equal(deliveredToB.length, prevCount + 1);
+
+      const secondDeliver = await (await fetch(`${urlB}/api/federation/deliver`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenB}`, 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify(dupPayload),
+      })).json();
+      assert.equal(secondDeliver.ok, true);
+      assert.equal(secondDeliver.duplicate, true, 'Duplicate deliveryId must return duplicate: true');
+      assert.equal(deliveredToB.length, prevCount + 1, 'Duplicate deliveryId must NOT double-wake target agent');
+
+      // Restart hub-b and replay exact same deliveryId -> durable SQLite federation_dedupe must still suppress it
+      hubB.stop();
+      hubB = (await startHubB({ enableWakeHello: false })).hub;
+      const thirdDeliver = await (await fetch(`${urlB}/api/federation/deliver`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenB}`, 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify(dupPayload),
+      })).json();
+      assert.equal(thirdDeliver.ok, true);
+      assert.equal(thirdDeliver.duplicate, true, 'SQLite federation_dedupe must survive receiver restart');
+      assert.equal(deliveredToB.length, prevCount + 1, 'Post-restart duplicate must NOT double-wake target agent');
+
+      // 27e. Instant flush on inbound peer activity (ignoring 10-minute backoff!)
+      hubA.stop();
+      hubA = (await startHubA({ outboxBackoffMs: [600000] })).hub;
+      const urlA2 = `http://127.0.0.1:${hubA.ops.status().federation.port}`;
+      await hubB.ops.peers({ op: 'update', name: 'ob-hub-a', url: urlA2, ping: false });
+
+      hubB.stop();
+      hubB = null;
+      const qWake = await hubA.ops.sendToAgent({
+        target: 'ob-hub-b:laptop-lead',
+        from: 'media-worker',
+        title: 'Wake Instant Flush',
+        message: 'INSTANT_WAKE_PAYLOAD',
+      });
+      assert.equal(qWake.queued, true);
+      assert.equal(hubA.ops.status().counts.outboxQueued, 1);
+
+      hubB = (await startHubB({ enableWakeHello: false })).hub;
+      // Hub-b pings hub-a (inbound authenticated GET /api/federation/info with X-Hub-From-Node: ob-hub-b)
+      const pingFromB = await hubB.ops.peers({ op: 'ping', name: 'ob-hub-a' });
+      assert.equal(pingFromB.ok, true);
+      // Wait up to 2s for async instant wake-flush to drain qWake despite 10-minute backoff
+      for (let i = 0; i < 40 && hubA.ops.status().counts.outboxQueued > 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(hubA.ops.status().counts.outboxQueued, 0, 'Inbound peer ping must immediately flush queued outbox ignoring backoff');
+      assert.ok(deliveredToB.some((m) => m.body.includes('INSTANT_WAKE_PAYLOAD')));
+
+      // 27f. Portable sleep-wake clock-jump detector triggers wake hello ping -> remote hub flushes immediately
+      hubB.stop();
+      hubB = null;
+      const qSleep = await hubA.ops.sendToAgent({
+        target: 'ob-hub-b:laptop-lead',
+        from: 'media-worker',
+        title: 'After Sleep Wake',
+        message: 'SLEEP_WAKE_HELLO_PAYLOAD',
+      });
+      assert.equal(qSleep.queued, true);
+
+      hubB = (await startHubB({ enableWakeHello: true, wakeJumpThresholdMs: 30000 })).hub;
+      // Wait briefly if startup hello already flushed it; if not, test explicit clock jump too
+      for (let i = 0; i < 40 && hubA.ops.status().counts.outboxQueued > 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(hubA.ops.status().counts.outboxQueued, 0, 'Startup wake hello must flush peer outbox');
+      assert.ok(deliveredToB.some((m) => m.body.includes('SLEEP_WAKE_HELLO_PAYLOAD')));
+
+      // Now explicitly test wall-clock sleep jump while hub-b stays running:
+      // enqueue while blocking? Stop hub-b's server? Better: pause by using a second tick jump after queuing while hub-b stopped & restarted with enableWakeHello: false then enabled!
+      hubB.stop();
+      hubB = null;
+      const qJump = await hubA.ops.sendToAgent({
+        target: 'ob-hub-b:laptop-lead',
+        from: 'media-worker',
+        title: 'Clock Jump Wake',
+        message: 'CLOCK_JUMP_WAKE_PAYLOAD',
+      });
+      assert.equal(qJump.queued, true);
+      // Start hub-b WITHOUT startup ping (peers temporarily empty? No, pass enableWakeHello: true and verify via clock jump on a fresh hub-b whose peer was added after startup)
+      const obDirB2 = join(tmpDir, 'outbox-hub-b-jump');
+      const jumpDelivered = [];
+      execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'ob-hub-b', '--port', String(portB), '--host', '127.0.0.1', '--data-dir', obDirB2, '--json']);
+      const hubBJump = createHub({
+        dataDir: obDirB2,
+        adapter: makeRecAdapter(jumpDelivered),
+        wakeJumpThresholdMs: 30000,
+        enableWakeHello: true,
+      });
+      try {
+        const stJump = await hubBJump.startFederation();
+        assert.equal(stJump.ok, true);
+        // Sync hub-b's token into hub-a's peer entry so hub-a can deliver to hubBJump
+        await hubA.ops.peers({ op: 'add', name: 'ob-hub-b', url: urlB, token: hubBJump.ops.getPairInfo().token, ping: false });
+        hubBJump.ops.registerAgent({ name: 'laptop-lead', conversationId: randomUUID(), agentType: 'lead', status: 'online' });
+        await hubBJump.ops.peers({ op: 'add', name: 'ob-hub-a', url: urlA2, token: tokenA, ping: false });
+
+        const baseNow = Date.now();
+        await hubBJump.ops.tick({ nowMs: baseNow });
+        assert.equal(hubA.ops.status().counts.outboxQueued, 1, 'Normal first tick must not trigger wake hello');
+
+        // Simulate 60-second laptop sleep jump (> 30s wakeJumpThresholdMs)
+        await hubBJump.ops.tick({ nowMs: baseNow + 60000 });
+        for (let i = 0; i < 40 && hubA.ops.status().counts.outboxQueued > 0; i++) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(hubA.ops.status().counts.outboxQueued, 0, 'Wall-clock sleep jump must trigger wake hello and flush peer outbox');
+        assert.ok(jumpDelivered.some((m) => m.body.includes('CLOCK_JUMP_WAKE_PAYLOAD')));
+      } finally {
+        hubBJump.stop();
+      }
+
+      // 27g. TTL expiry & queue cap enforcement (outboxMaxPerPeer: 5)
+      hubA.stop();
+      hubA = (await startHubA({ outboxTtlMs: 5000, outboxBackoffMs: [60000], outboxMaxPerPeer: 2, outboxMaxTotal: 5 })).hub;
+      const cap1 = await hubA.ops.sendToAgent({ target: 'ob-hub-b:laptop-lead', from: 'w', title: 'Cap 1', message: 'cap-1' });
+      const cap2 = await hubA.ops.sendToAgent({ target: 'ob-hub-b:laptop-lead', from: 'w', title: 'Cap 2', message: 'cap-2' });
+      const cap3 = await hubA.ops.sendToAgent({ target: 'ob-hub-b:laptop-lead', from: 'w', title: 'Cap 3', message: 'cap-3' });
+      assert.equal(cap1.queued, true);
+      assert.equal(cap2.queued, true);
+      assert.equal(cap3.ok, false, 'Exceeding outboxMaxPerPeer must return ok: false instead of bloating DB');
+      assert.equal(cap3.queued, false);
+      assert.match(String(cap3.error || ''), /outbox limit/i);
+
+      // Advance clock past 5s TTL -> both queued items expire and update Inbox notifications
+      await hubA.ops.tick({ nowMs: Date.now() + 10000 });
+      assert.equal(hubA.ops.status().counts.outboxQueued, 0, 'Expired items must leave queued state');
+      const expItems = hubA.ops.listOutbox({ peer: 'ob-hub-b', status: 'expired' });
+      assert.equal(expItems.count, 2);
+      const expNotif = hubA.ops.inbox({ limit: 50 }).items.find((n) => n.id === cap1.notification.id);
+      assert.equal(expNotif?.delivery?.status, 'expired');
+      assert.equal(expNotif?.delivery?.queued, false);
+
+      console.log('[test-isolated] Durable federation outbox queue, FIFO backoff, instant wake-flush, sleep-jump hello, dedupe, cap & TTL expiry verified.');
+    } finally {
+      if (httpSrvA) await new Promise((r) => httpSrvA.close(r));
+      if (hubA) hubA.stop();
+      if (hubB) hubB.stop();
+      if (savedFedEnabled === undefined) delete process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+      else process.env.PERSONAL_HUB_FEDERATION_ENABLED = savedFedEnabled;
+      if (savedFedDiscovery === undefined) delete process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+      else process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = savedFedDiscovery;
+      if (savedFedHost === undefined) delete process.env.PERSONAL_HUB_FEDERATION_HOST;
+      else process.env.PERSONAL_HUB_FEDERATION_HOST = savedFedHost;
+      if (savedFedPort === undefined) delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+      else process.env.PERSONAL_HUB_FEDERATION_PORT = savedFedPort;
     }
   }
 

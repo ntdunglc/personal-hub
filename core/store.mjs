@@ -491,6 +491,42 @@ const SCHEMA_SQL = `
     completed_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_fed_transfers_created ON federation_transfers(created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS federation_outbox (
+    delivery_id TEXT PRIMARY KEY,
+    peer_name TEXT NOT NULL,
+    target_agent TEXT NOT NULL,
+    from_agent TEXT NOT NULL,
+    from_node TEXT,
+    kind TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    in_reply_to TEXT,
+    payload_json TEXT,
+    notification_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    next_retry_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    delivered_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_fed_outbox_status_retry ON federation_outbox(status, next_retry_at);
+  CREATE INDEX IF NOT EXISTS idx_fed_outbox_peer_status_created ON federation_outbox(peer_name, status, created_at ASC);
+
+  CREATE TABLE IF NOT EXISTS federation_dedupe (
+    delivery_id TEXT PRIMARY KEY,
+    from_node TEXT,
+    target_agent TEXT,
+    notification_id TEXT,
+    thread_id TEXT,
+    received_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_fed_dedupe_received ON federation_dedupe(received_at DESC);
 `;
 
 /** Create a WAL-mode SQLite store for Personal Hub with targeted row-level persistence and legacy state.json migration. */
@@ -615,6 +651,169 @@ export function createStore({
       SELECT id FROM federation_transfers ORDER BY created_at DESC LIMIT ?
     )
   `);
+
+  const stmtUpsertOutbox = db.prepare(`
+    INSERT INTO federation_outbox (
+      delivery_id, peer_name, target_agent, from_agent, from_node,
+      kind, topic, title, message, thread_id, in_reply_to, payload_json,
+      notification_id, status, attempts, last_error,
+      created_at, next_retry_at, expires_at, updated_at, delivered_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(delivery_id) DO UPDATE SET
+      status = excluded.status,
+      attempts = excluded.attempts,
+      last_error = excluded.last_error,
+      next_retry_at = excluded.next_retry_at,
+      expires_at = excluded.expires_at,
+      updated_at = excluded.updated_at,
+      delivered_at = excluded.delivered_at
+  `);
+  const stmtGetOutbox = db.prepare(`
+    SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+           kind, topic, title, message, thread_id, in_reply_to, payload_json,
+           notification_id, status, attempts, last_error,
+           created_at, next_retry_at, expires_at, updated_at, delivered_at
+    FROM federation_outbox
+    WHERE delivery_id = ?
+  `);
+  const stmtListQueuedOutboxForPeer = db.prepare(`
+    SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+           kind, topic, title, message, thread_id, in_reply_to, payload_json,
+           notification_id, status, attempts, last_error,
+           created_at, next_retry_at, expires_at, updated_at, delivered_at
+    FROM federation_outbox
+    WHERE peer_name = ? AND status = 'queued'
+    ORDER BY created_at ASC, rowid ASC
+    LIMIT ?
+  `);
+  const stmtListQueuedPeers = db.prepare(`
+    SELECT DISTINCT peer_name
+    FROM federation_outbox
+    WHERE status = 'queued'
+    ORDER BY peer_name ASC
+  `);
+  const stmtCountQueuedOutbox = db.prepare(`
+    SELECT COUNT(*) AS n FROM federation_outbox WHERE status = 'queued'
+  `);
+  const stmtCountQueuedOutboxForPeer = db.prepare(`
+    SELECT COUNT(*) AS n FROM federation_outbox WHERE peer_name = ? AND status = 'queued'
+  `);
+  const stmtCountQueuedOutboxByPeer = db.prepare(`
+    SELECT peer_name, COUNT(*) AS n
+    FROM federation_outbox
+    WHERE status = 'queued'
+    GROUP BY peer_name
+  `);
+  const stmtListOutboxAll = db.prepare(`
+    SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+           kind, topic, title, message, thread_id, in_reply_to, payload_json,
+           notification_id, status, attempts, last_error,
+           created_at, next_retry_at, expires_at, updated_at, delivered_at
+    FROM federation_outbox
+    ORDER BY CASE WHEN status = 'queued' THEN 0 ELSE 1 END ASC, created_at DESC
+    LIMIT ?
+  `);
+  const stmtListOutboxByPeer = db.prepare(`
+    SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+           kind, topic, title, message, thread_id, in_reply_to, payload_json,
+           notification_id, status, attempts, last_error,
+           created_at, next_retry_at, expires_at, updated_at, delivered_at
+    FROM federation_outbox
+    WHERE peer_name = ?
+    ORDER BY CASE WHEN status = 'queued' THEN 0 ELSE 1 END ASC, created_at DESC
+    LIMIT ?
+  `);
+  const stmtListOutboxByStatus = db.prepare(`
+    SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+           kind, topic, title, message, thread_id, in_reply_to, payload_json,
+           notification_id, status, attempts, last_error,
+           created_at, next_retry_at, expires_at, updated_at, delivered_at
+    FROM federation_outbox
+    WHERE status = ?
+    ORDER BY created_at ASC, rowid ASC
+    LIMIT ?
+  `);
+  const stmtListOutboxByPeerStatus = db.prepare(`
+    SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+           kind, topic, title, message, thread_id, in_reply_to, payload_json,
+           notification_id, status, attempts, last_error,
+           created_at, next_retry_at, expires_at, updated_at, delivered_at
+    FROM federation_outbox
+    WHERE peer_name = ? AND status = ?
+    ORDER BY created_at ASC, rowid ASC
+    LIMIT ?
+  `);
+  const stmtPruneTerminalOutbox = db.prepare(`
+    DELETE FROM federation_outbox
+    WHERE status != 'queued'
+      AND delivery_id NOT IN (
+        SELECT delivery_id FROM federation_outbox
+        WHERE status != 'queued'
+        ORDER BY updated_at DESC
+        LIMIT ?
+      )
+  `);
+
+  const stmtGetDedupe = db.prepare(`
+    SELECT delivery_id, from_node, target_agent, notification_id, thread_id, received_at
+    FROM federation_dedupe
+    WHERE delivery_id = ?
+  `);
+  const stmtUpsertDedupe = db.prepare(`
+    INSERT INTO federation_dedupe (delivery_id, from_node, target_agent, notification_id, thread_id, received_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(delivery_id) DO NOTHING
+  `);
+  const stmtPruneDedupeOlderThan = db.prepare(`
+    DELETE FROM federation_dedupe WHERE received_at < ?
+  `);
+  const stmtPruneDedupeCap = db.prepare(`
+    DELETE FROM federation_dedupe
+    WHERE delivery_id NOT IN (
+      SELECT delivery_id FROM federation_dedupe ORDER BY received_at DESC LIMIT ?
+    )
+  `);
+
+  function rowToOutboxItem(row) {
+    if (!row) return null;
+    return {
+      deliveryId: String(row.delivery_id),
+      peerName: String(row.peer_name),
+      peer: String(row.peer_name),
+      targetAgent: String(row.target_agent),
+      fromAgent: String(row.from_agent),
+      fromNode: row.from_node ? String(row.from_node) : '',
+      kind: String(row.kind || 'direct'),
+      topic: String(row.topic || 'agent.direct'),
+      title: String(row.title || ''),
+      message: String(row.message || ''),
+      threadId: String(row.thread_id || ''),
+      inReplyTo: row.in_reply_to ? String(row.in_reply_to) : '',
+      payload: row.payload_json ? safeJsonParse(row.payload_json, null) : null,
+      notificationId: String(row.notification_id || ''),
+      status: String(row.status || 'queued'),
+      attempts: Number(row.attempts) || 1,
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdAt: Number(row.created_at) || 0,
+      nextRetryAt: Number(row.next_retry_at) || 0,
+      expiresAt: Number(row.expires_at) || 0,
+      updatedAt: Number(row.updated_at) || 0,
+      deliveredAt: row.delivered_at !== null && row.delivered_at !== undefined ? Number(row.delivered_at) : null,
+    };
+  }
+
+  function rowToDedupe(row) {
+    if (!row) return null;
+    return {
+      deliveryId: String(row.delivery_id),
+      fromNode: row.from_node ? String(row.from_node) : '',
+      targetAgent: row.target_agent ? String(row.target_agent) : '',
+      notificationId: row.notification_id ? String(row.notification_id) : '',
+      threadId: row.thread_id ? String(row.thread_id) : '',
+      receivedAt: Number(row.received_at) || 0,
+    };
+  }
 
   function rowToTransfer(row) {
     if (!row) return null;
@@ -987,6 +1186,120 @@ export function createStore({
       return stmtListTransfers.all(n).map(rowToTransfer).filter(Boolean);
     },
 
+    upsertOutboxItem(item) {
+      if (closed || !item || !item.deliveryId) return;
+      const now = Date.now();
+      runInTransaction(() => {
+        stmtUpsertOutbox.run(
+          String(item.deliveryId),
+          String(item.peerName || item.peer || ''),
+          String(item.targetAgent || ''),
+          String(item.fromAgent || 'personal-hub'),
+          item.fromNode ? String(item.fromNode) : null,
+          String(item.kind || 'direct'),
+          String(item.topic || 'agent.direct'),
+          String(item.title || ''),
+          String(item.message || ''),
+          String(item.threadId || ''),
+          item.inReplyTo ? String(item.inReplyTo) : null,
+          item.payload !== undefined && item.payload !== null ? JSON.stringify(item.payload) : null,
+          String(item.notificationId || ''),
+          String(item.status || 'queued'),
+          Number(item.attempts) || 1,
+          item.lastError ? String(item.lastError) : null,
+          Number(item.createdAt) || now,
+          Number(item.nextRetryAt) || now,
+          Number(item.expiresAt) || now,
+          Number(item.updatedAt) || now,
+          item.deliveredAt !== undefined && item.deliveredAt !== null ? Number(item.deliveredAt) : null
+        );
+        if (item.status && item.status !== 'queued') {
+          stmtPruneTerminalOutbox.run(500);
+        }
+      });
+      enforceDbPermissions(dbPath);
+    },
+
+    getOutboxItem(deliveryId) {
+      if (closed || !deliveryId) return null;
+      return rowToOutboxItem(stmtGetOutbox.get(String(deliveryId)));
+    },
+
+    listQueuedOutboxForPeer(peerName, limit = 250) {
+      if (closed || !peerName) return [];
+      const n = Math.min(1000, Math.max(1, Number(limit) || 250));
+      return stmtListQueuedOutboxForPeer.all(String(peerName), n).map(rowToOutboxItem).filter(Boolean);
+    },
+
+    listQueuedOutboxPeers() {
+      if (closed) return [];
+      return stmtListQueuedPeers.all().map((r) => String(r.peer_name)).filter(Boolean);
+    },
+
+    countQueuedOutbox() {
+      if (closed) return 0;
+      return Number(stmtCountQueuedOutbox.get()?.n || 0);
+    },
+
+    countQueuedOutboxForPeer(peerName) {
+      if (closed || !peerName) return 0;
+      return Number(stmtCountQueuedOutboxForPeer.get(String(peerName))?.n || 0);
+    },
+
+    countQueuedOutboxByPeer() {
+      if (closed) return {};
+      const out = {};
+      for (const r of stmtCountQueuedOutboxByPeer.all()) {
+        if (r?.peer_name) out[String(r.peer_name)] = Number(r.n) || 0;
+      }
+      return out;
+    },
+
+    listOutbox({ peer = '', status = '', limit = 100 } = {}) {
+      if (closed) return [];
+      const n = Math.min(500, Math.max(1, Number(limit) || 100));
+      const cleanPeer = String(peer || '').trim();
+      const cleanStatus = String(status || '').trim().toLowerCase();
+      let rows;
+      if (cleanPeer && cleanStatus) {
+        rows = stmtListOutboxByPeerStatus.all(cleanPeer, cleanStatus, n);
+      } else if (cleanPeer) {
+        rows = stmtListOutboxByPeer.all(cleanPeer, n);
+      } else if (cleanStatus) {
+        rows = stmtListOutboxByStatus.all(cleanStatus, n);
+      } else {
+        rows = stmtListOutboxAll.all(n);
+      }
+      return rows.map(rowToOutboxItem).filter(Boolean);
+    },
+
+    getInboundDedupe(deliveryId) {
+      if (closed || !deliveryId) return null;
+      return rowToDedupe(stmtGetDedupe.get(String(deliveryId)));
+    },
+
+    recordInboundDedupe({ deliveryId, fromNode = '', targetAgent = '', notificationId = '', threadId = '', receivedAt = Date.now() } = {}) {
+      if (closed || !deliveryId) return;
+      stmtUpsertDedupe.run(
+        String(deliveryId),
+        fromNode ? String(fromNode) : null,
+        targetAgent ? String(targetAgent) : null,
+        notificationId ? String(notificationId) : null,
+        threadId ? String(threadId) : null,
+        Number(receivedAt) || Date.now()
+      );
+      enforceDbPermissions(dbPath);
+    },
+
+    pruneInboundDedupe({ maxAgeMs = 14 * 24 * 60 * 60 * 1000, maxRows = 10000, nowMs = Date.now() } = {}) {
+      if (closed) return;
+      const cutoff = Math.max(0, Number(nowMs) - Math.max(0, Number(maxAgeMs) || 0));
+      runInTransaction(() => {
+        stmtPruneDedupeOlderThan.run(cutoff);
+        if (maxRows > 0) stmtPruneDedupeCap.run(maxRows);
+      });
+    },
+
     getMeta(key) {
       if (closed) return null;
       return stmtGetMeta.get(String(key))?.value ?? null;
@@ -1193,6 +1506,49 @@ export function readStoreSnapshot(dataDir) {
         }
       } catch {}
 
+      const outbox = [];
+      const queuedOutboxByPeer = {};
+      try {
+        for (const row of db.prepare(`
+          SELECT delivery_id, peer_name, target_agent, from_agent, from_node,
+                 kind, topic, title, message, thread_id, in_reply_to, payload_json,
+                 notification_id, status, attempts, last_error,
+                 created_at, next_retry_at, expires_at, updated_at, delivered_at
+          FROM federation_outbox
+          ORDER BY CASE WHEN status = 'queued' THEN 0 ELSE 1 END ASC, created_at DESC
+          LIMIT 200
+        `).all()) {
+          const item = {
+            deliveryId: String(row.delivery_id),
+            peerName: String(row.peer_name),
+            peer: String(row.peer_name),
+            targetAgent: String(row.target_agent),
+            fromAgent: String(row.from_agent),
+            fromNode: row.from_node ? String(row.from_node) : '',
+            kind: String(row.kind || 'direct'),
+            topic: String(row.topic || 'agent.direct'),
+            title: String(row.title || ''),
+            message: String(row.message || ''),
+            threadId: String(row.thread_id || ''),
+            inReplyTo: row.in_reply_to ? String(row.in_reply_to) : '',
+            payload: row.payload_json ? safeJsonParse(row.payload_json, null) : null,
+            notificationId: String(row.notification_id || ''),
+            status: String(row.status || 'queued'),
+            attempts: Number(row.attempts) || 1,
+            lastError: row.last_error ? String(row.last_error) : null,
+            createdAt: Number(row.created_at) || 0,
+            nextRetryAt: Number(row.next_retry_at) || 0,
+            expiresAt: Number(row.expires_at) || 0,
+            updatedAt: Number(row.updated_at) || 0,
+            deliveredAt: row.delivered_at !== null && row.delivered_at !== undefined ? Number(row.delivered_at) : null,
+          };
+          outbox.push(item);
+          if (item.status === 'queued') {
+            queuedOutboxByPeer[item.peerName] = (queuedOutboxByPeer[item.peerName] || 0) + 1;
+          }
+        }
+      } catch {}
+
       return {
         storage: 'sqlite',
         storagePath: dbPath,
@@ -1204,6 +1560,8 @@ export function readStoreSnapshot(dataDir) {
         peers,
         federation,
         transfers,
+        outbox,
+        queuedOutboxByPeer,
       };
     } finally {
       try { db.close(); } catch {}

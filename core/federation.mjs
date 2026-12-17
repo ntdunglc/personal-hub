@@ -396,6 +396,7 @@ export function createFederationServer({
   onDeliver,
   onPairPin,
   onReceiveFile,
+  onPeerActivity,
   onLog = () => {},
   rateLimitMax,
   authRateLimitMax,
@@ -556,14 +557,32 @@ export function createFederationServer({
       );
     }
 
+    const headerFromNodeRaw = decodeHeaderVal(req.headers?.['x-hub-from-node']);
+    const headerFromNode = headerFromNodeRaw ? sanitizeNodeName(headerFromNodeRaw) : '';
+    const notifyPeerActivity = (extraFromNode = '') => {
+      if (typeof onPeerActivity !== 'function') return;
+      const node = extraFromNode ? sanitizeNodeName(extraFromNode) : headerFromNode;
+      try {
+        Promise.resolve(
+          onPeerActivity({
+            fromNode: node,
+            remoteIp,
+            route: pathname,
+          })
+        ).catch(() => {});
+      } catch {}
+    };
+
     if (isInfo) {
       stats.infoRequests += 1;
+      notifyPeerActivity();
       const info = typeof getInfo === 'function' ? getInfo() : {};
       return sendJson(res, 200, { ok: true, ...info });
     }
 
     if (isAgents) {
       stats.agentsRequests += 1;
+      notifyPeerActivity();
       const agents = typeof getDiscoverableAgents === 'function' ? getDiscoverableAgents() : [];
       const info = typeof getInfo === 'function' ? getInfo() : {};
       return sendJson(res, 200, {
@@ -694,6 +713,7 @@ export function createFederationServer({
       }
 
       const fromNode = sanitizeNodeName(decodeHeaderVal(req.headers?.['x-hub-from-node']));
+      notifyPeerActivity(fromNode);
       const fromAgent = decodeHeaderVal(req.headers?.['x-hub-from-agent']) || 'personal-hub';
       const targetAgent = decodeHeaderVal(req.headers?.['x-hub-target-agent']);
       const threadId = decodeHeaderVal(req.headers?.['x-hub-thread-id']);
@@ -747,6 +767,7 @@ export function createFederationServer({
     }
 
     try {
+      notifyPeerActivity(body?.fromNode || '');
       const result = await onDeliver(body);
       const status =
         result && result.ok === false && Number.isInteger(result.statusCode)
@@ -850,12 +871,26 @@ export function createFederationServer({
   };
 }
 
-async function peerFetchJson(url, { method = 'GET', token, body = null, timeoutMs = 3000 } = {}) {
+/** Classify whether a failed peerFetchJson response is transient/retryable (offline peer, timeout, 429, 5xx) vs permanent (400/401/403/404). */
+export function isTransientFederationError(res) {
+  if (!res || typeof res !== 'object') return true;
+  if (res.ok && res.data?.ok !== false) return false;
+  const status = Number(res.status || 0);
+  if (status === 0) return true;
+  if (status === 408 || status === 429) return true;
+  if (status >= 500 && status <= 599) return true;
+  return false;
+}
+
+async function peerFetchJson(url, { method = 'GET', token, body = null, timeoutMs = 3000, fromNode = '' } = {}) {
   const startedAt = Date.now();
   const headers = {
     Authorization: `Bearer ${String(token || '')}`,
     Accept: 'application/json',
   };
+  if (fromNode) {
+    headers['X-Hub-From-Node'] = encodeHeaderVal(fromNode);
+  }
   const init = {
     method,
     headers,
@@ -894,28 +929,31 @@ async function peerFetchJson(url, { method = 'GET', token, body = null, timeoutM
   }
 }
 
-export function fetchPeerInfo(peer, { timeoutMs = 3000 } = {}) {
+export function fetchPeerInfo(peer, { timeoutMs = 3000, fromNode = '' } = {}) {
   return peerFetchJson(`${peer.url}/api/federation/info`, {
     method: 'GET',
     token: peer.token,
     timeoutMs,
+    fromNode,
   });
 }
 
-export function fetchPeerAgents(peer, { timeoutMs = 3000 } = {}) {
+export function fetchPeerAgents(peer, { timeoutMs = 3000, fromNode = '' } = {}) {
   return peerFetchJson(`${peer.url}/api/federation/agents`, {
     method: 'GET',
     token: peer.token,
     timeoutMs,
+    fromNode,
   });
 }
 
-export function deliverToPeer(peer, payload, { timeoutMs = 15000 } = {}) {
+export function deliverToPeer(peer, payload, { timeoutMs = 15000, fromNode = '' } = {}) {
   return peerFetchJson(`${peer.url}/api/federation/deliver`, {
     method: 'POST',
     token: peer.token,
     body: payload,
     timeoutMs,
+    fromNode: fromNode || payload?.fromNode || '',
   });
 }
 

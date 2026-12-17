@@ -37,6 +37,7 @@ import {
   generateFederationToken,
   generatePairingPin,
   hashFileStreaming,
+  isTransientFederationError,
   maskToken,
   normalizeHostOrUrl,
   normalizePeerUrl,
@@ -70,6 +71,11 @@ const MAX_HANDOFF_HISTORY = 50;
 const MAX_REPORTING_DEPTH = 4;
 const DEFAULT_PEER_DISCOVERY_CACHE_TTL_MS = 15000;
 const PEER_DISCOVERY_ERROR_CACHE_MAX_TTL_MS = 3000;
+const DEFAULT_OUTBOX_BACKOFF_MS = [15000, 30000, 60000, 300000, 900000];
+const DEFAULT_OUTBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_OUTBOX_MAX_TOTAL = 500;
+const DEFAULT_OUTBOX_MAX_PER_PEER = 200;
+const DEFAULT_DEDUPE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 const slugify = (s) =>
   String(s || '')
@@ -308,6 +314,14 @@ export function createHub({
   retention,
   tickIntervalMs = 15000,
   peerDiscoveryCacheTtlMs,
+  outboxBackoffMs,
+  outboxTtlMs,
+  outboxMaxTotal,
+  outboxMaxPerPeer,
+  outboxTimeoutMs = 15000,
+  dedupeTtlMs,
+  wakeJumpThresholdMs,
+  enableWakeHello = true,
   federationRateLimitMax,
   federationAuthRateLimitMax,
   federationRateLimitWindowMs,
@@ -915,6 +929,7 @@ export function createHub({
       remoteNodeName: peer.remoteNodeName || '',
       lastSeenAt: peer.lastSeenAt ?? null,
       lastError: peer.lastError || null,
+      queuedCount: store.countQueuedOutboxForPeer(peer.name),
       createdAt: peer.createdAt || 0,
       updatedAt: peer.updatedAt || 0,
     };
@@ -927,6 +942,428 @@ export function createHub({
     if (exact) return exact;
     const byRemote = state.peers.filter((p) => p.remoteNodeName && sanitizeNodeName(p.remoteNodeName) === slug);
     return byRemote.length === 1 ? byRemote[0] : null;
+  }
+
+  function findPeerByActivity({ fromNode = '', remoteIp = '' } = {}) {
+    if (fromNode) {
+      const byName = findConfiguredPeer(fromNode);
+      if (byName) return byName;
+    }
+    const cleanIp = String(remoteIp || '').trim().toLowerCase().replace(/^::ffff:/, '').replace(/^\[|\]$/g, '');
+    if (!cleanIp) return null;
+    const matches = state.peers.filter((p) => {
+      try {
+        const host = new URL(p.url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        return host === cleanIp;
+      } catch {
+        return false;
+      }
+    });
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  const effectiveOutboxBackoffMs = Array.isArray(outboxBackoffMs) && outboxBackoffMs.length
+    ? outboxBackoffMs.map((n) => Math.max(0, Math.floor(Number(n) || 0)))
+    : DEFAULT_OUTBOX_BACKOFF_MS;
+  const effectiveOutboxTtlMs = (() => {
+    if (outboxTtlMs !== undefined && outboxTtlMs !== null) {
+      const n = Number(outboxTtlMs);
+      if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    }
+    const envRaw = process.env.PERSONAL_HUB_OUTBOX_TTL_MS;
+    if (envRaw !== undefined && String(envRaw).trim() !== '') {
+      const n = Number(envRaw);
+      if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    }
+    return DEFAULT_OUTBOX_TTL_MS;
+  })();
+  const effectiveOutboxMaxTotal = Number(outboxMaxTotal) > 0 ? Math.floor(Number(outboxMaxTotal)) : DEFAULT_OUTBOX_MAX_TOTAL;
+  const effectiveOutboxMaxPerPeer = Number(outboxMaxPerPeer) > 0 ? Math.floor(Number(outboxMaxPerPeer)) : DEFAULT_OUTBOX_MAX_PER_PEER;
+  const effectiveOutboxTimeoutMs = Number(outboxTimeoutMs) > 0 ? Math.floor(Number(outboxTimeoutMs)) : 15000;
+  const effectiveDedupeTtlMs = Number(dedupeTtlMs) > 0 ? Math.floor(Number(dedupeTtlMs)) : DEFAULT_DEDUPE_TTL_MS;
+  const effectiveWakeJumpThresholdMs = Number(wakeJumpThresholdMs) > 0
+    ? Math.floor(Number(wakeJumpThresholdMs))
+    : Math.max(tickIntervalMs * 2, 30000);
+
+  const inFlightOutboxPeers = new Map();
+  const pendingForceFlushPeers = new Set();
+  const inFlightInboundDeliveries = new Map();
+  const wakeRetryTimers = new Set();
+  let dedupeInsertCount = 0;
+  let lastTickWallMs = null;
+  let hubStopped = false;
+
+  try {
+    store.pruneInboundDedupe({ maxAgeMs: effectiveDedupeTtlMs });
+  } catch {}
+
+  function computeOutboxBackoffDelay(attempts) {
+    const idx = Math.max(0, Math.min(effectiveOutboxBackoffMs.length - 1, (Number(attempts) || 1) - 1));
+    return effectiveOutboxBackoffMs[idx];
+  }
+
+  function updateNotificationInPlace(notificationId, mutator) {
+    if (!notificationId || typeof mutator !== 'function') return null;
+    const notif = state.notifications.find((n) => n.id === notificationId);
+    if (!notif) return null;
+    mutator(notif);
+    store.updateNotification(notif);
+    return notif;
+  }
+
+  function failQueuedOutboxForPeer(peerName, reason = 'Peer removed') {
+    const slug = sanitizePeerSlug(peerName);
+    if (!slug) return 0;
+    const queued = store.listQueuedOutboxForPeer(slug, 1000);
+    const now = Date.now();
+    for (const item of queued) {
+      item.status = 'failed';
+      item.lastError = reason;
+      item.updatedAt = now;
+      store.upsertOutboxItem(item);
+      updateNotificationInPlace(item.notificationId, (n) => {
+        n.subtitle = `[${item.kind}] → ${item.peerName}:${item.targetAgent} (remote, failed)`;
+        n.delivery = {
+          ...(n.delivery || {}),
+          adapter: 'federation',
+          ok: false,
+          queued: false,
+          status: 'failed',
+          deliveryId: item.deliveryId,
+          peer: item.peerName,
+          attempts: item.attempts,
+          error: reason,
+        };
+      });
+    }
+    if (queued.length) {
+      addLog(`Failed ${queued.length} queued outbox message(s) for peer "${slug}" (${reason})`);
+    }
+    return queued.length;
+  }
+
+  async function flushPeerOutbox(peerName, { force = false, nowMs } = {}) {
+    const slug = sanitizePeerSlug(peerName);
+    if (!slug || hubStopped) {
+      return { peer: slug, attempted: 0, delivered: 0, expired: 0, failed: 0, remaining: 0 };
+    }
+    if (inFlightOutboxPeers.has(slug)) {
+      if (force) pendingForceFlushPeers.add(slug);
+      return inFlightOutboxPeers.get(slug);
+    }
+
+    const runPass = async (passForce, passNowMs) => {
+      const summary = { peer: slug, attempted: 0, delivered: 0, expired: 0, failed: 0, remaining: 0 };
+      const peer = findConfiguredPeer(slug);
+      const items = store.listQueuedOutboxForPeer(slug, effectiveOutboxMaxPerPeer + 50);
+      if (!items.length) return summary;
+
+      if (!peer) {
+        summary.failed = failQueuedOutboxForPeer(slug, 'Peer removed');
+        return summary;
+      }
+
+      const cfg = getEffectiveFederationConfig();
+      for (const item of items) {
+        if (hubStopped) break;
+        const now = Number.isFinite(Number(passNowMs)) ? Number(passNowMs) : Date.now();
+        if (now >= item.expiresAt) {
+          item.status = 'expired';
+          item.lastError = item.lastError || 'Expired after outbox TTL';
+          item.updatedAt = now;
+          store.upsertOutboxItem(item);
+          updateNotificationInPlace(item.notificationId, (n) => {
+            n.subtitle = `[${item.kind}] → ${peer.name}:${item.targetAgent} (remote, expired)`;
+            n.delivery = {
+              ...(n.delivery || {}),
+              adapter: 'federation',
+              ok: false,
+              queued: false,
+              status: 'expired',
+              deliveryId: item.deliveryId,
+              peer: peer.name,
+              attempts: item.attempts,
+              expiresAt: item.expiresAt,
+              error: item.lastError,
+            };
+          });
+          addLog(`Federated outbox [${item.kind}] ${item.fromAgent} → ${peer.name}:${item.targetAgent}: EXPIRED (${item.deliveryId.slice(0, 8)}…)`);
+          summary.expired += 1;
+          continue;
+        }
+
+        if (peer.enabled === false) {
+          // Peer temporarily disabled; keep queued until re-enabled or TTL expiry
+          break;
+        }
+
+        if (!passForce && now < item.nextRetryAt) {
+          // Strict FIFO per peer: do not jump ahead of an older not-yet-due message
+          break;
+        }
+
+        summary.attempted += 1;
+        const outboundFrom = item.fromAgent.includes(':')
+          ? item.fromAgent
+          : `${item.fromNode || cfg.nodeName}:${item.fromAgent}`;
+        const remoteRes = await deliverToPeer(
+          peer,
+          {
+            deliveryId: item.deliveryId,
+            targetAgent: item.targetAgent,
+            from: outboundFrom,
+            fromNode: item.fromNode || cfg.nodeName,
+            kind: item.kind,
+            topic: item.topic,
+            title: item.title,
+            message: item.message,
+            threadId: item.threadId,
+            inReplyTo: item.inReplyTo,
+            payload: item.payload,
+            originalCreatedAt: item.createdAt,
+          },
+          { timeoutMs: effectiveOutboxTimeoutMs, fromNode: cfg.nodeName }
+        );
+        const doneAt = Number.isFinite(Number(passNowMs)) ? Number(passNowMs) : Date.now();
+        item.attempts = (Number(item.attempts) || 1) + 1;
+        item.updatedAt = doneAt;
+
+        const ok = Boolean(remoteRes.ok && remoteRes.data?.ok !== false);
+        if (ok) {
+          item.status = 'delivered';
+          item.deliveredAt = doneAt;
+          item.lastError = null;
+          store.upsertOutboxItem(item);
+          peer.lastSeenAt = doneAt;
+          peer.lastError = null;
+          if (remoteRes.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(remoteRes.data.nodeName);
+          peer.updatedAt = doneAt;
+          store.upsertPeer(peer);
+          const duplicate = Boolean(remoteRes.data?.duplicate);
+          updateNotificationInPlace(item.notificationId, (n) => {
+            n.subtitle = `[${item.kind}] → ${peer.name}:${item.targetAgent} (remote, delivered)`;
+            n.delivery = {
+              adapter: 'federation',
+              ok: true,
+              queued: false,
+              status: 'delivered',
+              deliveryId: item.deliveryId,
+              peer: peer.name,
+              remoteNode: remoteRes.data?.nodeName || peer.remoteNodeName || peer.name,
+              latencyMs: remoteRes.latencyMs,
+              attempts: item.attempts,
+              deliveredAt: doneAt,
+              ...(duplicate ? { duplicate: true } : {}),
+            };
+          });
+          addLog(
+            `Federated outbox [${item.kind}] ${item.fromAgent} → ${peer.name}:${item.targetAgent}: DELIVERED (attempt ${item.attempts}${duplicate ? ', deduplicated' : ''})`
+          );
+          summary.delivered += 1;
+          continue;
+        }
+
+        const errMsg = remoteRes.error || remoteRes.data?.error || 'Remote delivery failed';
+        item.lastError = errMsg;
+        if (!isTransientFederationError(remoteRes)) {
+          item.status = 'failed';
+          store.upsertOutboxItem(item);
+          updateNotificationInPlace(item.notificationId, (n) => {
+            n.subtitle = `[${item.kind}] → ${peer.name}:${item.targetAgent} (remote, failed)`;
+            n.delivery = {
+              ...(n.delivery || {}),
+              adapter: 'federation',
+              ok: false,
+              queued: false,
+              status: 'failed',
+              deliveryId: item.deliveryId,
+              peer: peer.name,
+              attempts: item.attempts,
+              error: errMsg,
+            };
+          });
+          addLog(
+            `Federated outbox [${item.kind}] ${item.fromAgent} → ${peer.name}:${item.targetAgent}: FAILED permanently (${errMsg})`
+          );
+          summary.failed += 1;
+          // Peer is reachable; continue to next FIFO message for this peer
+          continue;
+        }
+
+        // Transient error: reschedule with bounded exponential backoff or expire
+        peer.lastError = errMsg;
+        peer.updatedAt = doneAt;
+        store.upsertPeer(peer);
+        if (doneAt >= item.expiresAt) {
+          item.status = 'expired';
+          store.upsertOutboxItem(item);
+          updateNotificationInPlace(item.notificationId, (n) => {
+            n.subtitle = `[${item.kind}] → ${peer.name}:${item.targetAgent} (remote, expired)`;
+            n.delivery = {
+              ...(n.delivery || {}),
+              adapter: 'federation',
+              ok: false,
+              queued: false,
+              status: 'expired',
+              deliveryId: item.deliveryId,
+              peer: peer.name,
+              attempts: item.attempts,
+              expiresAt: item.expiresAt,
+              error: errMsg,
+            };
+          });
+          summary.expired += 1;
+        } else {
+          const delayMs = computeOutboxBackoffDelay(item.attempts);
+          item.nextRetryAt = doneAt + delayMs;
+          store.upsertOutboxItem(item);
+          updateNotificationInPlace(item.notificationId, (n) => {
+            n.delivery = {
+              ...(n.delivery || {}),
+              adapter: 'federation',
+              ok: false,
+              queued: true,
+              status: 'queued',
+              deliveryId: item.deliveryId,
+              peer: peer.name,
+              attempts: item.attempts,
+              nextRetryAt: item.nextRetryAt,
+              expiresAt: item.expiresAt,
+              error: errMsg,
+            };
+          });
+        }
+        // Peer is currently unreachable/overloaded — stop flushing this peer for now to preserve FIFO and avoid timeout pileups
+        break;
+      }
+
+      summary.remaining = store.countQueuedOutboxForPeer(slug);
+      return summary;
+    };
+
+    const runPromise = (async () => {
+      let res = await runPass(force, nowMs);
+      while (!hubStopped && pendingForceFlushPeers.has(slug)) {
+        pendingForceFlushPeers.delete(slug);
+        if (store.countQueuedOutboxForPeer(slug) <= 0) break;
+        const nextRes = await runPass(true, undefined);
+        res = {
+          peer: slug,
+          attempted: res.attempted + nextRes.attempted,
+          delivered: res.delivered + nextRes.delivered,
+          expired: res.expired + nextRes.expired,
+          failed: res.failed + nextRes.failed,
+          remaining: nextRes.remaining,
+        };
+      }
+      return res;
+    })().finally(() => {
+      if (inFlightOutboxPeers.get(slug) === runPromise) {
+        inFlightOutboxPeers.delete(slug);
+      }
+    });
+
+    inFlightOutboxPeers.set(slug, runPromise);
+    return runPromise;
+  }
+
+  async function flushOutbox({ peer = '', force = false, nowMs } = {}) {
+    const cleanPeer = sanitizePeerSlug(peer);
+    if (cleanPeer) {
+      const one = await flushPeerOutbox(cleanPeer, { force, nowMs });
+      return {
+        ok: true,
+        attempted: one.attempted,
+        delivered: one.delivered,
+        expired: one.expired,
+        failed: one.failed,
+        remaining: one.remaining,
+        peers: [one],
+      };
+    }
+    const peerNames = store.listQueuedOutboxPeers();
+    if (!peerNames.length) {
+      return { ok: true, attempted: 0, delivered: 0, expired: 0, failed: 0, remaining: 0, peers: [] };
+    }
+    const perPeer = await runWithConcurrency(peerNames, BOUNDED_CONCURRENCY, (pName) =>
+      flushPeerOutbox(pName, { force, nowMs })
+    );
+    return {
+      ok: true,
+      attempted: perPeer.reduce((s, r) => s + (r?.attempted || 0), 0),
+      delivered: perPeer.reduce((s, r) => s + (r?.delivered || 0), 0),
+      expired: perPeer.reduce((s, r) => s + (r?.expired || 0), 0),
+      failed: perPeer.reduce((s, r) => s + (r?.failed || 0), 0),
+      remaining: store.countQueuedOutbox(),
+      peers: perPeer,
+    };
+  }
+
+  function triggerPeerOutboxFlushAsync(peerName) {
+    const slug = sanitizePeerSlug(peerName);
+    if (!slug || hubStopped) return;
+    if (store.countQueuedOutboxForPeer(slug) <= 0) return;
+    Promise.resolve()
+      .then(() => flushPeerOutbox(slug, { force: true }))
+      .catch((err) => addLog(`Outbox wake-flush error for peer "${slug}": ${err?.message || err}`));
+  }
+
+  function handleInboundPeerActivity({ fromNode = '', remoteIp = '' } = {}) {
+    if (hubStopped) return;
+    const peer = findPeerByActivity({ fromNode, remoteIp });
+    if (!peer) return;
+    const now = Date.now();
+    peer.lastSeenAt = now;
+    if (fromNode && !peer.remoteNodeName) {
+      peer.remoteNodeName = sanitizeNodeName(fromNode);
+    }
+    peer.updatedAt = now;
+    store.upsertPeer(peer);
+    triggerPeerOutboxFlushAsync(peer.name);
+  }
+
+  async function announceWakeToPeers({ reason = 'wake', retryFailedMs = 5000 } = {}) {
+    if (hubStopped || !enableWakeHello) return { ok: true, pinged: 0, results: [] };
+    const cfg = getEffectiveFederationConfig();
+    if (!cfg.enabled) return { ok: true, pinged: 0, results: [] };
+    const enabledPeers = state.peers.filter((p) => p.enabled !== false);
+    if (!enabledPeers.length) return { ok: true, pinged: 0, results: [] };
+
+    const pingOne = async (peer) => {
+      const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
+      const now = Date.now();
+      if (info.ok && info.data?.ok !== false) {
+        peer.lastSeenAt = now;
+        peer.lastError = null;
+        if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
+        peer.updatedAt = now;
+        store.upsertPeer(peer);
+        triggerPeerOutboxFlushAsync(peer.name);
+        return { name: peer.name, ok: true, latencyMs: info.latencyMs };
+      }
+      return { name: peer.name, ok: false, transient: isTransientFederationError(info), error: info.error || 'Unreachable' };
+    };
+
+    const results = await runWithConcurrency(enabledPeers, BOUNDED_CONCURRENCY, pingOne);
+    const failedTransient = results.filter((r) => r && !r.ok && r.transient);
+    if (failedTransient.length && retryFailedMs > 0 && !hubStopped) {
+      const timer = setTimeout(() => {
+        wakeRetryTimers.delete(timer);
+        if (hubStopped) return;
+        const retryTargets = failedTransient
+          .map((r) => findConfiguredPeer(r.name))
+          .filter((p) => p && p.enabled !== false);
+        if (!retryTargets.length) return;
+        runWithConcurrency(retryTargets, BOUNDED_CONCURRENCY, pingOne).catch(() => {});
+      }, retryFailedMs);
+      timer.unref?.();
+      wakeRetryTimers.add(timer);
+    }
+    if (reason === 'wake') {
+      const okCount = results.filter((r) => r?.ok).length;
+      addLog(`Wake hello ping sent to ${enabledPeers.length} peer(s) (${okCount} reachable)`);
+    }
+    return { ok: true, pinged: enabledPeers.length, results };
   }
 
   const effectivePeerDiscoveryCacheTtlMs = (() => {
@@ -1004,7 +1441,8 @@ export function createHub({
 
     const targetUrl = peer.url;
     const runPromise = (async () => {
-      const res = await fetchPeerAgents(peer, { timeoutMs: 3000 });
+      const cfg = getEffectiveFederationConfig();
+      const res = await fetchPeerAgents(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
       const doneAt = Date.now();
       const stillConfigured = findConfiguredPeer(slug)?.url === targetUrl;
       if (res.ok && res.data?.ok !== false) {
@@ -1012,7 +1450,10 @@ export function createHub({
         peer.lastError = null;
         if (res.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(res.data.nodeName);
         peer.updatedAt = doneAt;
-        if (stillConfigured) store.upsertPeer(peer);
+        if (stillConfigured) {
+          store.upsertPeer(peer);
+          triggerPeerOutboxFlushAsync(peer.name);
+        }
         const items = Array.isArray(res.data?.agents) ? res.data.agents : [];
         const mappedAgents = items.map((ra) => ({
           name: `${peer.name}:${ra.name}`,
@@ -1291,84 +1732,158 @@ export function createHub({
     if (!rawTarget) return { ok: false, statusCode: 400, error: 'targetAgent is required' };
     if (!message) return { ok: false, statusCode: 400, error: 'message is required' };
 
-    const target = resolveAgentTarget(rawTarget);
     const cfg = getEffectiveFederationConfig();
-    if (!target) {
-      return {
-        ok: false,
-        statusCode: 404,
-        error: `Target agent "${rawTarget}" not found on node "${cfg.nodeName}"`,
+    const deliveryId = String(body.deliveryId || '').trim();
+
+    if (deliveryId) {
+      const existing = store.getInboundDedupe(deliveryId);
+      if (existing) {
+        addLog(`Federated inbound deduplicated (${deliveryId.slice(0, 8)}…) → ${existing.targetAgent || rawTarget}`);
+        return {
+          ok: true,
+          delivered: true,
+          duplicate: true,
+          deliveryId,
+          nodeName: cfg.nodeName,
+          target: existing.targetAgent || rawTarget,
+          threadId: existing.threadId || String(body.threadId || '').trim(),
+          notificationId: existing.notificationId || null,
+        };
+      }
+      const inFlight = inFlightInboundDeliveries.get(deliveryId);
+      if (inFlight) {
+        const res = await inFlight;
+        return res?.ok ? { ...res, duplicate: true } : res;
+      }
+    }
+
+    const executeDeliver = async () => {
+      if (deliveryId) {
+        const existing = store.getInboundDedupe(deliveryId);
+        if (existing) {
+          return {
+            ok: true,
+            delivered: true,
+            duplicate: true,
+            deliveryId,
+            nodeName: cfg.nodeName,
+            target: existing.targetAgent || rawTarget,
+            threadId: existing.threadId || String(body.threadId || '').trim(),
+            notificationId: existing.notificationId || null,
+          };
+        }
+      }
+
+      const target = resolveAgentTarget(rawTarget);
+      if (!target) {
+        return {
+          ok: false,
+          statusCode: 404,
+          error: `Target agent "${rawTarget}" not found on node "${cfg.nodeName}"`,
+        };
+      }
+
+      const kindRaw = String(body.kind || 'direct').trim().toLowerCase();
+      const kind = VALID_MESSAGE_KINDS.has(kindRaw) ? kindRaw : 'direct';
+      const topic = String(body.topic || `agent.${kind}`).trim();
+      const fromNode = sanitizeNodeName(body.fromNode || '');
+      let remoteFrom = String(body.from || '').trim() || (fromNode ? `${fromNode}:personal-hub` : 'remote:personal-hub');
+      if (fromNode && !remoteFrom.includes(':')) {
+        remoteFrom = `${fromNode}:${remoteFrom}`;
+      }
+      const title = String(body.title || `Message from ${remoteFrom}`).trim();
+      const inReplyTo = String(body.inReplyTo || '').trim();
+      let threadId = String(body.threadId || '').trim();
+      if (!threadId && inReplyTo) {
+        const parent = state.notifications.find((n) => n.id === inReplyTo);
+        if (parent) threadId = parent.threadId || parent.id;
+      }
+      if (!threadId) threadId = randomUUID();
+
+      const rt = resolveRuntimeAdapter(undefined, target);
+      if (!rt.ok) {
+        return { ok: false, statusCode: rt.statusCode || 400, error: rt.error };
+      }
+      const envelope = [
+        '[Personal Hub Message]',
+        `Kind: ${kind}`,
+        `From: ${remoteFrom}`,
+        `To: ${target.name} (${target.conversationId})`,
+        `Thread: ${threadId}`,
+        `Title: ${title}`,
+        '',
+        message,
+      ].join('\n');
+      const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
+      const delivery = {
+        adapter: rt.adapter.name,
+        federated: true,
+        ...(deliveryId ? { deliveryId } : {}),
+        ...(body.originalCreatedAt ? { originalCreatedAt: Number(body.originalCreatedAt) } : {}),
+        ...rawDelivery,
       };
-    }
 
-    const kindRaw = String(body.kind || 'direct').trim().toLowerCase();
-    const kind = VALID_MESSAGE_KINDS.has(kindRaw) ? kindRaw : 'direct';
-    const topic = String(body.topic || `agent.${kind}`).trim();
-    const fromNode = sanitizeNodeName(body.fromNode || '');
-    let remoteFrom = String(body.from || '').trim() || (fromNode ? `${fromNode}:personal-hub` : 'remote:personal-hub');
-    if (fromNode && !remoteFrom.includes(':')) {
-      remoteFrom = `${fromNode}:${remoteFrom}`;
-    }
-    const title = String(body.title || `Message from ${remoteFrom}`).trim();
-    const inReplyTo = String(body.inReplyTo || '').trim();
-    let threadId = String(body.threadId || '').trim();
-    if (!threadId && inReplyTo) {
-      const parent = state.notifications.find((n) => n.id === inReplyTo);
-      if (parent) threadId = parent.threadId || parent.id;
-    }
-    if (!threadId) threadId = randomUUID();
+      const extraPayload =
+        body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+          ? body.payload
+          : null;
 
-    const rt = resolveRuntimeAdapter(undefined, target);
-    if (!rt.ok) {
-      return { ok: false, statusCode: rt.statusCode || 400, error: rt.error };
-    }
-    const envelope = [
-      '[Personal Hub Message]',
-      `Kind: ${kind}`,
-      `From: ${remoteFrom}`,
-      `To: ${target.name} (${target.conversationId})`,
-      `Thread: ${threadId}`,
-      `Title: ${title}`,
-      '',
-      message,
-    ].join('\n');
-    const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
-    const delivery = { adapter: rt.adapter.name, federated: true, ...rawDelivery };
+      const record = pushNotification({
+        kind: 'agent_message',
+        messageKind: kind,
+        topic,
+        from: remoteFrom,
+        to: target.name,
+        threadId,
+        inReplyTo,
+        title,
+        subtitle: `[federated/${kind}] → ${target.name} (${target.conversationId.slice(0, 8)}…)`,
+        message,
+        payload: extraPayload,
+        delivery,
+        read: true,
+      });
 
-    const extraPayload =
-      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
-        ? body.payload
-        : null;
+      if (delivery.ok && deliveryId) {
+        store.recordInboundDedupe({
+          deliveryId,
+          fromNode,
+          targetAgent: target.name,
+          notificationId: record.id,
+          threadId,
+          receivedAt: Date.now(),
+        });
+        dedupeInsertCount += 1;
+        if (dedupeInsertCount % 100 === 0) {
+          try { store.pruneInboundDedupe({ maxAgeMs: effectiveDedupeTtlMs }); } catch {}
+        }
+      }
 
-    const record = pushNotification({
-      kind: 'agent_message',
-      messageKind: kind,
-      topic,
-      from: remoteFrom,
-      to: target.name,
-      threadId,
-      inReplyTo,
-      title,
-      subtitle: `[federated/${kind}] → ${target.name} (${target.conversationId.slice(0, 8)}…)`,
-      message,
-      payload: extraPayload,
-      delivery,
-      read: true,
-    });
-    addLog(
-      `Federated inbound [${kind}] ${remoteFrom} → ${target.name}: ${
-        delivery.ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')'
-      }`
-    );
-    return {
-      ok: Boolean(delivery.ok),
-      delivered: Boolean(delivery.ok),
-      nodeName: cfg.nodeName,
-      target: target.name,
-      threadId,
-      notificationId: record.id,
-      ...(delivery.ok ? {} : { error: delivery.error || 'Delivery failed' }),
+      addLog(
+        `Federated inbound [${kind}] ${remoteFrom} → ${target.name}: ${
+          delivery.ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')'
+        }`
+      );
+      return {
+        ok: Boolean(delivery.ok),
+        delivered: Boolean(delivery.ok),
+        ...(deliveryId ? { deliveryId } : {}),
+        nodeName: cfg.nodeName,
+        target: target.name,
+        threadId,
+        notificationId: record.id,
+        ...(delivery.ok ? {} : { error: delivery.error || 'Delivery failed' }),
+      };
     };
+
+    if (!deliveryId) return executeDeliver();
+    const p = executeDeliver().finally(() => {
+      if (inFlightInboundDeliveries.get(deliveryId) === p) {
+        inFlightInboundDeliveries.delete(deliveryId);
+      }
+    });
+    inFlightInboundDeliveries.set(deliveryId, p);
+    return p;
   }
 
   async function handleInboundFileReceive({
@@ -1493,6 +2008,7 @@ export function createHub({
     onDeliver: handleInboundFederationDeliver,
     onPairPin: handleInboundPairPin,
     onReceiveFile: handleInboundFileReceive,
+    onPeerActivity: handleInboundPeerActivity,
     onLog: addLog,
     ...(federationRateLimitMax !== undefined ? { rateLimitMax: federationRateLimitMax } : {}),
     ...(federationAuthRateLimitMax !== undefined ? { authRateLimitMax: federationAuthRateLimitMax } : {}),
@@ -1519,6 +2035,7 @@ export function createHub({
       pairing: getPairingWindowPublic(),
       peerCount: state.peers.length,
       enabledPeerCount: state.peers.filter((p) => p.enabled !== false).length,
+      queuedOutbox: store.countQueuedOutbox(),
     };
   }
 
@@ -1549,6 +2066,11 @@ export function createHub({
         onLog: addLog,
       });
       lanDiscoveryResponder.start();
+    }
+    if (res.ok && enableWakeHello && state.peers.some((p) => p.enabled !== false)) {
+      Promise.resolve()
+        .then(() => announceWakeToPeers({ reason: 'startup', retryFailedMs: 0 }))
+        .catch(() => {});
     }
     return res;
   }
@@ -1890,11 +2412,20 @@ export function createHub({
   }
 
   let tickInFlight = null;
-  async function schedulerTick() {
+  async function schedulerTick({ nowMs: nowMsOverride } = {}) {
     if (tickInFlight) return tickInFlight;
     tickInFlight = (async () => {
-      const now = new Date();
-      const nowMs = now.getTime();
+      const nowMs = Number.isFinite(Number(nowMsOverride)) ? Number(nowMsOverride) : Date.now();
+      const now = new Date(nowMs);
+      if (lastTickWallMs !== null && (nowMs - lastTickWallMs) > effectiveWakeJumpThresholdMs) {
+        const gapSec = Math.round((nowMs - lastTickWallMs) / 1000);
+        addLog(`System wake detected (${gapSec}s clock jump); pinging paired peers for outbox flush`);
+        Promise.resolve()
+          .then(() => announceWakeToPeers({ reason: 'wake', retryFailedMs: 5000 }))
+          .catch(() => {});
+      }
+      lastTickWallMs = nowMs;
+
       const dueTasks = [];
       for (const s of [...state.schedules]) {
         if (runningSchedules.has(s.id)) continue;
@@ -1953,6 +2484,11 @@ export function createHub({
       }
       if (dueTasks.length) {
         await runWithConcurrency(dueTasks, BOUNDED_CONCURRENCY, (task) => task());
+      }
+      if (!hubStopped && store.countQueuedOutbox() > 0) {
+        await flushOutbox({ force: false, nowMs }).catch((e) =>
+          addLog(`Federation outbox retry tick error: ${e?.message || e}`)
+        );
       }
     })().finally(() => {
       tickInFlight = null;
@@ -2014,6 +2550,7 @@ export function createHub({
           watchers: state.schedules.filter((s) => s.triggerType === 'watcher').length,
           runningWatchers: watcherManager.getRunningCount(),
           peers: state.peers.length,
+          outboxQueued: store.countQueuedOutbox(),
           notifications: state.notifications.length,
           unreadNotifications,
           inboxMessages: inboxItems.length,
@@ -2941,9 +3478,12 @@ export function createHub({
           const cfg = getEffectiveFederationConfig();
           const outboundFrom = from.includes(':') ? from : `${cfg.nodeName}:${from}`;
           const effectiveThreadId = resolvedThreadId || randomUUID();
+          const deliveryId = randomUUID();
+          const sentAt = Date.now();
           const remoteRes = await deliverToPeer(
             peer,
             {
+              deliveryId,
               targetAgent: parsedPeer.agent,
               from: outboundFrom,
               fromNode: cfg.nodeName,
@@ -2954,29 +3494,168 @@ export function createHub({
               threadId: effectiveThreadId,
               inReplyTo,
               payload: extraPayload,
+              originalCreatedAt: sentAt,
             },
-            { timeoutMs: 15000 }
+            { timeoutMs: effectiveOutboxTimeoutMs, fromNode: cfg.nodeName }
           );
           const now = Date.now();
           const ok = Boolean(remoteRes.ok && remoteRes.data?.ok !== false);
+          const errMsg = remoteRes.error || remoteRes.data?.error || 'Remote delivery failed';
           if (ok) {
             peer.lastSeenAt = now;
             peer.lastError = null;
             if (remoteRes.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(remoteRes.data.nodeName);
           } else {
-            peer.lastError = remoteRes.error || remoteRes.data?.error || 'Remote delivery failed';
+            peer.lastError = errMsg;
           }
           peer.updatedAt = now;
           store.upsertPeer(peer);
 
           const targetLabel = `${peer.name}:${parsedPeer.agent}`;
+          const transient = !ok && isTransientFederationError(remoteRes);
+
+          if (transient) {
+            const totalQueued = store.countQueuedOutbox();
+            const peerQueued = store.countQueuedOutboxForPeer(peer.name);
+            if (totalQueued >= effectiveOutboxMaxTotal || peerQueued >= effectiveOutboxMaxPerPeer) {
+              const capErr = `Federation outbox limit reached (total ${totalQueued}/${effectiveOutboxMaxTotal}, peer ${peer.name} ${peerQueued}/${effectiveOutboxMaxPerPeer}); original error: ${errMsg}`;
+              const delivery = {
+                adapter: 'federation',
+                ok: false,
+                queued: false,
+                status: 'failed',
+                deliveryId,
+                peer: peer.name,
+                remoteNode: remoteRes.data?.nodeName || peer.remoteNodeName || peer.name,
+                latencyMs: remoteRes.latencyMs,
+                error: capErr,
+              };
+              const record = pushNotification({
+                kind: 'agent_message',
+                messageKind: kind,
+                topic,
+                from,
+                to: targetLabel,
+                threadId: effectiveThreadId,
+                inReplyTo,
+                title,
+                subtitle: `[${kind}] → ${targetLabel} (remote, failed)`,
+                message,
+                payload: extraPayload,
+                delivery,
+                read: true,
+              });
+              addLog(`Federated outbound [${kind}] ${from} → ${targetLabel}: FAILED (${capErr})`);
+              return {
+                ok: false,
+                queued: false,
+                delivered: false,
+                deliveryId,
+                remote: true,
+                peer: peer.name,
+                agentName: parsedPeer.agent,
+                target: targetLabel,
+                runtime: 'federation',
+                kind,
+                topic,
+                threadId: effectiveThreadId,
+                inReplyTo,
+                delivery,
+                notification: record,
+                error: capErr,
+              };
+            }
+
+            const delayMs = computeOutboxBackoffDelay(1);
+            const nextRetryAt = now + delayMs;
+            const expiresAt = now + effectiveOutboxTtlMs;
+            const delivery = {
+              adapter: 'federation',
+              ok: false,
+              queued: true,
+              status: 'queued',
+              deliveryId,
+              peer: peer.name,
+              remoteNode: remoteRes.data?.nodeName || peer.remoteNodeName || peer.name,
+              latencyMs: remoteRes.latencyMs,
+              attempts: 1,
+              nextRetryAt,
+              expiresAt,
+              error: errMsg,
+            };
+            const record = pushNotification({
+              kind: 'agent_message',
+              messageKind: kind,
+              topic,
+              from,
+              to: targetLabel,
+              threadId: effectiveThreadId,
+              inReplyTo,
+              title,
+              subtitle: `[${kind}] → ${targetLabel} (remote, queued)`,
+              message,
+              payload: extraPayload,
+              delivery,
+              read: true,
+            });
+            store.upsertOutboxItem({
+              deliveryId,
+              peerName: peer.name,
+              targetAgent: parsedPeer.agent,
+              fromAgent: from,
+              fromNode: cfg.nodeName,
+              kind,
+              topic,
+              title,
+              message,
+              threadId: effectiveThreadId,
+              inReplyTo,
+              payload: extraPayload,
+              notificationId: record.id,
+              status: 'queued',
+              attempts: 1,
+              lastError: errMsg,
+              createdAt: sentAt,
+              nextRetryAt,
+              expiresAt,
+              updatedAt: now,
+              deliveredAt: null,
+            });
+            addLog(
+              `Federated outbound [${kind}] ${from} → ${targetLabel}: QUEUED (${deliveryId.slice(0, 8)}…, retry in ${Math.round(delayMs / 1000)}s; ${errMsg})`
+            );
+            return {
+              ok: true,
+              queued: true,
+              delivered: false,
+              deliveryId,
+              remote: true,
+              peer: peer.name,
+              agentName: parsedPeer.agent,
+              target: targetLabel,
+              runtime: 'federation',
+              kind,
+              topic,
+              threadId: effectiveThreadId,
+              inReplyTo,
+              nextRetryAt,
+              expiresAt,
+              delivery,
+              notification: record,
+              error: errMsg,
+            };
+          }
+
           const delivery = {
             adapter: 'federation',
             ok,
+            queued: false,
+            status: ok ? 'delivered' : 'failed',
+            deliveryId,
             peer: peer.name,
             remoteNode: remoteRes.data?.nodeName || peer.remoteNodeName || peer.name,
             latencyMs: remoteRes.latencyMs,
-            ...(ok ? {} : { error: peer.lastError }),
+            ...(ok ? { deliveredAt: now } : { error: errMsg }),
           };
           const record = pushNotification({
             kind: 'agent_message',
@@ -2998,8 +3677,12 @@ export function createHub({
               ok ? 'DELIVERED' : 'FAILED (' + delivery.error + ')'
             }`
           );
+          if (ok) triggerPeerOutboxFlushAsync(peer.name);
           return {
             ok,
+            queued: false,
+            delivered: ok,
+            deliveryId,
             remote: true,
             peer: peer.name,
             agentName: parsedPeer.agent,
@@ -3737,7 +4420,8 @@ export function createHub({
 
         let pingRes = null;
         if (params.ping !== false) {
-          const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
+          const cfg = getEffectiveFederationConfig();
+          const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
           const pingNow = Date.now();
           if (info.ok && info.data?.ok !== false) {
             peer.lastSeenAt = pingNow;
@@ -3756,6 +4440,7 @@ export function createHub({
           }
           peer.updatedAt = pingNow;
           store.upsertPeer(peer);
+          if (pingRes.ok) triggerPeerOutboxFlushAsync(peer.name);
         }
         addLog(`Peer "${slug}" saved (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
         if (isNewPeer) emitPeerPairedEvent(peer, 'manual');
@@ -3769,9 +4454,10 @@ export function createHub({
         const [removed] = state.peers.splice(idx, 1);
         store.deletePeer(removed.name);
         invalidatePeerDiscoveryCache(removed.name);
+        const failedOutbox = failQueuedOutboxForPeer(removed.name, 'Peer removed');
         addLog(`Peer "${removed.name}" removed`);
         emitPeerRemovedEvent(removed.name);
-        return { ok: true, removed: removed.name };
+        return { ok: true, removed: removed.name, ...(failedOutbox ? { failedOutbox } : {}) };
       }
       if (op === 'update') {
         const slug = sanitizePeerSlug(params.name);
@@ -3791,7 +4477,8 @@ export function createHub({
         invalidatePeerDiscoveryCache(peer.name);
         let pingRes = null;
         if (params.ping !== false) {
-          const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
+          const cfg = getEffectiveFederationConfig();
+          const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
           const pingNow = Date.now();
           if (info.ok && info.data?.ok !== false) {
             peer.lastSeenAt = pingNow;
@@ -3810,6 +4497,7 @@ export function createHub({
           }
           peer.updatedAt = pingNow;
           store.upsertPeer(peer);
+          if (pingRes.ok) triggerPeerOutboxFlushAsync(peer.name);
         }
         addLog(`Peer "${peer.name}" updated (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
         return { ok: true, peer: sanitizePeerPublic(peer), ...(pingRes ? { ping: pingRes } : {}) };
@@ -3825,9 +4513,10 @@ export function createHub({
         if (filterName && !list.length) {
           return { ok: false, statusCode: 404, error: `Peer "${filterName}" not found` };
         }
+        const cfg = getEffectiveFederationConfig();
         const results = await runWithConcurrency(list, BOUNDED_CONCURRENCY, async (peer) => {
           invalidatePeerDiscoveryCache(peer.name);
-          const info = await fetchPeerInfo(peer, { timeoutMs: 3000 });
+          const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
           const now = Date.now();
           if (info.ok && info.data?.ok !== false) {
             peer.lastSeenAt = now;
@@ -3835,6 +4524,7 @@ export function createHub({
             if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
             peer.updatedAt = now;
             store.upsertPeer(peer);
+            triggerPeerOutboxFlushAsync(peer.name);
             return {
               name: peer.name,
               url: peer.url,
@@ -3843,6 +4533,7 @@ export function createHub({
               remoteNodeName: peer.remoteNodeName,
               version: info.data?.version || null,
               agentCount: info.data?.agentCount ?? null,
+              queuedCount: store.countQueuedOutboxForPeer(peer.name),
             };
           }
           peer.lastError = info.error || 'Unreachable';
@@ -3854,12 +4545,46 @@ export function createHub({
             ok: false,
             latencyMs: info.latencyMs,
             error: peer.lastError,
+            queuedCount: store.countQueuedOutboxForPeer(peer.name),
           };
         });
         const allOk = results.every((r) => r?.ok);
         return { ok: results.length === 0 ? true : allOk, count: results.length, results };
       }
-      return { ok: false, statusCode: 400, error: `Unknown peer op "${op}" (use status, list, add, remove, or ping)` };
+      if (op === 'outbox') {
+        return ops.listOutbox({
+          peer: params.peer || params.name || '',
+          status: params.status || '',
+          limit: params.limit,
+        });
+      }
+      if (op === 'flush') {
+        return ops.flushOutbox({
+          peer: params.peer || params.name || '',
+          force: params.force !== false,
+        });
+      }
+      return { ok: false, statusCode: 400, error: `Unknown peer op "${op}" (use status, list, add, remove, update, ping, outbox, or flush)` };
+    },
+
+    listOutbox(params = {}) {
+      const peer = sanitizePeerSlug(params.peer || params.name || '');
+      const status = String(params.status || '').trim().toLowerCase();
+      const limit = Math.min(500, Math.max(1, Number(params.limit) || 100));
+      const items = store.listOutbox({ peer, status, limit });
+      return {
+        ok: true,
+        queuedCount: peer ? store.countQueuedOutboxForPeer(peer) : store.countQueuedOutbox(),
+        queuedByPeer: store.countQueuedOutboxByPeer(),
+        count: items.length,
+        items,
+      };
+    },
+
+    async flushOutbox(params = {}) {
+      const peer = sanitizePeerSlug(params.peer || params.name || '');
+      const force = params.force !== false;
+      return flushOutbox({ peer, force });
     },
 
     getPairInfo() {
@@ -4160,8 +4885,8 @@ export function createHub({
       return { ok: true, reloading: true, bootId: BOOT_ID, pid: process.pid };
     },
 
-    async tick() {
-      await schedulerTick();
+    async tick(params = {}) {
+      await schedulerTick({ nowMs: params?.nowMs });
       return { ok: true, counts: ops.status().counts };
     },
   };
@@ -4289,6 +5014,11 @@ export function createHub({
   }
 
   function stop({ flush = true } = {}) {
+    hubStopped = true;
+    for (const t of wakeRetryTimers) clearTimeout(t);
+    wakeRetryTimers.clear();
+    pendingForceFlushPeers.clear();
+    inFlightInboundDeliveries.clear();
     closePairingWindow();
     peerDiscoveryCache.clear();
     inFlightPeerDiscovery.clear();

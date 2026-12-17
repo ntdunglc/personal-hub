@@ -288,6 +288,7 @@ function renderPeers() {
         const stText = p.lastError
           ? `err: ${p.lastError}`
           : (p.lastSeenAt ? `seen ${ago(p.lastSeenAt)}` : 'unverified');
+        const queuedCount = Number(p.queuedCount) || 0;
         return `
           <div class="peer-row">
             <div class="peer-info">
@@ -295,9 +296,11 @@ function renderPeers() {
               <strong>${esc(p.name)}</strong>
               <span class="muted mono">${esc(p.url)}</span>
               ${p.remoteNodeName && p.remoteNodeName !== p.name ? `<span class="badge badge-xs">node:${esc(p.remoteNodeName)}</span>` : ''}
+              ${queuedCount > 0 ? `<span class="badge warn badge-xs">${esc(String(queuedCount))} queued</span>` : ''}
               <span class="muted">${esc(stText)}</span>
             </div>
             <div class="qs-actions">
+              ${queuedCount > 0 ? `<button type="button" class="btn btn-xs" data-peer-action="flush-outbox" data-peer-name="${esc(p.name)}">Retry</button>` : ''}
               <button type="button" class="btn btn-xs" data-peer-op="ping" data-peer-name="${esc(p.name)}">Ping</button>
               <button type="button" class="btn btn-xs btn-danger" data-peer-op="remove" data-peer-name="${esc(p.name)}">Remove</button>
             </div>
@@ -2221,6 +2224,25 @@ $('#peers-section')?.addEventListener('click', async (e) => {
     if (action === 'open-add') {
       $('#form-add-peer').reset();
       $('#dlg-add-peer').showModal();
+      return;
+    }
+    if (action === 'flush-outbox') {
+      const peerName = actionBtn.dataset.peerName || '';
+      try {
+        const res = await postJson('/api/federation/outbox/flush', { peer: peerName, force: true });
+        if (!res.ok) {
+          showToast(`Retry failed: ${res.error || 'Error'}`);
+        } else if (res.delivered > 0) {
+          showToast(`Delivered ${res.delivered} queued message(s) to "${peerName}"`);
+        } else if (res.remaining > 0) {
+          showToast(`Peer "${peerName}" still unreachable (${res.remaining} queued)`);
+        } else {
+          showToast(`Outbox for "${peerName}" cleared`);
+        }
+        loadState();
+      } catch (err) {
+        showToast(`Failed: ${err?.message || err}`);
+      }
       return;
     }
     if (action === 'copy-pair') {

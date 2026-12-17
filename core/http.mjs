@@ -163,6 +163,8 @@ export function getApiRouteTable(ops) {
     { method: 'POST', path: '/api/peers/scan', handler: (d) => ops.scanPeers(d) },
     { method: 'POST', path: '/api/federation/files/send', handler: (d) => ops.sendFile(d) },
     { method: 'GET', path: '/api/federation/files', handler: () => ops.listTransfers({}) },
+    { method: 'GET', path: '/api/federation/outbox', handler: () => ops.listOutbox({}) },
+    { method: 'POST', path: '/api/federation/outbox/flush', handler: (d) => ops.flushOutbox(d) },
   ];
 }
 

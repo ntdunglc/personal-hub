@@ -484,20 +484,22 @@ const TOOLS = [
   {
     name: 'hub_peers',
     description:
-      'Inspect federation status or manage paired remote Personal Hub peers (status, list, add, remove, ping). Never returns raw peer or local Bearer tokens.',
+      'Inspect federation status, manage paired remote Personal Hub peers, or inspect/flush the durable federation outbox (status, list, add, remove, ping, outbox, flush). Never returns raw peer or local Bearer tokens.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         op: {
           type: 'string',
-          enum: ['status', 'list', 'add', 'remove', 'ping'],
-          description: 'Operation: "status" (local federation node status + masked peers), "list" (default), "add", "remove", or "ping".',
+          enum: ['status', 'list', 'add', 'remove', 'ping', 'outbox', 'flush'],
+          description: 'Operation: "status", "list" (default), "add", "remove", "ping", "outbox" (inspect queued/recent outbox items), or "flush" (immediately retry queued messages).',
         },
-        name: { type: 'string', description: 'Peer hub slug (required for add/remove; optional filter for ping).' },
+        name: { type: 'string', description: 'Peer hub slug (required for add/remove; optional filter for ping/outbox/flush).' },
         url: { type: 'string', description: 'Remote peer hub federation base URL (e.g. "http://host.local:4189", required for add).' },
         token: { type: 'string', description: 'Remote peer Bearer token (required for add; stored securely in SQLite, never echoed back).' },
         ping: { type: 'boolean', description: 'Test connectivity immediately on add (default: true).' },
+        status: { type: 'string', description: 'Optional outbox status filter ("queued", "delivered", "expired", "failed") when op="outbox".' },
+        limit: { type: 'number', description: 'Optional maximum outbox items to return when op="outbox".' },
       },
     },
   },
@@ -837,6 +839,7 @@ function offlineFallback(toolName, args = {}) {
   }
   if (toolName === 'hub_peers' && snapshot) {
     const op = String(args.op || 'list').trim().toLowerCase();
+    const queuedByPeer = snapshot.queuedOutboxByPeer || {};
     if (op === 'list' || op === 'status') {
       const peers = (snapshot.peers || []).map((p) => ({
         name: p.name,
@@ -846,8 +849,10 @@ function offlineFallback(toolName, args = {}) {
         remoteNodeName: p.remoteNodeName || '',
         lastSeenAt: p.lastSeenAt ?? null,
         lastError: p.lastError || null,
+        queuedCount: Number(queuedByPeer[p.name]) || 0,
       }));
       const fed = snapshot.federation || {};
+      const queuedOutbox = Object.values(queuedByPeer).reduce((sum, n) => sum + (Number(n) || 0), 0);
       return {
         ok: true,
         running: false,
@@ -860,8 +865,30 @@ function offlineFallback(toolName, args = {}) {
           port: fed.port ?? 4189,
           tokenMasked: maskToken(fed.token),
           peerCount: peers.length,
+          queuedOutbox,
         },
         peers,
+      };
+    }
+    if (op === 'outbox') {
+      const filterPeer = slugify(args.name || args.peer || '');
+      const filterStatus = String(args.status || '').trim().toLowerCase();
+      const limit = Math.min(500, Math.max(1, Number(args.limit) || 100));
+      let items = Array.isArray(snapshot.outbox) ? snapshot.outbox : [];
+      if (filterPeer) items = items.filter((i) => i.peerName === filterPeer);
+      if (filterStatus) items = items.filter((i) => i.status === filterStatus);
+      const sliced = items.slice(0, limit);
+      const queuedCount = filterPeer
+        ? Number(queuedByPeer[filterPeer]) || 0
+        : Object.values(queuedByPeer).reduce((sum, n) => sum + (Number(n) || 0), 0);
+      return {
+        ok: true,
+        running: false,
+        hint,
+        queuedCount,
+        queuedByPeer,
+        count: sliced.length,
+        items: sliced,
       };
     }
   }
