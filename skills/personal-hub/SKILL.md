@@ -36,7 +36,7 @@ Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_
 - Call `hub_rename_session` to update a session's sidebar/conversation `title` cleanly by registered agent `target` or `sessionId` when supported by the session's runtime adapter.
 - Call `hub_handoff_agent` during a `/handoff` cutover to atomically rebind a registered slug to `newSessionId` / `newConversationId`, append the retiring stretch to `previousConversationId` / `handoffHistory` (`generation` incremented), and migrate matching schedules.
 - Call `hub_send_to_agent` with `target` (local agent name, remote `<peer>:<agent>`, `sessionId`, or `conversationId`) — or `targets` (array of local and/or `<peer>:<agent>` targets for bounded-concurrency multicast sharing one `threadId`) — and `message` to wake and message any peer, `chief-of-staff`, remote hub agent, or historical stretch directly (`hub_send_to_agent` always wakes the target via its configured runtime adapter or peer federation; skip unnecessary "ack" replies to avoid noise):
-  - Set `kind` to `"direct"` (default), `"report"` (upward status/results), `"delegation"` (task handoff), `"onboarding"`, `"handoff"` (takeover ACK/cutover), or `"query"` (ask a previous stretch in `handoffHistory` for historical context). Pass optional `threadId` or `inReplyTo` to keep related replies grouped inside the same Inbox conversation thread (if `inReplyTo` is passed, `threadId` is inherited automatically). For multi-agent briefings, policy memos, or coordinated rollouts, pass `targets: [...]` (or reuse one shared `threadId`) so identical broadcasts and all replies collapse cleanly into a single group thread. The envelope and inbox record are labeled with `kind`, and `topic` defaults to `agent.<kind>` unless overridden.
+  - Set `kind` to `"direct"` (default), `"report"` (upward status/results), `"delegation"` (task handoff), `"request"` (peer/approval request), `"onboarding"`, `"handoff"` (takeover ACK/cutover), or `"query"` (ask a previous stretch in `handoffHistory` for historical context). Pass optional `threadId` or `inReplyTo` to keep related replies grouped inside the same Inbox conversation thread (if `inReplyTo` is passed, `threadId` is inherited automatically). For multi-agent briefings, policy memos, or coordinated rollouts, pass `targets: [...]` (or reuse one shared `threadId`) so identical broadcasts and all replies collapse cleanly into a single group thread. The envelope and inbox record are labeled with `kind`, and `topic` defaults to `agent.<kind>` unless overridden.
 
 ### 2. Persistent Scheduling & Managed Watchers (Survives Restarts & Reboots)
 - Use `hub_schedule_create` whenever a task needs a schedule or supervised local watcher that survives restarts or reboots (`catchUp: true` by default for both `cron` and `once`, coalescing missed cron windows into a single catch-up run on wake/boot; set `catchUp: false` to skip missed windows):
@@ -60,24 +60,25 @@ Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_
 - Call `hub_send_file` (`peer`, `sourcePath`, optional `filename`, `targetAgent`, `threadId`, `title`, `message`) — or run `personal-hub peer send-file <peer> <path> [--to <agent>]` / `personal-hub peer transfers` — to stream large files directly to a paired peer hub over `:4189` with incremental SHA-256 verification, atomic `.part` commit into `<DATA_DIR>/transfers/incoming/<transferId>/`, and optional target-agent wake-up.
 
 ### 4. Hybrid Code Mode (`hub_exec`) — Multi-Step Queries, Filtering & Orchestration
-Use `hub_exec({ code, timeoutMs? })` whenever you need to chain 2+ Personal Hub calls, filter/aggregate large lists, or project only the exact fields you need in **one tool turn** instead of multiple round-trips. Your `code` runs as `async (hub, env) => { <code> }` inside an isolated VM (no `process`, `require`, `fs`, or `fetch`; 24 KB result cap; call `hub.help(topic?)` anytime for inline docs).
+Use `hub_exec({ code, timeoutMs? })` whenever you need to chain 2+ Personal Hub calls, filter/aggregate large lists, or project only the exact fields you need in **one tool turn** instead of multiple round-trips. Your `code` runs as `async (hub, env) => { <code> }` inside an isolated VM (no `process`, `require`, `fs`, or `fetch`; 24 KB result cap; call `hub.help(topic?)` anytime for inline item shapes & docs).
 
-**Important:** Always unwrap response object keys (e.g., `(await hub.agents.discover()).agents`, `(await hub.inbox.list()).items`, `(await hub.memory.search(q)).results`, `(await hub.schedules.list()).schedules`, `(await hub.peers.list()).peers`).
+**Error contract & return shapes:** SDK methods return `{ ok: false, error }` instead of throwing — wrap chained calls with `hub.assert(res, label?)` to fail fast. Always unwrap response object keys (`agents`, `schedules`, `items`, `results`, `peers`).
 
 ```ts
 env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>
+hub.assert(res, label?)                     // throws Error if !res?.ok, else returns res
 hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env")
 hub.status()                                // -> { ok, running, adapter, counts, federation }
 hub.agents.discover(filter?)                // -> { ok, count, total, agents, peerErrors? }
 hub.agents.register(opts)                   // -> { ok, agent } (auto-fills conversationId/projectId from env)
 hub.agents.unregister(name, opts?)          // -> { ok, removed }
 hub.agents.handoff(opts)                    // -> { ok, agent }
-hub.agents.send(opts)                       // -> { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }
+hub.agents.send(opts)                       // kind: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query"
 hub.sessions.spawn(opts)                    // -> { ok, sessionId, conversationId, projectId?, registeredAgent? }
 hub.sessions.archive(targetOrOpts, opts?)   // -> { ok, sessionId, archived }
 hub.sessions.rename(targetOrOpts, title?)   // -> { ok, sessionId, title }
 hub.schedules.list(filter?)                 // -> { ok, count, schedules } (filter: enabled, triggerType, action, targetAgent, query)
-hub.schedules.create(opts)                  // -> { ok, schedule }
+hub.schedules.create(opts)                  // required: name + triggerType (cron->cron, once->runAt, event->eventTopic, watcher->command); action: wake_agent->targetAgent|conversationId+prompt, notify_user/new_conversation->prompt, emit_event->eventTopic|emitTopic (prompt optional)
 hub.schedules.update(idOrName, patch)       // -> { ok, updated, schedule }
 hub.schedules.manage(idOrName, op, opts?)   // -> { ok, schedule?, deleted?, execution? }
 hub.inbox.list(filter?)                     // -> { ok, unreadCount, total, items } (filter: id, unreadOnly, kind, threadId, participant, query, limit)
@@ -86,11 +87,12 @@ hub.memory.search(queryOrOpts, opts?)       // -> { ok, query, ftsQuery, count, 
 hub.memory.outline(opts?)                   // -> { ok, files }
 hub.memory.stats(opts?)                     // -> { ok, summary, files }
 hub.peers.list()                            // -> { ok, count, federation, peers }
-hub.peers.ping(name?)                       // -> { ok, count, results }
+hub.peers.status()                          // -> { ok, federation, peers }
+hub.peers.ping(name?)                       // -> { ok, count, results } (PingResult: { name, url, ok, latencyMs, version, agentCount, queuedCount })
 hub.peers.outbox(filter?)                   // -> { ok, queuedCount, queuedByPeer, count, items }
 hub.peers.flush(peer?)                      // -> { ok, attempted, delivered, expired, failed, remaining, peers }
 hub.peers.sendFile(opts)                    // -> { ok, transferId, bytes, sha256, remotePath }
-hub.events.emit(topic, opts?)               // -> { ok, event, woken }
+hub.events.emit(topic, opts?)               // -> { ok, topic, matchedAgents, matchedSchedules, deliveries, notification }
 hub.notifyUser(opts)                        // -> { ok, notification, macos? }
 ```
 

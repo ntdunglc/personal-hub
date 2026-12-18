@@ -2260,10 +2260,14 @@ export function createHub({
 
       let result;
       if (sched.action === 'emit_event') {
+        const emitTopic =
+          sched.triggerType === 'watcher'
+            ? (eventContext?.topic || sched.emitTopic || sched.eventTopic || 'watcher.event')
+            : (sched.emitTopic || sched.eventTopic || eventContext?.topic || `schedule.${sched.id}`);
         result = await ops.emitEvent({
-          topic: eventContext?.topic || sched.eventTopic || 'watcher.event',
+          topic: emitTopic,
           title: eventContext?.title || sched.title || sched.name,
-          message: eventContext?.message || promptText,
+          message: eventContext?.message || promptText || sched.title || sched.name,
           from: `schedule:${sched.name}`,
           payload: eventContext?.payload ?? null,
           notifyUser: false,
@@ -4052,6 +4056,7 @@ export function createHub({
       let cron = '';
       let runAt = '';
       let eventTopic = '';
+      let emitTopic = '';
       let command = '';
       let args = [];
       let cwd = '';
@@ -4067,14 +4072,17 @@ export function createHub({
         } catch (e) {
           return { ok: false, error: `Invalid cron expression: ${e.message}` };
         }
+        eventTopic = String(params.eventTopic || params.emitTopic || params.topic || '').trim();
       } else if (triggerType === 'once') {
         runAt = String(params.runAt || '').trim();
         const ts = Date.parse(runAt);
         if (Number.isNaN(ts)) return { ok: false, error: `Invalid ISO timestamp for runAt: "${runAt}"` };
         runAt = new Date(ts).toISOString();
+        eventTopic = String(params.eventTopic || params.emitTopic || params.topic || '').trim();
       } else if (triggerType === 'event') {
         eventTopic = String(params.eventTopic || '').trim();
         if (!eventTopic) return { ok: false, error: 'eventTopic is required for event-triggered schedules' };
+        emitTopic = String(params.emitTopic || '').trim();
       } else if (triggerType === 'watcher') {
         command = String(params.command || '').trim();
         if (!command) return { ok: false, error: 'command is required for watcher schedules' };
@@ -4089,7 +4097,7 @@ export function createHub({
         } catch (e) {
           return { ok: false, statusCode: 400, error: `Invalid watcher env: ${e.message}` };
         }
-        eventTopic = String(params.eventTopic || '').trim() || 'watcher.event';
+        eventTopic = String(params.eventTopic || params.emitTopic || params.topic || '').trim() || 'watcher.event';
         const rawCooldown = params.minIntervalSeconds !== undefined ? params.minIntervalSeconds : params.cooldownSeconds;
         if (rawCooldown !== undefined && rawCooldown !== null && rawCooldown !== '') {
           const n = Number(rawCooldown);
@@ -4114,8 +4122,12 @@ export function createHub({
         }
       }
 
+      if (action === 'emit_event' && (triggerType === 'cron' || triggerType === 'once') && !eventTopic) {
+        return { ok: false, statusCode: 400, error: 'eventTopic (or emitTopic/topic) is required for action="emit_event" on cron/once schedules' };
+      }
+
       const prompt = String(params.prompt || params.message || '').trim();
-      if (!prompt && triggerType !== 'watcher') {
+      if (!prompt && triggerType !== 'watcher' && action !== 'emit_event') {
         return { ok: false, error: 'prompt (or message) is required' };
       }
 
@@ -4149,6 +4161,7 @@ export function createHub({
         runAt,
         ...(expiresAt ? { expiresAt } : {}),
         eventTopic,
+        ...(emitTopic ? { emitTopic } : {}),
         ...(triggerType === 'watcher'
           ? {
               command,
@@ -4294,7 +4307,7 @@ export function createHub({
         }
         if (params.prompt !== undefined || params.message !== undefined) {
           const nextPrompt = String(params.prompt !== undefined ? params.prompt : params.message).trim();
-          if (!nextPrompt && sched.triggerType !== 'watcher') {
+          if (!nextPrompt && sched.triggerType !== 'watcher' && sched.action !== 'emit_event') {
             return { ok: false, statusCode: 400, error: 'prompt (or message) cannot be empty' };
           }
           if (nextPrompt !== sched.prompt) {
@@ -4349,12 +4362,28 @@ export function createHub({
             changed.push('runAt');
           }
         }
-        if (params.eventTopic !== undefined) {
-          const nextTopic = String(params.eventTopic || '').trim();
+        if (params.eventTopic !== undefined || params.topic !== undefined) {
+          const nextTopic = String(params.eventTopic !== undefined ? params.eventTopic : params.topic).trim();
           if (!nextTopic) return { ok: false, statusCode: 400, error: 'eventTopic cannot be empty' };
           if (nextTopic !== sched.eventTopic) {
             sched.eventTopic = nextTopic;
             changed.push('eventTopic');
+          }
+        }
+        if (params.emitTopic !== undefined) {
+          const nextEmitTopic = String(params.emitTopic || '').trim();
+          if (sched.triggerType === 'event') {
+            if (nextEmitTopic !== (sched.emitTopic || '')) {
+              if (nextEmitTopic) sched.emitTopic = nextEmitTopic;
+              else delete sched.emitTopic;
+              changed.push('emitTopic');
+            }
+          } else {
+            if (!nextEmitTopic) return { ok: false, statusCode: 400, error: 'emitTopic cannot be empty' };
+            if (nextEmitTopic !== sched.eventTopic) {
+              sched.eventTopic = nextEmitTopic;
+              changed.push('eventTopic');
+            }
           }
         }
         if (params.expiresAt !== undefined || params.endAt !== undefined) {

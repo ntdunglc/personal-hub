@@ -11,10 +11,11 @@ export const MAX_HUB_EXEC_TIMEOUT_MS = 120000;
 export const DEFAULT_HUB_EXEC_MAX_RESULT_BYTES = 24 * 1024;
 
 export const HUB_EXEC_SDK_SIGNATURE = [
-  'Run async JS (`async (hub, env) => { <code> }`) against the local Personal Hub in one tool call to chain, filter, aggregate, or project results without bloating context. Return a JSON-serializable value (24 KB cap). Call `hub.help(topic?)` for inline docs.',
+  'Run async JS (`async (hub, env) => { <code> }`) against local Personal Hub IPC in one turn. Methods return `{ ok: false, error }` instead of throwing; wrap calls with `hub.assert(res, label?)` to fail fast. 24 KB result cap. Call `hub.help(topic?)` for inline item shapes & examples.',
   '',
   '```ts',
   'env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>',
+  'hub.assert<T extends { ok: boolean; error?: string }>(res: T, label?: string): T // throws Error if !res?.ok',
   'hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env"): HelpDoc',
   'hub.status(): Promise<{ ok, running, adapter, counts, federation }>',
   'hub.agents.discover(filter?: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }): Promise<{ ok, count, total, agents: Agent[], peerErrors? }>',
@@ -23,106 +24,131 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   'hub.agents.handoff(opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }): Promise<{ ok, agent }>',
   'hub.agents.send(opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }): Promise<{ ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }>',
   'hub.sessions.spawn(opts: { prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }): Promise<{ ok, sessionId, conversationId, projectId?, registeredAgent? }>',
-  'hub.sessions.archive(opts: { target?|sessionId?, archived?, unregister?, cleanupSchedules? }): Promise<{ ok, sessionId, archived }>',
-  'hub.sessions.rename(opts: { target?|sessionId?, title }): Promise<{ ok, sessionId, title }>',
+  'hub.sessions.archive(targetOrOpts: string | { target?|sessionId?|conversationId?, archived?, unregister?, cleanupSchedules? }, opts?): Promise<{ ok, sessionId, archived }>',
+  'hub.sessions.rename(targetOrOpts: string | { target?|sessionId?|conversationId?, title }, title?: string): Promise<{ ok, sessionId, title }>',
   'hub.schedules.list(filter?: { enabled?, triggerType?, action?, targetAgent?, query? }): Promise<{ ok, count, schedules: Schedule[] }>',
-  'hub.schedules.create(opts): Promise<{ ok, schedule }>',
-  'hub.schedules.update(idOrName: string, patch: { name?, cron?, timezone?, runAt?, eventTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }): Promise<{ ok, updated: string[], schedule }>',
+  'hub.schedules.create(opts: { name, triggerType: "cron"|"once"|"event"|"watcher", cron?, timezone?, runAt?, eventTopic?, emitTopic?, command?, args?, cwd?, env?, cooldownSeconds?, action?: "wake_agent"|"new_conversation"|"notify_user"|"emit_event", targetAgent?, conversationId?, title?, prompt?, message?, maxRuns?, deleteOnComplete?, expiresAt?, catchUp? }): Promise<{ ok, schedule }>',
+  '  // Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->targetAgent|conversationId + prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic; prompt optional).',
+  'hub.schedules.update(idOrName: string, patch: { name?, newName?, title?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }): Promise<{ ok, updated: string[], schedule }>',
   'hub.schedules.manage(idOrName: string, op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete", opts?): Promise<{ ok, schedule?, deleted?, execution? }>',
-  'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit? }): Promise<{ ok, unreadCount, total, items: Notification[] }>',
-  'hub.inbox.get(id: string): Promise<{ ok, item: Notification|null }>',
+  'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit? }): Promise<{ ok, unreadCount, total, items: InboxItem[] }>',
+  'hub.inbox.get(id: string): Promise<{ ok, item: InboxItem|null }>',
   'hub.memory.search(query: string | { query, agent?, dirs?, limit?, full? }, opts?: { agent?, dirs?, limit?, full? }): Promise<{ ok, query, ftsQuery, count, total, results: MemoryHit[] }>',
   'hub.memory.outline(opts?: { agent?, path?, dirs? }): Promise<{ ok, files }>',
   'hub.memory.stats(opts?: { agent?, dirs?, oversizedLines? }): Promise<{ ok, summary, files }>',
   'hub.peers.list(): Promise<{ ok, count, federation, peers: Peer[] }>',
-  'hub.peers.ping(name?: string): Promise<{ ok, count, results }>',
-  'hub.peers.outbox(filter?: { peer?, status?, limit? }): Promise<{ ok, queuedCount, queuedByPeer, count, items }>',
+  'hub.peers.status(): Promise<{ ok, federation, peers: Peer[] }>',
+  'hub.peers.ping(name?: string): Promise<{ ok, count, results: PingResult[] }>',
+  'hub.peers.outbox(filter?: { peer?, status?, limit? }): Promise<{ ok, queuedCount, queuedByPeer, count, items: OutboxItem[] }>',
   'hub.peers.flush(peer?: string): Promise<{ ok, attempted, delivered, expired, failed, remaining, peers }>',
   'hub.peers.sendFile(opts: { peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }): Promise<{ ok, transferId, bytes, sha256, remotePath }>',
-  'hub.events.emit(topic: string, opts?: { title?, message?, from?, payload?, notifyUser? }): Promise<{ ok, event, woken }>',
+  'hub.events.emit(topic: string, opts?: { title?, message?, from?, payload?, notifyUser? }): Promise<{ ok, topic, matchedAgents, matchedSchedules, deliveries, notification }>',
   'hub.notifyUser(opts: { title?, subtitle?, message?, from?, replyTo?, items?, sound?, macos?, threadId? }): Promise<{ ok, notification, macos? }>',
   '```',
 ].join('\n');
 
 export const HUB_HELP_TOPICS = {
   overview: {
-    summary: 'Personal Hub Code Mode (`hub_exec`) runs async JS in an isolated VM against local Personal Hub IPC. Always unwrap response fields (e.g. `(await hub.agents.discover()).agents`).',
+    summary: 'Personal Hub Code Mode (`hub_exec`) runs async JS in an isolated VM against local Personal Hub IPC. Always unwrap response keys (e.g. `(await hub.agents.discover()).agents`).',
+    errorContract: 'SDK methods return `{ ok: false, error }` instead of throwing. Use `hub.assert(res, label?)` to throw on failure and return `res` on success.',
     namespaces: ['status', 'agents', 'sessions', 'schedules', 'inbox', 'memory', 'peers', 'events', 'notifyUser', 'env'],
-    tip: 'Call hub.help("<namespace>") for exact method signatures, return keys, and copy-pasteable recipes.',
+    tip: 'Call hub.help("<namespace>") for exact method signatures, inner item shapes, and copy-pasteable recipes.',
+    helpers: {
+      'hub.assert(res, label?)': 'Throws Error(label ? `${label}: ${res.error}` : res.error) if !res || res.ok === false; otherwise returns res.',
+      'hub.help(topic?)': 'Returns SDK docs and item shapes for all namespaces or a specific topic.',
+    },
     returnShapes: {
       'hub.status()': '{ ok, running, adapter, counts, federation }',
-      'hub.agents.discover()': '{ ok, count, total, agents, peerErrors? }',
-      'hub.schedules.list()': '{ ok, count, schedules }',
-      'hub.inbox.list()': '{ ok, unreadCount, total, items }',
-      'hub.memory.search()': '{ ok, query, ftsQuery, count, total, results }',
-      'hub.peers.list()': '{ ok, count, federation, peers }',
-      'hub.peers.outbox()': '{ ok, queuedCount, queuedByPeer, count, items }',
+      'hub.agents.discover()': '{ ok, count, total, agents: Agent[], peerErrors? }',
+      'hub.schedules.list()': '{ ok, count, schedules: Schedule[] }',
+      'hub.inbox.list()': '{ ok, unreadCount, total, items: InboxItem[] }',
+      'hub.memory.search()': '{ ok, query, ftsQuery, count, total, results: MemoryHit[] }',
+      'hub.peers.list()': '{ ok, count, federation, peers: Peer[] }',
+      'hub.peers.ping()': '{ ok, count, results: PingResult[] }',
+      'hub.peers.outbox()': '{ ok, queuedCount, queuedByPeer, count, items: OutboxItem[] }',
     },
   },
   agents: {
     methods: {
-      'hub.agents.discover(filter?)': 'Filter: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }. Returns { ok, count, total, agents, peerErrors? }.',
-      'hub.agents.register(opts)': 'Register/heartbeat agent. Auto-fills conversationId & projectId from env when omitted. Returns { ok, agent }.',
+      'hub.agents.discover(filter?)': 'Filter: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }. Returns { ok, count, total, agents: Agent[], peerErrors? }.',
+      'hub.agents.register(opts)': 'Register/heartbeat agent. Auto-fills conversationId & projectId from env when omitted. Returns { ok, agent: Agent }.',
       'hub.agents.unregister(name, opts?)': 'Opts: { archive?: boolean, cleanupSchedules?: boolean }. Returns { ok, removed }.',
-      'hub.agents.handoff(opts)': 'Opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }. Returns { ok, agent }.',
+      'hub.agents.handoff(opts)': 'Opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }. Returns { ok, agent: Agent }.',
       'hub.agents.send(opts)': 'Opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }. Supports "<peer>:<agent>". Returns { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }.',
     },
-    example: 'const { agents } = await hub.agents.discover({ includePeers: true }); return agents.map(a => ({ name: a.name, role: a.role, status: a.effectiveStatus }));',
+    itemShapes: {
+      Agent: '{ name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }',
+    },
+    example: 'const { agents } = hub.assert(await hub.agents.discover({ includePeers: true })); return agents.map(a => ({ name: a.name, role: a.role, status: a.effectiveStatus }));',
   },
   sessions: {
     methods: {
       'hub.sessions.spawn(opts)': 'Opts: { prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }. Auto-fills projectId from env when omitted. Returns { ok, sessionId, conversationId, projectId?, registeredAgent? }.',
-      'hub.sessions.archive(targetOrOpts, opts?)': 'Accepts ({ target|sessionId, archived?, unregister?, cleanupSchedules? }) or (target, opts). Returns { ok, sessionId, archived }.',
-      'hub.sessions.rename(targetOrOpts, title?)': 'Accepts ({ target|sessionId, title }) or (target, title). Returns { ok, sessionId, title }.',
+      'hub.sessions.archive(targetOrOpts, opts?)': 'Accepts (targetString, { archived?, unregister?, cleanupSchedules? }) or ({ target|sessionId|conversationId, archived?, unregister?, cleanupSchedules? }). Returns { ok, sessionId, archived }.',
+      'hub.sessions.rename(targetOrOpts, title?)': 'Accepts (targetString, title) or ({ target|sessionId|conversationId, title }). Returns { ok, sessionId, title }.',
     },
-    example: 'return await hub.sessions.rename("my-worker", "Clean Sidebar Title");',
+    example: 'return hub.assert(await hub.sessions.rename("my-worker", "Clean Sidebar Title"));',
   },
   schedules: {
     methods: {
-      'hub.schedules.list(filter?)': 'Optional client filter: { enabled?, triggerType?, action?, targetAgent?, query? }. Returns { ok, count, schedules }.',
-      'hub.schedules.create(opts)': 'Create cron/once/event/watcher schedule. Returns { ok, schedule }.',
-      'hub.schedules.update(idOrName, patch)': 'Update mutable fields in-place ({ name?, cron?, timezone?, runAt?, eventTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }). Returns { ok, updated, schedule }.',
+      'hub.schedules.list(filter?)': 'Optional filter: { enabled?, triggerType?, action?, targetAgent?, query? }. Returns { ok, count, schedules: Schedule[] }.',
+      'hub.schedules.create(opts)': 'Opts: { name, triggerType: "cron"|"once"|"event"|"watcher", cron?, timezone?, runAt?, eventTopic?, emitTopic?, command?, args?, cwd?, env?, cooldownSeconds?, action?: "wake_agent"|"new_conversation"|"notify_user"|"emit_event", targetAgent?, conversationId?, title?, prompt?, message?, maxRuns?, deleteOnComplete?, expiresAt?, catchUp? }. Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->(targetAgent|conversationId)+prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic; prompt optional). Returns { ok, schedule: Schedule }.',
+      'hub.schedules.update(idOrName, patch)': 'Update mutable fields in-place ({ name?, newName?, title?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }). Returns { ok, updated: string[], schedule: Schedule }.',
       'hub.schedules.manage(idOrName, op, opts?)': 'op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete". Returns { ok, schedule?, deleted?, execution? }.',
     },
-    example: 'const { schedules } = await hub.schedules.list({ enabled: true }); return schedules.map(s => ({ id: s.id, name: s.name, trigger: s.cron || s.runAt || s.eventTopic, status: s.lastStatus }));',
+    itemShapes: {
+      Schedule: '{ id, name, enabled, triggerType, cron?, timezone?, runAt?, eventTopic?, emitTopic?, action, targetAgent?, conversationId?, title, prompt, nextRunAt, runCount, lastRunAt, lastStatus, lastError, retryCount, nextRetryAt, expiresAt?, watcherState? }',
+    },
+    example: 'const cr = hub.assert(await hub.schedules.create({ name: "Hourly Heartbeat", triggerType: "cron", cron: "0 * * * *", action: "emit_event", eventTopic: "ops.heartbeat" }), "create"); return cr.schedule;',
   },
   inbox: {
     methods: {
-      'hub.inbox.list(filter?)': 'Filter: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit? }. Returns { ok, unreadCount, total, items }.',
-      'hub.inbox.get(id)': 'Lookup a single notification by exact ID. Returns { ok, item }.',
+      'hub.inbox.list(filter?)': 'Filter: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit? }. Returns { ok, unreadCount, total, items: InboxItem[] }.',
+      'hub.inbox.get(id)': 'Lookup a single notification by exact ID. Returns { ok, item: InboxItem|null }.',
     },
-    example: 'const { items } = await hub.inbox.list({ threadId: "my-thread", limit: 20 }); return items.map(i => ({ id: i.id, from: i.from, title: i.title, text: i.message.slice(0, 200) }));',
+    itemShapes: {
+      InboxItem: '{ id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, delivery?, items?, payload? }',
+    },
+    example: 'const { items } = hub.assert(await hub.inbox.list({ threadId: "my-thread", limit: 20 })); return items.map(i => ({ id: i.id, from: i.from, title: i.title, text: i.message.slice(0, 200) }));',
   },
   memory: {
     methods: {
-      'hub.memory.search(queryOrOpts, opts?)': 'Accepts (queryString, { agent?, dirs?, limit?, full? }) or ({ query, ... }). Supports uppercase OR / AND / NOT operators. Returns { ok, query, ftsQuery, count, total, results }.',
+      'hub.memory.search(queryOrOpts, opts?)': 'Accepts (queryString, { agent?, dirs?, limit?, full? }) or ({ query, ... }). Supports uppercase OR / AND / NOT operators. Returns { ok, query, ftsQuery, count, total, results: MemoryHit[] }.',
       'hub.memory.outline(opts?)': 'Opts: { agent?, path?, dirs? }. Returns { ok, files }.',
       'hub.memory.stats(opts?)': 'Opts: { agent?, dirs?, oversizedLines? }. Returns { ok, summary, files }.',
     },
-    example: 'const { results } = await hub.memory.search("archive.ph OR archive_today", { limit: 5 }); return results.map(r => ({ agent: r.agent, file: r.relPath, heading: r.headingPath, snippet: r.snippet }));',
+    itemShapes: {
+      MemoryHit: '{ agent, relPath, absPath, heading, headingPath, level, tags, startLine, endLine, rank, snippet, body? }',
+    },
+    example: 'const { results } = hub.assert(await hub.memory.search("archive.ph OR archive_today", { limit: 5 })); return results.map(r => ({ agent: r.agent, file: r.relPath, heading: r.headingPath, snippet: r.snippet }));',
   },
   peers: {
     methods: {
-      'hub.peers.list()': 'Returns { ok, count, federation, peers } (each peer has name, url, lastSeenAt, lastError, queuedCount).',
-      'hub.peers.status()': 'Returns { ok, federation, peers }.',
-      'hub.peers.ping(name?)': 'Ping one or all enabled peers. Returns { ok, count, results }.',
-      'hub.peers.outbox(filter?)': 'Filter: { peer?, status?, limit? }. Returns { ok, queuedCount, queuedByPeer, count, items }.',
+      'hub.peers.list()': 'Returns { ok, count, federation, peers: Peer[] }.',
+      'hub.peers.status()': 'Returns { ok, federation, peers: Peer[] }.',
+      'hub.peers.ping(name?)': 'Ping one or all enabled peers. Returns { ok, count, results: PingResult[] }.',
+      'hub.peers.outbox(filter?)': 'Filter: { peer?, status?, limit? }. Returns { ok, queuedCount, queuedByPeer, count, items: OutboxItem[] }.',
       'hub.peers.flush(peer?)': 'Force immediate FIFO retry for one or all peers. Returns { ok, attempted, delivered, expired, failed, remaining, peers }.',
       'hub.peers.sendFile(opts)': 'Stream local file to peer. Opts: { peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }. Returns { ok, transferId, bytes, sha256, remotePath }.',
     },
-    example: 'const [p, ob] = await Promise.all([hub.peers.list(), hub.peers.outbox({ status: "queued" })]); return { peers: p.peers.map(x => ({ name: x.name, queued: x.queuedCount, err: x.lastError })), queued: ob.queuedCount };',
+    itemShapes: {
+      Peer: '{ name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount }',
+      PingResult: '{ name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, error? }',
+      OutboxItem: '{ deliveryId, peerName, targetAgent, fromAgent, kind, title, threadId, status, attempts, lastError, createdAt, nextRetryAt, expiresAt, deliveredAt }',
+    },
+    example: 'const [p, ping] = await Promise.all([hub.peers.list(), hub.peers.ping()]); return { peers: p.peers.map(x => ({ name: x.name, queued: x.queuedCount })), ping: ping.results };',
   },
   events: {
     methods: {
-      'hub.events.emit(topicOrOpts, opts?)': 'Accepts (topic, { title?, message?, from?, payload?, notifyUser? }) or ({ topic, ... }). Returns { ok, event, woken }.',
+      'hub.events.emit(topicOrOpts, opts?)': 'Accepts (topic, { title?, message?, from?, payload?, notifyUser? }) or ({ topic, ... }). Returns { ok, topic, matchedAgents: string[], matchedSchedules: string[], deliveries, notification }.',
     },
-    example: 'return await hub.events.emit("build.done", { title: "Build green", message: "All tests passed", from: "ci-worker" });',
+    example: 'return hub.assert(await hub.events.emit("build.done", { title: "Build green", message: "All tests passed", from: "ci-worker" }));',
   },
   notifyUser: {
     methods: {
       'hub.notifyUser(opts)': 'Opts: { title?, subtitle?, message?, from?, replyTo?, items?, sound?, macos?, threadId? }. Returns { ok, notification, macos? }.',
     },
-    example: 'return await hub.notifyUser({ title: "Ready for review", message: "PR #42 passed checks.", from: "ci-worker" });',
+    example: 'return hub.assert(await hub.notifyUser({ title: "Ready for review", message: "PR #42 passed checks.", from: "ci-worker" }));',
   },
   env: {
     fields: {
@@ -264,7 +290,16 @@ const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
     return { error: 'Unknown help topic "' + raw + '"', availableTopics: Object.keys(helpTopics) };
   }
 
+  function assertOk(res, label) {
+    if (!res || res.ok === false) {
+      const detail = res && res.error ? String(res.error) : 'operation failed';
+      throw new Error(label ? (String(label) + ': ' + detail) : detail);
+    }
+    return res;
+  }
+
   const hub = Object.freeze({
+    assert: assertOk,
     help,
     status: async () => rpc('status', {}),
     agents: Object.freeze({

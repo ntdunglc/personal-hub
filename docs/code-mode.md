@@ -9,7 +9,8 @@
 - **Isolation:** Executed in a fresh Node.js `vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })` with **no** `process`, `require`, `fs`, `child_process`, `fetch`, `Buffer`, or host-realm prototype exposure. Every `hub.*` method and returned Promise belongs to the guest realm and communicates exclusively via JSON strings over local Personal Hub IPC (`hub.sock`, with automatic offline read fallback).
 - **Output cap:** Return values must be JSON-serializable and are capped at **24 KB** (`24576` bytes). If exceeded, `hub_exec` returns `{ ok: true, truncated: true, resultBytes, maxBytes, preview, hint }`.
 - **Logs:** `console.log` / `warn` / `error` output is captured (bounded to 50 lines / 8 KB) and included under `logs` only when non-empty.
-- **Built-in help:** Call `return hub.help()` (overview + return shapes) or `return hub.help("<namespace>")` (`"agents"`, `"sessions"`, `"schedules"`, `"inbox"`, `"memory"`, `"peers"`, `"events"`, `"notifyUser"`, `"env"`) anytime inside `hub_exec`.
+- **Error contract (`hub.assert`):** Every `hub.*` call returns `{ ok: false, error }` instead of throwing on Hub-level errors (validation, not-found, etc.). Wrap chained calls with `hub.assert(res, label?)` to throw immediately when `!res?.ok` and return `res` when `ok: true`.
+- **Built-in help:** Call `return hub.help()` (overview + return shapes) or `return hub.help("<namespace>")` (`"agents"`, `"sessions"`, `"schedules"`, `"inbox"`, `"memory"`, `"peers"`, `"events"`, `"notifyUser"`, `"env"`) anytime inside `hub_exec` for method signatures, inner item shapes, and examples.
 
 ## Typed `hub.*` SDK Reference & Return Shapes
 
@@ -24,8 +25,9 @@ env: Readonly<{
 }>
 ```
 
-### Status & Help
+### Status, Assertions & Help
 ```ts
+hub.assert<T extends { ok: boolean; error?: string }>(res: T, label?: string): T
 hub.help(topic?: string): HelpDoc
 hub.status(): Promise<{
   ok: boolean;
@@ -130,15 +132,43 @@ hub.schedules.list(filter?: {
   query?: string;
 }): Promise<{ ok: boolean; count: number; schedules: Schedule[] }>
 
-hub.schedules.create(opts: Record<string, unknown>): Promise<{ ok: boolean; schedule: Schedule }>
+hub.schedules.create(opts: {
+  name: string;
+  triggerType: "cron" | "once" | "event" | "watcher";
+  cron?: string;               // required when triggerType="cron"
+  timezone?: string;
+  runAt?: string;              // required ISO 8601 when triggerType="once"
+  eventTopic?: string;         // required for triggerType="event" or action="emit_event" on cron/once; default "watcher.event" for watcher
+  emitTopic?: string;          // optional outbound topic for action="emit_event" (alias on cron/once; distinct emitted topic on triggerType="event")
+  command?: string;            // required when triggerType="watcher"
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  cooldownSeconds?: number;    // alias for minIntervalSeconds on watcher
+  minIntervalSeconds?: number;
+  debounceMs?: number;
+  maxEventsPerMinute?: number;
+  action?: "wake_agent" | "new_conversation" | "notify_user" | "emit_event"; // default: "emit_event" for watcher, "wake_agent" otherwise
+  targetAgent?: string;        // required (or conversationId) for action="wake_agent"
+  conversationId?: string;
+  title?: string;
+  prompt?: string;             // required for wake_agent/notify_user/new_conversation on cron/once/event; optional for watcher or action="emit_event"
+  message?: string;            // alias for prompt
+  maxRuns?: number;
+  deleteOnComplete?: boolean;
+  expiresAt?: string;
+  catchUp?: boolean;
+}): Promise<{ ok: boolean; schedule: Schedule }>
 
 hub.schedules.update(idOrName: string, patch: {
   name?: string;
+  newName?: string;
   title?: string;
   cron?: string;
   timezone?: string;
   runAt?: string;
   eventTopic?: string;
+  emitTopic?: string;
   prompt?: string;
   message?: string;
   enabled?: boolean;
@@ -192,8 +222,19 @@ hub.peers.sendFile(opts: { peer: string; sourcePath: string; filename?: string; 
 
 ### Events & User Notifications
 ```ts
-hub.events.emit(topic: string, opts?: { title?: string; message?: string; from?: string; payload?: Record<string, unknown>; notifyUser?: boolean; sound?: string }): Promise<{ ok: boolean; event: Notification; woken: unknown[] }>
+hub.events.emit(topic: string, opts?: { title?: string; message?: string; from?: string; payload?: Record<string, unknown>; notifyUser?: boolean; sound?: string }): Promise<{ ok: boolean; topic: string; matchedAgents: string[]; matchedSchedules: string[]; deliveries: unknown[]; notification: InboxItem }>
 hub.notifyUser(opts: { title?: string; subtitle?: string; message?: string; from?: string; replyTo?: string; items?: unknown[]; sound?: string; macos?: boolean; threadId?: string }): Promise<{ ok: boolean; notification: Notification; macos?: unknown }>
+```
+
+### Inner Item Shapes
+```ts
+Agent:      { name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }
+Schedule:   { id, name, enabled, triggerType, cron?, timezone?, runAt?, eventTopic?, emitTopic?, action, targetAgent?, conversationId?, title, prompt, nextRunAt, runCount, lastRunAt, lastStatus, lastError, retryCount, nextRetryAt, expiresAt?, watcherState? }
+InboxItem:  { id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, delivery?, items?, payload? }
+MemoryHit:  { agent, relPath, absPath, heading, headingPath, level, tags, startLine, endLine, rank, snippet, body? }
+Peer:       { name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount }
+PingResult: { name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, error? }
+OutboxItem: { deliveryId, peerName, targetAgent, fromAgent, kind, title, threadId, status, attempts, lastError, createdAt, nextRetryAt, expiresAt, deliveredAt }
 ```
 
 ## Recipes

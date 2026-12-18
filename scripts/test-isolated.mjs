@@ -6480,13 +6480,16 @@ if (op === 'spawn') {
       assert.ok(execTool.description.includes('hub.agents.discover') && execTool.description.includes('hub.help'), 'hub_exec description must include typed SDK signature');
       assert.ok(execTool.inputSchema?.properties?.code && execTool.inputSchema?.properties?.timeoutMs);
 
-      // 29b. hub.help() overview + per-topic docs + unknown topic
+      // 29b. hub.help() overview + per-topic docs + inner item shapes + unknown topic
       const helpRes = await cmMcp.callTool('hub_exec', {
         code: `
           return {
             overview: hub.help(),
             agents: hub.help("agents"),
             schedules: hub.help("schedules"),
+            inbox: hub.help("inbox"),
+            memory: hub.help("memory"),
+            peers: hub.help("peers"),
             unknown: hub.help("nonexistent"),
           };
         `,
@@ -6494,9 +6497,88 @@ if (op === 'spawn') {
       assert.equal(helpRes.data.ok, true);
       assert.equal(helpRes.data.logs, undefined, 'logs must be omitted when console was not called');
       assert.ok(Array.isArray(helpRes.data.result.overview.namespaces));
+      assert.ok(helpRes.data.result.overview.errorContract?.includes('hub.assert'));
       assert.ok(helpRes.data.result.agents.methods['hub.agents.discover(filter?)']);
+      assert.ok(helpRes.data.result.agents.itemShapes?.Agent?.includes('effectiveStatus'));
       assert.ok(helpRes.data.result.schedules.methods['hub.schedules.update(idOrName, patch)']);
+      assert.ok(helpRes.data.result.schedules.itemShapes?.Schedule?.includes('eventTopic'));
+      assert.ok(helpRes.data.result.inbox.itemShapes?.InboxItem?.includes('threadId'));
+      assert.ok(helpRes.data.result.memory.itemShapes?.MemoryHit?.includes('headingPath'));
+      assert.ok(helpRes.data.result.peers.itemShapes?.PingResult?.includes('latencyMs'));
+      assert.ok(helpRes.data.result.peers.itemShapes?.Peer?.includes('queuedCount'));
       assert.match(String(helpRes.data.result.unknown.error || ''), /unknown help topic/i);
+
+      // 29b2. hub.assert(res, label?) passes through ok responses and fails fast on { ok: false, error }
+      const assertOkRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          const st = hub.assert(await hub.status(), "status");
+          return { running: st.running };
+        `,
+      });
+      assert.equal(assertOkRes.data.ok, true);
+      assert.equal(assertOkRes.data.result.running, true);
+
+      const assertFailRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          hub.assert(await hub.schedules.manage("does-not-exist-sched", "pause"), "pause-check");
+          return { unreachable: true };
+        `,
+      });
+      assert.equal(assertFailRes.data.ok, false, 'hub.assert must throw when res.ok === false');
+      assert.match(String(assertFailRes.data.error || ''), /pause-check:.*not found/i);
+
+      // 29b3. cron/once action="emit_event": persists eventTopic without prompt, emits exact topic on run_now, rejects missing topic
+      const emitSchedRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          hub.assert(await hub.agents.register({
+            name: "event-listener",
+            agentType: "worker",
+            subscriptions: ["qa.heartbeat"],
+          }), "reg-listener");
+          const missingTopic = await hub.schedules.create({
+            name: "Bad Emit Cron",
+            triggerType: "cron",
+            cron: "0 * * * *",
+            action: "emit_event",
+          });
+          const goodCron = hub.assert(await hub.schedules.create({
+            name: "QA Heartbeat Cron",
+            triggerType: "cron",
+            cron: "0 * * * *",
+            action: "emit_event",
+            eventTopic: "qa.heartbeat",
+          }), "create-emit-cron");
+          const runRes = hub.assert(await hub.schedules.manage(goodCron.schedule.id, "run_now"), "run-emit-cron");
+          const goodOnce = hub.assert(await hub.schedules.create({
+            name: "QA Emit Once",
+            triggerType: "once",
+            runAt: new Date(Date.now() + 600000).toISOString(),
+            action: "emit_event",
+            emitTopic: "qa.once.topic",
+          }), "create-emit-once");
+          const updEmit = hub.assert(await hub.schedules.update(goodCron.schedule.id, { eventTopic: "qa.heartbeat.v2" }), "update-emit-cron");
+          await hub.schedules.manage(goodCron.schedule.id, "delete");
+          await hub.schedules.manage(goodOnce.schedule.id, "delete");
+          await hub.agents.unregister("event-listener");
+          return {
+            missingTopicOk: missingTopic.ok,
+            missingTopicErr: missingTopic.error,
+            persistedTopic: goodCron.schedule.eventTopic,
+            emittedTopic: runRes.execution?.topic,
+            matchedAgents: runRes.execution?.matchedAgents || [],
+            onceTopic: goodOnce.schedule.eventTopic,
+            updatedTopic: updEmit.schedule.eventTopic,
+          };
+        `,
+      });
+      assert.equal(emitSchedRes.data.ok, true, `emit_event schedule QA check failed: ${emitSchedRes.data.error}`);
+      assert.equal(emitSchedRes.data.result.missingTopicOk, false);
+      assert.match(String(emitSchedRes.data.result.missingTopicErr || ''), /eventTopic/i);
+      assert.equal(emitSchedRes.data.result.persistedTopic, 'qa.heartbeat', 'cron + emit_event must persist eventTopic (not empty string)');
+      assert.equal(emitSchedRes.data.result.emittedTopic, 'qa.heartbeat', 'cron + emit_event must emit exact eventTopic');
+      assert.deepEqual(emitSchedRes.data.result.matchedAgents, ['event-listener'], 'cron + emit_event must wake matching subscriber');
+      assert.equal(emitSchedRes.data.result.onceTopic, 'qa.once.topic', 'once + emit_event must accept emitTopic without prompt');
+      assert.equal(emitSchedRes.data.result.updatedTopic, 'qa.heartbeat.v2');
 
       // 29c. env read-only exposure + auto-fill on hub.agents.register & hub.sessions.spawn
       const envRes = await cmMcp.callTool('hub_exec', {
@@ -6717,33 +6799,48 @@ if (op === 'spawn') {
       assert.equal(asyncHangRes.data.ok, false, 'Hung async promise must time out');
       assert.match(String(asyncHangRes.data.error || ''), /timed out/i);
 
-      // 29h. Docs parity check: every `hub.<...>(...)` method documented in skills/personal-hub/SKILL.md, docs/code-mode.md, and hub.help() exists as a function on runtime `hub`
+      // 29h. Bidirectional docs parity check: runtime `hub.*` methods MUST match SKILL.md, docs/code-mode.md, HUB_EXEC_SDK_SIGNATURE, and HUB_HELP_TOPICS
       const skillDoc = readFileSync(join(ROOT, 'skills', 'personal-hub', 'SKILL.md'), 'utf8');
       const codeModeDoc = readFileSync(join(ROOT, 'docs', 'code-mode.md'), 'utf8');
-      const { HUB_HELP_TOPICS } = await import(pathToFileURL(MCP_CODE_MODE_MJS).href);
+      const { HUB_HELP_TOPICS, HUB_EXEC_SDK_SIGNATURE } = await import(pathToFileURL(MCP_CODE_MODE_MJS).href);
       const helpBlob = JSON.stringify(HUB_HELP_TOPICS);
-      const methodPaths = new Set();
-      for (const blob of [skillDoc, codeModeDoc, helpBlob]) {
-        for (const m of blob.matchAll(/\bhub\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?)\s*\(/g)) {
-          methodPaths.add(m[1]);
+      const extractHubMethods = (blob) => {
+        const set = new Set();
+        for (const m of blob.matchAll(/\bhub\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?)\s*(?:<[^>]+>)?\s*\(/g)) {
+          set.add(m[1]);
         }
-      }
-      assert.ok(methodPaths.size >= 20, `Expected >= 20 documented hub.* methods, found ${methodPaths.size}`);
-      const parityRes = await cmMcp.callTool('hub_exec', {
+        return set;
+      };
+      const runtimeMethodsRes = await cmMcp.callTool('hub_exec', {
         code: `
-          const paths = ${JSON.stringify([...methodPaths])};
-          const missing = [];
-          for (const p of paths) {
-            const parts = p.split('.');
-            let cur = hub;
-            for (const part of parts) cur = cur ? cur[part] : undefined;
-            if (typeof cur !== 'function') missing.push(p);
+          const paths = [];
+          for (const [k, v] of Object.entries(hub)) {
+            if (typeof v === 'function') paths.push(k);
+            else if (v && typeof v === 'object') {
+              for (const [k2, v2] of Object.entries(v)) {
+                if (typeof v2 === 'function') paths.push(k + '.' + k2);
+              }
+            }
           }
-          return { checked: paths.length, missing };
+          return paths.sort();
         `,
       });
-      assert.equal(parityRes.data.ok, true);
-      assert.deepEqual(parityRes.data.result.missing, [], `Documented hub.* methods missing from runtime SDK: ${JSON.stringify(parityRes.data.result.missing)}`);
+      assert.equal(runtimeMethodsRes.data.ok, true);
+      const runtimeMethods = new Set(runtimeMethodsRes.data.result);
+      assert.ok(runtimeMethods.size >= 24, `Expected >= 24 runtime hub.* methods, found ${runtimeMethods.size}`);
+
+      const surfaces = [
+        ['skills/personal-hub/SKILL.md', extractHubMethods(skillDoc)],
+        ['docs/code-mode.md', extractHubMethods(codeModeDoc)],
+        ['HUB_EXEC_SDK_SIGNATURE', extractHubMethods(HUB_EXEC_SDK_SIGNATURE)],
+        ['HUB_HELP_TOPICS', extractHubMethods(helpBlob)],
+      ];
+      for (const [label, docSet] of surfaces) {
+        const missingFromDoc = [...runtimeMethods].filter((m) => !docSet.has(m));
+        const phantomInDoc = [...docSet].filter((m) => !runtimeMethods.has(m));
+        assert.deepEqual(missingFromDoc, [], `${label} is missing runtime hub.* method(s): ${JSON.stringify(missingFromDoc)}`);
+        assert.deepEqual(phantomInDoc, [], `${label} documents non-existent hub.* method(s): ${JSON.stringify(phantomInDoc)}`);
+      }
     } finally {
       if (cmMcp) await cmMcp.close().catch(() => {});
       cmHub.stop();
