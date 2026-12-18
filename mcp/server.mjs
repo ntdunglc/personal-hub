@@ -968,11 +968,11 @@ function offlineFallback(toolName, args = {}) {
 const MCP_INITIALIZE_INSTRUCTIONS = [
   'Personal Hub MCP — quick tool & parameter cheat sheet (compact outputs by default; pass verbose:true or compact:false for full blobs):',
   '- hub_status(): daemon health, counts, federation & outbox status.',
-  '- hub_discover_agents({ agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, limit?, offset?, verbose? }): compact agent list by default.',
-  '- hub_register_agent({ name, conversationId?, agentType?: "chief-of-staff"|"lead"|"worker", reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, homeDir?, status?, ttlMinutes? }): auto-reads ANTIGRAVITY_CONVERSATION_ID/PROJECT_ID.',
+  '- hub_discover_agents({ agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, subscription?, query?, includeHidden?, includePeers?, peer?, fresh?, limit?, offset?, verbose? }): compact agent list by default.',
+  '- hub_register_agent({ name, conversationId?, sessionId?, agentType?: "chief-of-staff"|"lead"|"worker", reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, projectId?, homeDir?, discoverable?, runtime?, status?, ttlMinutes?, metadata? }): auto-reads ANTIGRAVITY_CONVERSATION_ID/PROJECT_ID.',
   '- hub_spawn_session({ prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }): spawns standalone session.',
   '- hub_handoff_agent({ name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }).',
-  '- hub_unregister_agent({ name|sessionId, archive?, cleanupSchedules? }).',
+  '- hub_unregister_agent({ name|sessionId, archive?, cleanupSchedules? }): returns { ok, removed, removedSchedules, archived? }.',
   '- hub_archive_session({ target|sessionId, archived?, unregister?, cleanupSchedules? }).',
   '- hub_rename_session({ target|sessionId, title }).',
   '- hub_send_to_agent({ target|targets, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo?, verbose? }): supports "<peer>:<agent>"; returns lean delivery summary unless verbose:true.',
@@ -985,7 +985,7 @@ const MCP_INITIALIZE_INSTRUCTIONS = [
   '- hub_memory_search({ mode?: "search"|"outline"|"stats", query?, agent?, path?, dirs?, limit?, full? }): supports uppercase OR / AND / NOT operators.',
   '- hub_peers({ op?: "status"|"list"|"add"|"remove"|"ping"|"outbox"|"flush", name?, url?, token?, status?, limit? }).',
   '- hub_send_file({ peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }).',
-  '- hub_exec({ code, timeoutMs? }): Hybrid Code Mode — run async JS (`async (hub, env) => { <code> }`) in an isolated VM to chain, filter, and project multiple Hub calls in one turn. Methods return `{ ok: false, error }` (use `hub.assert(res, label?)` to fail fast). SDK: hub.assert(res, label?), hub.help(topic?), hub.status(), hub.agents.{discover,register,unregister,handoff,send}, hub.sessions.{spawn,archive,rename}, hub.schedules.{list,create,update,manage}, hub.inbox.{list,get}, hub.memory.{search,outline,stats}, hub.peers.{list,status,ping,outbox,flush,sendFile}, hub.events.emit, hub.notifyUser, plus read-only env.{conversationId,projectId,dataDir}. Inside hub_exec, hub.inbox.list() returns full items by default (pass compact:true for previews). Always unwrap response keys (`agents`, `schedules`, `items`, `results`, `files`, `peers`).',
+  '- hub_exec({ code, timeoutMs? }): Hybrid Code Mode — run async JS (`async (hub, env) => { <code> }`) in an isolated VM to chain, filter, and project multiple Hub calls in one turn. Methods return `{ ok: false, error }` (use `hub.assert(res, label?)` to fail fast). SDK: hub.assert(res, label?), hub.help(topic?), hub.status(), hub.agents.{discover,register,unregister,handoff,send}, hub.sessions.{spawn,archive,rename}, hub.schedules.{list,create,update,manage}, hub.inbox.{list,get}, hub.memory.{search,outline,stats}, hub.peers.{list,status,ping,outbox,flush,sendFile}, hub.events.emit, hub.notifyUser, plus read-only env.{conversationId,projectId,dataDir}. Inside hub_exec, hub.inbox.list() returns full InboxItem[] by default (pass compact:true for CompactInboxItem[] previews). Always unwrap response keys (`agents`, `schedules`, `items`, `results`, `files`, `peers`).',
 ].join('\n');
 
 function isVerboseRequested(args = {}) {

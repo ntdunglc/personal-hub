@@ -63,6 +63,7 @@ hub.agents.discover(filter?: {
 hub.agents.register(opts: {
   name: string;
   conversationId?: string;
+  sessionId?: string;
   agentType?: "chief-of-staff" | "lead" | "worker";
   reportsTo?: string;
   role?: string;
@@ -71,13 +72,16 @@ hub.agents.register(opts: {
   tags?: string[];
   subscriptions?: string[];
   workspace?: string;
+  projectId?: string;
   homeDir?: string;
+  discoverable?: boolean;
+  runtime?: string;
   status?: "online" | "idle" | "busy" | "offline";
   ttlMinutes?: number;
   metadata?: Record<string, unknown>;
 }): Promise<{ ok: boolean; agent: Agent }>
 
-hub.agents.unregister(name: string, opts?: { archive?: boolean; cleanupSchedules?: boolean }): Promise<{ ok: boolean; removed: string }>
+hub.agents.unregister(name: string, opts?: { archive?: boolean; cleanupSchedules?: boolean }): Promise<{ ok: boolean; removed: string; removedSchedules: string[]; sessionId?: string; archived?: boolean; archiveResult?: unknown; archiveError?: string }>
 
 hub.agents.handoff(opts: {
   name: string;
@@ -191,8 +195,9 @@ hub.schedules.manage(idOrName: string, op: "enable" | "disable" | "pause" | "res
 
 ### Inbox (`hub.inbox`)
 ```ts
-// Inside hub_exec, hub.inbox.list() returns full items (full message + payload) by default
-// so your JS can filter/regex on message before projecting. Pass compact: true for <=240-char previews.
+// Inside hub_exec, hub.inbox.list() returns full InboxItem[] (full message, payload, optional replyTo/userResponse)
+// by default so your JS can filter/regex on message before projecting.
+// Pass compact: true to return CompactInboxItem[] (<=240-char preview instead of full message, omitting payload and empty inReplyTo/subtitle/threadId).
 // (Standalone `hub_inbox` MCP tool defaults to compact: true.)
 hub.inbox.list(filter?: {
   id?: string;
@@ -203,7 +208,7 @@ hub.inbox.list(filter?: {
   query?: string;
   limit?: number;
   compact?: boolean;
-}): Promise<{ ok: boolean; unreadCount: number; total: number; items: InboxItem[] }>
+}): Promise<{ ok: boolean; compact?: true; unreadCount: number; total: number; items: InboxItem[] | CompactInboxItem[] }>
 
 hub.inbox.get(id: string): Promise<{ ok: boolean; item: InboxItem | null }>
 ```
@@ -244,7 +249,8 @@ hub.notifyUser(opts: { title?: string; subtitle?: string; message?: string; from
 ```ts
 Agent:          { name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }
 Schedule:       { id, name, enabled, triggerType, cron?, timezone?, runAt?, eventTopic?, action, targetAgent?, conversationId?, title, prompt, nextRunAt, runCount, lastRunAt, lastStatus, lastError, retryCount, nextRetryAt, expiresAt?, watcherState? }
-InboxItem:      { id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, delivery?, items?, payload? }
+InboxItem:        { id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, replyTo?, userResponse?, delivery?, items?, payload? }
+CompactInboxItem: { id, kind, messageKind?, topic?, from, to, threadId?, inReplyTo?, title, subtitle?, preview, read, createdAt, itemCount?, delivery? }
 MemoryHit:      { agent, relPath, absPath, heading, headingPath, level, tags, startLine, endLine, bytes, score, snippet, body? }
 OutlineFile:    { agent, relPath, absPath, lineCount, size, sections: OutlineSection[] }
 OutlineSection: { heading, headingPath, level, tags, startLine, endLine, bytes }

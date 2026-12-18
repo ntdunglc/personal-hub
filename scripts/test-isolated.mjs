@@ -6945,6 +6945,16 @@ if (op === 'spawn') {
 
             await hub.schedules.manage(crSched.schedule.id, "delete");
 
+            // Hidden ephemeral agent lifecycle: discoverable:false -> omitted by default -> visible with includeHidden -> unregister returns removedSchedules
+            hub.assert(await hub.agents.register({
+              name: "cm-hidden-ephemeral",
+              agentType: "worker",
+              discoverable: false,
+            }), "reg-hidden");
+            const discWithoutHidden = hub.assert(await hub.agents.discover({ includePeers: false }), "disc-no-hidden");
+            const discWithHidden = hub.assert(await hub.agents.discover({ includePeers: false, includeHidden: true }), "disc-with-hidden");
+            const unregHidden = hub.assert(await hub.agents.unregister("cm-hidden-ephemeral", { archive: false }), "unreg-hidden");
+
             return {
               returns: {
                 'hub.status()': status,
@@ -6962,10 +6972,17 @@ if (op === 'spawn') {
               },
               inboxCompact,
               inboxOne,
+              hiddenCheck: {
+                presentByDefault: discWithoutHidden.agents.some((a) => a.name === "cm-hidden-ephemeral"),
+                presentWithIncludeHidden: discWithHidden.agents.some((a) => a.name === "cm-hidden-ephemeral"),
+                removed: unregHidden.removed,
+                removedSchedules: unregHidden.removedSchedules,
+              },
               items: {
                 Agent: discover.agents.find((a) => a.name === "cm-lead"),
                 Schedule: schedList.schedules.find((s) => s.id === crSched.schedule.id),
                 InboxItem: inboxFull.items[0],
+                CompactInboxItem: inboxCompact.items[0],
                 MemoryHit: memSearch.results[0],
                 OutlineFile: memOutline.files[0],
                 OutlineSection: memOutline.files[0]?.sections?.[0],
@@ -6979,13 +6996,20 @@ if (op === 'spawn') {
         });
         assert.equal(shapeRes.data.ok, true, `Shape parity hub_exec failed: ${shapeRes.data.error}`);
 
-        const { returns: actualReturns, inboxCompact, inboxOne, items: actualItems } = shapeRes.data.result;
+        const { returns: actualReturns, inboxCompact, inboxOne, hiddenCheck, items: actualItems } = shapeRes.data.result;
+
+        // Verify hidden ephemeral agent lifecycle & unregister removedSchedules shape
+        assert.equal(hiddenCheck.presentByDefault, false, 'discoverable:false agent must be omitted from default discover()');
+        assert.equal(hiddenCheck.presentWithIncludeHidden, true, 'discoverable:false agent must appear with includeHidden:true');
+        assert.equal(hiddenCheck.removed, 'cm-hidden-ephemeral');
+        assert.ok(Array.isArray(hiddenCheck.removedSchedules), 'hub.agents.unregister must return removedSchedules array');
 
         // Verify Code Mode hub.inbox.list() returns full message by default and compact preview when compact: true
         assert.ok(actualItems.InboxItem?.message?.includes('LONG_INBOX_BODY_'), 'hub.inbox.list() inside hub_exec must include full message by default');
         assert.equal(actualItems.InboxItem?.preview, undefined, 'Default full hub.inbox.list() must not replace message with preview');
         assert.equal(inboxCompact.compact, true, 'hub.inbox.list({ compact: true }) must mark compact: true');
         assert.equal(inboxCompact.items[0]?.message, undefined, 'hub.inbox.list({ compact: true }) must omit full message');
+        assert.equal(inboxCompact.items[0]?.payload, undefined, 'hub.inbox.list({ compact: true }) must omit payload');
         assert.ok(typeof inboxCompact.items[0]?.preview === 'string' && inboxCompact.items[0].preview.length <= 240, 'hub.inbox.list({ compact: true }) must return <=240-char preview');
         assert.ok(inboxOne.item?.message?.includes('LONG_INBOX_BODY_'), 'hub.inbox.get(id) must return full message');
 

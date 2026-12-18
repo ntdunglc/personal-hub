@@ -15,8 +15,8 @@ node scripts/test-isolated.mjs
 ```
 
 What `scripts/test-isolated.mjs` verifies:
-- **Syntax**: `node --check` across all 23 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
-- **All 18 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_rename_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, `hub_inbox`, `hub_memory_search`, `hub_peers`, and `hub_send_file` (including `sessionId` / `conversationId` and `newSessionId` / `newConversationId` aliases).
+- **Syntax**: `node --check` across all 24 `.mjs` / `.js` files in `core/`, `adapters/`, `mcp/`, `ui/`, `plugins/antigravity/`, and `scripts/`.
+- **All 19 MCP Tools & Schemas**: Verifies `hub_status`, `hub_register_agent`, `hub_spawn_session`, `hub_handoff_agent`, `hub_unregister_agent`, `hub_archive_session`, `hub_rename_session`, `hub_discover_agents`, `hub_send_to_agent`, `hub_notify_user`, `hub_emit_event`, `hub_schedule_create`, `hub_schedule_list`, `hub_schedule_manage`, `hub_inbox`, `hub_memory_search`, `hub_peers`, `hub_send_file`, and Hybrid Code Mode `hub_exec` (including `sessionId` / `conversationId`, `newSessionId` / `newConversationId`, sandbox isolation, sync/async timeouts, and bidirectional docs & return-shape parity).
 - **Standalone Daemon (`core/daemon.mjs`)**: Zero-`sidecar_sdk` execution with both `noop` and `command` adapters (verifying shell-injection immunity, `registerAs`, missed-once `catchUp`, cron wake-retry backoff, and localhost `127.0.0.1` HTTP UI/API routes).
 - **Encapsulated Plugin & Symlink Resolution (`plugins/antigravity/`)**: Invokes `plugins/antigravity/sidecars/hub/main.mjs` both directly and through a symlinked plugin directory, confirming `/preload.js` head injection, `/styles.css`, `/app.js`, `/api/*`, `mcp/server.mjs` shim resolution, and `skills/` symlink traversal.
 - **Registry, Lineage, Lifecycle, Federation & Security**: Team depth validation (`chief-of-staff` → `lead` → `worker` → `helper-worker`, max depth `4` + cycle checks), fallback `projectId` inference + startup backfill, $O(N)$ `directReports` map across 200+ agents, always-waking `hub_send_to_agent` & multicast `targets`, multi-runtime adapter routing (`PERSONAL_HUB_RUNTIME_<NAME>_*` + `availableRuntimes`), auto-deleting completed `once` schedules (`deleteOnComplete`), cascade schedule cleanup on `unregisterAgent`/`archiveSession`, `expiresAt`/`endAt` finite-cron auto-expiry, two-hub federation (6-digit PIN mutual pairing, 15s peer discovery TTL cache + in-flight coalescing + `fresh`/`ping` invalidation, separated unauth vs. authenticated read/write rate-limit buckets, and 20 MB streaming SHA-256 file transfers), legacy `state.json` migration, `homeDir` containment & normalization, linked `handoffHistory` cutovers, offline state fallback, macOS 104-byte socket path guard, UI visibility-pause & status-pill CSS guards, and programmatic zero-host-string portability assertions across `skills/` and `ui/`.
@@ -111,7 +111,41 @@ Beyond automated assertions, periodically audit real-world visual UX and multi-a
 
 ---
 
-## 5. Test-Before-Reload & Pre-Push Checklist
+## 5. Zero-Context Real-Agent Code Mode QA Playbook
+
+Automated E2E tests prove code works against known fixtures, while zero-context real-agent QA validates that a brand-new LLM session can use `hub_exec` accurately on the **first try** using only published docs and MCP schemas.
+
+### Methodology
+1. **Fresh unregistered session**: Spawn an isolated standalone session (`hub_spawn_session` without `registerAs`) so it starts with zero prior context or project memory.
+2. **Task goals only — zero hints**: Give the tester concrete outcomes to verify without naming `hub.*` methods, parameter names, or code snippets.
+3. **No source code reading**: Explicitly instruct the tester **not** to read repository source files (`core/`, `mcp/`, `scripts/`, etc.). It must rely strictly on installed skill docs (`skills/personal-hub/SKILL.md`), the `hub_exec` MCP tool description/schema, and runtime `hub.help(topic?)` calls.
+4. **Capture friction metrics**: Have the tester report per-task pass/fail, total turns, retry count, any error messages hit, and every discrepancy between documented and observed runtime shapes.
+5. **Clean teardown**: Archive the tester session (`hub_archive_session`) once its report lands, and confirm no temporary test schedules or hidden agents remain.
+6. **Close the loop**: Fix every runtime bug or doc-vs-runtime drift found, add an automated regression assertion in `scripts/test-isolated.mjs`, reload the live hub, and run a **new** zero-context tester on the next suite until a full suite passes 100% on the **1st try** with `0` retries and `0` doc drift.
+
+### Suite A — Core Orchestration & Sandbox Guardrails
+1. **Chained read & projection**: In a single `hub_exec` call, discover active agents, run a markdown memory search using an uppercase `OR` query, and list recent inbox items, returning a compact projected summary.
+2. **Federation health snapshot**: Fetch hub status, paired peers, queued outbox state, and live peer ping latencies in parallel.
+3. **Schedule CRUD lifecycle**: Create a disabled `cron` schedule (including an `emit_event` schedule without `prompt`), update it in-place (schedule timing/name/prompt), verify the persisted fields, and delete it cleanly.
+4. **Inline help & sandbox isolation**: Inspect `hub.help()` and a topic (`hub.help("schedules")` / `hub.help("memory")`), and verify sandboxed execution blocks `process`, `require`, `fetch`, `eval`, and `Function`.
+5. **Upward reporting**: Send the structured QA report back to the coordinator via `hub.agents.send` on a designated `threadId`.
+
+### Suite B — Memory Inspection, Event Matrix & Error Handling
+1. **Memory stats, outline & boolean FTS**: Inspect index metrics (`stats`), retrieve a file outline by basename/relative path (`outline`), and verify uppercase `AND` and `NOT` FTS queries return exact matches without silent degradation.
+2. **Event & one-shot schedule matrix**: Create a disabled `once` schedule with `action: "emit_event"` (without `prompt`) and an `event`-triggered schedule, verify persisted `eventTopic` and trigger fields, then clean both up.
+3. **Inbox list vs. exact-ID lookup**: Fetch recent items via inbox listing and verify single-item full retrieval by exact notification ID (`get`).
+4. **Fail-fast contract & events**: Confirm `hub.assert()` throws with a readable error on a deliberate `{ ok: false, error }` call, inspect `peers.status()`, and emit an unsubscribed test event topic to verify exact returned keys (`topic`, `matchedAgents`, `matchedSchedules`, `deliveries`, `notification`).
+
+### Suite C — Cross-Host Fresh Discovery, Hidden Lifecycle, Compact Parity & Output Guard
+1. **Cross-host fresh discovery & outbox**: Query agents across local + paired peers with fresh peer discovery enabled, group counts by node/peer, and inspect the federation outbox in parallel.
+2. **Hidden ephemeral agent lifecycle**: Register a temporary non-discoverable agent (`discoverable: false`), verify it is excluded from default discovery and visible with `includeHidden: true`, then unregister it with `{ archive: false }` and verify `removedSchedules` is returned cleanly.
+3. **Compact vs. full inbox & live `hub.help()` field parity**: Compare `hub.inbox.list({ compact: true })` (`CompactInboxItem` with `<=240`-char `preview`, omitting full `message` and `payload`) against default full `hub.inbox.list()` (`InboxItem` with full `message`), and cross-check live runtime keys against `hub.help("inbox")` and `hub.help("memory")`.
+4. **24 KB output-size guard**: Intentionally return a `> 30 KB` payload from `hub_exec` and confirm the truncation guard triggers cleanly (`truncated: true`, `resultBytes`, and an actionable filtering `hint`) without bloating tool output.
+5. **Report & zero-residue check**: Submit the final structured report on the QA thread and verify zero test artifacts remain on the hub.
+
+---
+
+## 6. Test-Before-Reload & Pre-Push Checklist
 
 Always complete this sequence **in order** before reloading a live daemon or proposing a push:
 

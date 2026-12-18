@@ -18,9 +18,9 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   'hub.assert<T extends { ok: boolean; error?: string }>(res: T, label?: string): T // throws Error if !res?.ok',
   'hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env"): HelpDoc',
   'hub.status(): Promise<{ ok, running, adapter, counts, federation }>',
-  'hub.agents.discover(filter?: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }): Promise<{ ok, count, total, agents: Agent[], peerErrors? }>',
-  'hub.agents.register(opts: { name, conversationId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, homeDir?, status?, ttlMinutes? }): Promise<{ ok, agent }>',
-  'hub.agents.unregister(name: string, opts?: { archive?, cleanupSchedules? }): Promise<{ ok, removed }>',
+  'hub.agents.discover(filter?: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, subscription?, query?, includeHidden?, includePeers?, peer?, fresh?, compact?, limit?, offset? }): Promise<{ ok, count, total, agents: Agent[], peerErrors? }>',
+  'hub.agents.register(opts: { name, conversationId?, sessionId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, projectId?, homeDir?, discoverable?, runtime?, status?, ttlMinutes?, metadata? }): Promise<{ ok, agent }>',
+  'hub.agents.unregister(name: string, opts?: { archive?, cleanupSchedules? }): Promise<{ ok, removed, removedSchedules, sessionId?, archived?, archiveResult?, archiveError? }>',
   'hub.agents.handoff(opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }): Promise<{ ok, agent }>',
   'hub.agents.send(opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }): Promise<{ ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }>',
   'hub.sessions.spawn(opts: { prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }): Promise<{ ok, sessionId, conversationId, projectId?, registeredAgent? }>',
@@ -31,7 +31,7 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   '  // Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->targetAgent|conversationId + prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic; persisted as schedule.eventTopic; prompt optional).',
   'hub.schedules.update(idOrName: string, patch: { newName?, name?, title?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }): Promise<{ ok, updated: string[], schedule }>',
   'hub.schedules.manage(idOrName: string, op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete", opts?): Promise<{ ok, schedule?, deleted?, execution? }>',
-  'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }): Promise<{ ok, unreadCount, total, items: InboxItem[] }> // returns full items in-VM by default (unlike standalone hub_inbox); pass compact:true for <=240-char previews',
+  'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }): Promise<{ ok, compact?: true, unreadCount, total, items: InboxItem[] | CompactInboxItem[] }> // returns full InboxItem[] in-VM by default (unlike standalone hub_inbox); pass compact:true for CompactInboxItem[] (<=240-char preview, omits message/payload)',
   'hub.inbox.get(id: string): Promise<{ ok, item: InboxItem|null }>',
   'hub.memory.search(query: string | { query, agent?, dirs?, limit?, full? }, opts?: { agent?, dirs?, limit?, full? }): Promise<{ ok, mode, query, ftsQuery, fallbackOr, count, total, results: MemoryHit[], sync }>',
   'hub.memory.outline(opts?: { agent?, path?, dirs? }): Promise<{ ok, mode, fileCount, sectionCount, files: OutlineFile[], sync }> // path matches relPath, absPath, or basename',
@@ -74,9 +74,9 @@ export const HUB_HELP_TOPICS = {
   },
   agents: {
     methods: {
-      'hub.agents.discover(filter?)': 'Filter: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }. Returns { ok, count, total, agents: Agent[], peerErrors? }.',
-      'hub.agents.register(opts)': 'Register/heartbeat agent. Auto-fills conversationId & projectId from env when omitted. Returns { ok, agent: Agent }.',
-      'hub.agents.unregister(name, opts?)': 'Opts: { archive?: boolean, cleanupSchedules?: boolean }. Returns { ok, removed }.',
+      'hub.agents.discover(filter?)': 'Filter: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, subscription?, query?, includeHidden?, includePeers?, peer?, fresh?, compact?, limit?, offset? }. Returns { ok, count, total, agents: Agent[], peerErrors? }.',
+      'hub.agents.register(opts)': 'Opts: { name, conversationId?, sessionId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, projectId?, homeDir?, discoverable?, runtime?, status?, ttlMinutes?, metadata? }. Auto-fills conversationId & projectId from env when omitted. Returns { ok, agent: Agent }.',
+      'hub.agents.unregister(name, opts?)': 'Opts: { archive?: boolean, cleanupSchedules?: boolean }. Returns { ok, removed, removedSchedules, sessionId?, archived?, archiveResult?, archiveError? }.',
       'hub.agents.handoff(opts)': 'Opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }. Returns { ok, agent: Agent }.',
       'hub.agents.send(opts)': 'Opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }. Supports "<peer>:<agent>". Returns { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }.',
     },
@@ -107,11 +107,12 @@ export const HUB_HELP_TOPICS = {
   },
   inbox: {
     methods: {
-      'hub.inbox.list(filter?)': 'Filter: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }. Returns full items (with full message + payload) in-VM by default so JS code can filter/regex directly before projecting (unlike standalone hub_inbox which defaults to compact previews). Pass compact: true for <=240-char previews. Returns { ok, unreadCount, total, items: InboxItem[] }.',
+      'hub.inbox.list(filter?)': 'Filter: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }. Returns full InboxItem[] (with full message + payload + optional replyTo/userResponse) in-VM by default so JS code can filter/regex directly before projecting (unlike standalone hub_inbox which defaults to compact previews). Pass compact: true to return { ok, compact: true, unreadCount, total, items: CompactInboxItem[] } (<=240-char preview instead of full message, omitting payload and empty inReplyTo/subtitle/threadId).',
       'hub.inbox.get(id)': 'Lookup a single full notification by exact ID. Returns { ok, item: InboxItem|null }.',
     },
     itemShapes: {
-      InboxItem: '{ id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, delivery?, items?, payload? }',
+      InboxItem: '{ id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, replyTo?, userResponse?, delivery?, items?, payload? }',
+      CompactInboxItem: '{ id, kind, messageKind?, topic?, from, to, threadId?, inReplyTo?, title, subtitle?, preview, read, createdAt, itemCount?, delivery? }',
     },
     example: 'const { items } = hub.assert(await hub.inbox.list({ threadId: "my-thread", limit: 20 })); return items.map(i => ({ id: i.id, from: i.from, title: i.title, text: i.message.slice(0, 200) }));',
   },
@@ -395,7 +396,8 @@ const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
             item.threadId ? { threadId: item.threadId } : {},
             item.inReplyTo ? { inReplyTo: item.inReplyTo } : {},
             item.subtitle ? { subtitle: item.subtitle } : {},
-            d ? { delivery: Object.assign({ ok: Boolean(d.ok) }, d.status ? { status: d.status } : {}, d.error ? { error: clip(d.error, 160) } : {}) } : {}
+            Array.isArray(item.items) && item.items.length ? { itemCount: item.items.length } : {},
+            d ? { delivery: Object.assign({ ok: Boolean(d.ok) }, d.queued !== undefined ? { queued: Boolean(d.queued) } : {}, d.status ? { status: d.status } : {}, d.deliveryId ? { deliveryId: d.deliveryId } : {}, d.error ? { error: clip(d.error, 160) } : {}) } : {}
           );
         });
         return Object.assign({}, res, { compact: true, items: compactItems });

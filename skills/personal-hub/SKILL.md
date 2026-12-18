@@ -69,9 +69,9 @@ env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>
 hub.assert(res, label?)                     // throws Error if !res?.ok, else returns res
 hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env")
 hub.status()                                // -> { ok, running, adapter, counts, federation }
-hub.agents.discover(filter?)                // -> { ok, count, total, agents, peerErrors? }
-hub.agents.register(opts)                   // -> { ok, agent } (auto-fills conversationId/projectId from env)
-hub.agents.unregister(name, opts?)          // -> { ok, removed }
+hub.agents.discover(filter?)                // -> { ok, count, total, agents, peerErrors? } (supports includeHidden, subscription, includePeers, fresh, etc.)
+hub.agents.register(opts)                   // -> { ok, agent } (supports discoverable, runtime, metadata, etc.; auto-fills conversationId/projectId from env)
+hub.agents.unregister(name, opts?)          // -> { ok, removed, removedSchedules, archived? }
 hub.agents.handoff(opts)                    // -> { ok, agent }
 hub.agents.send(opts)                       // kind: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query"
 hub.sessions.spawn(opts)                    // -> { ok, sessionId, conversationId, projectId?, registeredAgent? }
@@ -81,7 +81,7 @@ hub.schedules.list(filter?)                 // -> { ok, count, schedules } (filt
 hub.schedules.create(opts)                  // required: name + triggerType (cron->cron, once->runAt, event->eventTopic, watcher->command); optional: enabled, timezone, runtime, fallbackNewConversation, model, sound, expiresAt; action: wake_agent->targetAgent|conversationId+prompt, notify_user/new_conversation->prompt, emit_event->eventTopic|emitTopic (persisted as schedule.eventTopic; prompt optional)
 hub.schedules.update(idOrName, patch)       // -> { ok, updated, schedule } (use newName to rename; title updates subject separately)
 hub.schedules.manage(idOrName, op, opts?)   // -> { ok, schedule?, deleted?, execution? }
-hub.inbox.list(filter?)                     // -> { ok, unreadCount, total, items } (full items in-VM by default so JS can filter on message; pass compact:true for <=240-char previews; standalone hub_inbox defaults to compact)
+hub.inbox.list(filter?)                     // -> { ok, compact?: true, unreadCount, total, items } (full InboxItem[] in-VM by default with message/payload/replyTo?/userResponse?; pass compact:true for CompactInboxItem[] with <=240-char preview omitting message/payload; standalone hub_inbox defaults to compact)
 hub.inbox.get(id)                           // -> { ok, item }
 hub.memory.search(queryOrOpts, opts?)       // -> { ok, mode, query, ftsQuery, fallbackOr, count, total, results, sync } (MemoryHit uses score; supports OR / AND / NOT)
 hub.memory.outline(opts?)                   // -> { ok, mode, fileCount, sectionCount, files, sync } (path matches relPath/absPath/basename; OutlineFile.sections)
