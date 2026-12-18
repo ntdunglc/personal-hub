@@ -265,42 +265,88 @@ export function parseMarkdownSections(content) {
   return { lineCount, sections };
 }
 
+const FTS_BOOLEAN_OPERATORS = new Set(['OR', 'AND', 'NOT']);
+
 /**
  * Convert an arbitrary user query into a crash-proof SQLite FTS5 MATCH expression.
- * Returns { terms, andQuery, orQuery } or null if no searchable tokens exist.
+ * Preserves explicit uppercase boolean operators (OR / AND / NOT) without ever
+ * quoting them as literal search terms.
+ * Returns { terms, exprQuery, hasExplicitOperator, andQuery, orQuery } or null if no searchable tokens exist.
  */
 export function buildSafeFtsQuery(rawQuery) {
   const s = String(rawQuery ?? '').trim();
   if (!s) return null;
 
-  const rawTokens = [];
-  // Extract well-formed double-quoted phrases or whitespace-delimited tokens
+  const parsedParts = [];
+  // Extract double-quoted phrases (literal) or whitespace-delimited tokens
   const tokenRe = /"([^"]+)"|(\S+)/g;
   let m;
   while ((m = tokenRe.exec(s)) !== null) {
-    const piece = (m[1] ?? m[2] ?? '').trim();
-    if (!piece) continue;
-    // Strip stray quotes and ensure at least one letter/number exists so FTS5 never gets an empty phrase
-    const cleaned = piece.replace(/"+/g, ' ').trim();
+    const isQuoted = m[1] !== undefined;
+    const rawPiece = (m[1] ?? m[2] ?? '').trim();
+    if (!rawPiece) continue;
+
+    if (!isQuoted) {
+      const strippedOp = rawPiece.replace(/^[()]+|[()]+$/g, '');
+      if (FTS_BOOLEAN_OPERATORS.has(strippedOp)) {
+        parsedParts.push({ type: 'op', value: strippedOp });
+        continue;
+      }
+    }
+
+    // Strip stray quotes and outer grouping parens (on unquoted tokens) so FTS5 never gets syntax errors
+    const ungrouped = isQuoted ? rawPiece : rawPiece.replace(/^[()]+|[()]+$/g, '');
+    const cleaned = ungrouped.replace(/"+/g, ' ').trim();
     if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) continue;
-    rawTokens.push(cleaned);
+    parsedParts.push({ type: 'term', value: cleaned });
   }
 
-  if (!rawTokens.length) return null;
-  const deduped = [];
-  const seen = new Set();
-  for (const tok of rawTokens) {
-    const low = tok.toLowerCase();
-    if (!seen.has(low)) {
-      seen.add(low);
-      deduped.push(tok);
+  // Build valid, crash-proof FTS5 expression while collecting unique searchable terms (max 24)
+  const exprTokens = [];
+  const terms = [];
+  const seenTerms = new Set();
+  let pendingOp = null;
+  let hasExplicitOperator = false;
+
+  for (const part of parsedParts) {
+    if (part.type === 'op') {
+      // Binary operators only apply after at least one term; keep latest if consecutive ops appear
+      if (exprTokens.length > 0) {
+        pendingOp = part.value;
+      }
+      continue;
     }
+
+    if (terms.length >= 24 && !seenTerms.has(part.value.toLowerCase())) {
+      continue;
+    }
+
+    const low = part.value.toLowerCase();
+    if (!seenTerms.has(low)) {
+      seenTerms.add(low);
+      terms.push(part.value);
+    }
+
+    const quotedTerm = `"${part.value.replace(/"/g, '""')}"`;
+    if (pendingOp && exprTokens.length > 0) {
+      exprTokens.push(pendingOp);
+      hasExplicitOperator = true;
+      pendingOp = null;
+    }
+    exprTokens.push(quotedTerm);
   }
-  const quoted = deduped.slice(0, 24).map((t) => `"${t.replace(/"/g, '""')}"`);
+
+  if (!terms.length) return null;
+  const quoted = terms.map((t) => `"${t.replace(/"/g, '""')}"`);
+  const andQuery = quoted.join(' ');
+  const orQuery = quoted.join(' OR ');
+  const exprQuery = hasExplicitOperator ? exprTokens.join(' ') : andQuery;
   return {
-    terms: deduped.slice(0, 24),
-    andQuery: quoted.join(' '),
-    orQuery: quoted.join(' OR '),
+    terms,
+    exprQuery,
+    hasExplicitOperator,
+    andQuery,
+    orQuery,
   };
 }
 
@@ -750,11 +796,11 @@ export function createMemoryIndex({
     };
 
     let matchedRows = [];
-    let usedQuery = fts.andQuery;
+    let usedQuery = fts.exprQuery || fts.andQuery;
     let fallbackOr = false;
     try {
-      matchedRows = runQuery(fts.andQuery);
-      if (!matchedRows.length && fts.terms.length >= 2) {
+      matchedRows = runQuery(usedQuery);
+      if (!matchedRows.length && !fts.hasExplicitOperator && fts.terms.length >= 2) {
         matchedRows = runQuery(fts.orQuery);
         usedQuery = fts.orQuery;
         fallbackOr = true;

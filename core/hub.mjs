@@ -66,7 +66,7 @@ const HUB_PKG_VERSION = (() => {
 })();
 
 const VALID_AGENT_TYPES = new Set(['chief-of-staff', 'lead', 'worker']);
-const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query']);
+const VALID_MESSAGE_KINDS = new Set(['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query', 'request']);
 const MAX_HANDOFF_HISTORY = 50;
 const MAX_REPORTING_DEPTH = 4;
 const DEFAULT_PEER_DISCOVERY_CACHE_TTL_MS = 15000;
@@ -259,8 +259,16 @@ export function probeLiveDaemon(sockPath, { timeoutMs = 500 } = {}) {
 }
 
 // Native OS desktop notification: macOS via AppleScript `on run argv`, Linux via best-effort `notify-send`
-async function sendOsNotification({ title = 'Personal Hub', subtitle = '', message = '', sound = 'Glass' } = {}) {
-  if (process.platform === 'darwin') {
+export async function sendOsNotification({
+  title = 'Personal Hub',
+  subtitle = '',
+  message = '',
+  sound = 'Glass',
+  execFn = execCommand,
+  platform = process.platform,
+  env = process.env,
+} = {}) {
+  if (platform === 'darwin') {
     const script = [
       'on run argv',
       '  set msg to item 1 of argv',
@@ -279,7 +287,7 @@ async function sendOsNotification({ title = 'Personal Hub', subtitle = '', messa
       'end run',
     ].join('\n');
 
-    const res = await execCommand('osascript', [
+    const res = await execFn('osascript', [
       '-e', script,
       '--',
       String(message || title),
@@ -291,16 +299,23 @@ async function sendOsNotification({ title = 'Personal Hub', subtitle = '', messa
     return res.ok ? { ok: true, platform: 'darwin' } : { ok: false, platform: 'darwin', error: (res.stderr || res.error || 'osascript failed').trim() };
   }
 
-  if (process.platform === 'linux') {
+  if (platform === 'linux') {
+    const hasDisplay = Boolean(String(env?.DISPLAY || '').trim() || String(env?.WAYLAND_DISPLAY || '').trim());
+    if (!hasDisplay) {
+      return { ok: true, platform: 'linux', skipped: 'headless' };
+    }
     const heading = subtitle ? `${title} — ${subtitle}` : String(title || 'Personal Hub');
     const body = String(message || title || 'Personal Hub');
-    const res = await execCommand('notify-send', ['--', heading, body], { timeoutMs: 8000 });
-    return res.ok
-      ? { ok: true, platform: 'linux' }
-      : { ok: false, platform: 'linux', error: (res.stderr || res.error || 'notify-send unavailable').trim() };
+    const res = await execFn('notify-send', ['--', heading, body], { timeoutMs: 8000 });
+    if (res.ok) return { ok: true, platform: 'linux' };
+    const errText = String(res.stderr || res.error || '').trim();
+    if (res.code === 'ENOENT' || /\bENOENT\b/i.test(errText) || /not found/i.test(errText)) {
+      return { ok: true, platform: 'linux', skipped: 'headless' };
+    }
+    return { ok: false, platform: 'linux', error: errText || 'notify-send unavailable' };
   }
 
-  return { ok: false, platform: process.platform, error: `OS desktop notifications are not supported on ${process.platform}` };
+  return { ok: false, platform, error: `OS desktop notifications are not supported on ${platform}` };
 }
 
 const sendMacOsNotification = sendOsNotification;
@@ -3440,7 +3455,7 @@ export function createHub({
 
       const kind = String(params.kind || 'direct').trim().toLowerCase();
       if (!VALID_MESSAGE_KINDS.has(kind)) {
-        return { ok: false, error: 'kind must be "direct", "report", "delegation", "onboarding", "handoff", or "query"' };
+        return { ok: false, error: 'kind must be "direct", "report", "delegation", "request", "onboarding", "handoff", or "query"' };
       }
       const topic = String(params.topic || `agent.${kind}`).trim();
       const from = String(params.from || 'personal-hub').trim();
@@ -4075,8 +4090,9 @@ export function createHub({
           return { ok: false, statusCode: 400, error: `Invalid watcher env: ${e.message}` };
         }
         eventTopic = String(params.eventTopic || '').trim() || 'watcher.event';
-        if (params.minIntervalSeconds !== undefined && params.minIntervalSeconds !== null && params.minIntervalSeconds !== '') {
-          const n = Number(params.minIntervalSeconds);
+        const rawCooldown = params.minIntervalSeconds !== undefined ? params.minIntervalSeconds : params.cooldownSeconds;
+        if (rawCooldown !== undefined && rawCooldown !== null && rawCooldown !== '') {
+          const n = Number(rawCooldown);
           if (!Number.isFinite(n) || n < 0) {
             return { ok: false, statusCode: 400, error: 'minIntervalSeconds must be a non-negative number' };
           }
@@ -4256,16 +4272,303 @@ export function createHub({
           ...(autoDeleted ? { autoDeleted: true } : {}),
         };
       }
-      return { ok: false, error: `Unknown schedule op "${rawOp}" (use enable, disable, pause, resume, run_now, restart, or delete)` };
+      if (op === 'update') {
+        const changed = [];
+        let watcherConfigChanged = false;
+        const wasEnabled = Boolean(sched.enabled);
+
+        if (params.newName !== undefined || (params.id && params.name !== undefined)) {
+          const nextName = String(params.newName !== undefined ? params.newName : params.name).trim();
+          if (!nextName) return { ok: false, statusCode: 400, error: 'name cannot be empty' };
+          if (nextName !== sched.name) {
+            sched.name = nextName;
+            changed.push('name');
+          }
+        }
+        if (params.title !== undefined) {
+          const nextTitle = String(params.title || '').trim();
+          if (nextTitle !== sched.title) {
+            sched.title = nextTitle || sched.name;
+            changed.push('title');
+          }
+        }
+        if (params.prompt !== undefined || params.message !== undefined) {
+          const nextPrompt = String(params.prompt !== undefined ? params.prompt : params.message).trim();
+          if (!nextPrompt && sched.triggerType !== 'watcher') {
+            return { ok: false, statusCode: 400, error: 'prompt (or message) cannot be empty' };
+          }
+          if (nextPrompt !== sched.prompt) {
+            sched.prompt = nextPrompt;
+            changed.push('prompt');
+          }
+        }
+        if (params.cron !== undefined) {
+          if (sched.triggerType !== 'cron') {
+            return { ok: false, statusCode: 400, error: `Cannot update cron on triggerType="${sched.triggerType}" schedule` };
+          }
+          const nextCron = String(params.cron || '').trim();
+          try {
+            parseCron(nextCron);
+          } catch (e) {
+            return { ok: false, statusCode: 400, error: `Invalid cron expression: ${e.message}` };
+          }
+          if (nextCron !== sched.cron) {
+            sched.cron = nextCron;
+            sched.lastBucket = null;
+            changed.push('cron');
+          }
+        }
+        if (params.timezone !== undefined) {
+          const nextTz = String(params.timezone || '').trim() || DEFAULT_TZ;
+          if (!isValidTimeZone(nextTz)) {
+            return {
+              ok: false,
+              statusCode: 400,
+              error: `Invalid timeZone "${nextTz}" (use an IANA timezone like "America/New_York" or "UTC")`,
+            };
+          }
+          if (nextTz !== sched.timezone) {
+            sched.timezone = nextTz;
+            changed.push('timezone');
+          }
+        }
+        if (params.runAt !== undefined) {
+          if (sched.triggerType !== 'once') {
+            return { ok: false, statusCode: 400, error: `Cannot update runAt on triggerType="${sched.triggerType}" schedule` };
+          }
+          const rawRunAt = String(params.runAt || '').trim();
+          const ts = Date.parse(rawRunAt);
+          if (Number.isNaN(ts)) {
+            return { ok: false, statusCode: 400, error: `Invalid ISO timestamp for runAt: "${rawRunAt}"` };
+          }
+          const nextRunAt = new Date(ts).toISOString();
+          if (nextRunAt !== sched.runAt) {
+            sched.runAt = nextRunAt;
+            sched.retryCount = 0;
+            sched.nextRetryAt = null;
+            changed.push('runAt');
+          }
+        }
+        if (params.eventTopic !== undefined) {
+          const nextTopic = String(params.eventTopic || '').trim();
+          if (!nextTopic) return { ok: false, statusCode: 400, error: 'eventTopic cannot be empty' };
+          if (nextTopic !== sched.eventTopic) {
+            sched.eventTopic = nextTopic;
+            changed.push('eventTopic');
+          }
+        }
+        if (params.expiresAt !== undefined || params.endAt !== undefined) {
+          const rawExp = params.expiresAt !== undefined ? params.expiresAt : params.endAt;
+          if (rawExp === null || String(rawExp).trim() === '') {
+            if (sched.expiresAt) {
+              delete sched.expiresAt;
+              changed.push('expiresAt');
+            }
+          } else {
+            const expTs = Date.parse(String(rawExp).trim());
+            if (Number.isNaN(expTs)) {
+              return { ok: false, statusCode: 400, error: `Invalid ISO timestamp for expiresAt: "${rawExp}"` };
+            }
+            const nextExp = new Date(expTs).toISOString();
+            if (nextExp !== sched.expiresAt) {
+              sched.expiresAt = nextExp;
+              changed.push('expiresAt');
+            }
+          }
+        }
+        if (params.targetAgent !== undefined) {
+          const nextTarget = String(params.targetAgent || '').trim();
+          if (nextTarget !== sched.targetAgent) {
+            sched.targetAgent = nextTarget;
+            if (sched.action === 'wake_agent' && nextTarget && params.conversationId === undefined && params.sessionId === undefined) {
+              const resolved = resolveAgentTarget(nextTarget);
+              if (resolved) sched.conversationId = resolved.conversationId;
+            }
+            changed.push('targetAgent');
+          }
+        }
+        if (params.conversationId !== undefined || params.sessionId !== undefined) {
+          const nextCid = String(params.conversationId ?? params.sessionId ?? '').trim();
+          if (nextCid !== sched.conversationId) {
+            sched.conversationId = nextCid;
+            changed.push('conversationId');
+          }
+        }
+        if (params.runtime !== undefined || params.adapter !== undefined) {
+          const nextRt = normalizeRuntimeName(params.runtime ?? params.adapter ?? '');
+          if (nextRt !== (sched.runtime || '')) {
+            sched.runtime = nextRt;
+            changed.push('runtime');
+          }
+        }
+        if (params.model !== undefined) {
+          const nextModel = String(params.model || '').trim();
+          if (nextModel !== (sched.model || '')) {
+            sched.model = nextModel;
+            changed.push('model');
+          }
+        }
+        if (params.fallbackNewConversation !== undefined) {
+          const nextFb = parseBool(params.fallbackNewConversation, sched.fallbackNewConversation !== false);
+          if (nextFb !== sched.fallbackNewConversation) {
+            sched.fallbackNewConversation = nextFb;
+            changed.push('fallbackNewConversation');
+          }
+        }
+        if (params.catchUp !== undefined && sched.triggerType !== 'watcher') {
+          const nextCu = parseBool(params.catchUp, sched.catchUp !== false);
+          if (nextCu !== sched.catchUp) {
+            sched.catchUp = nextCu;
+            changed.push('catchUp');
+          }
+        }
+        if (params.maxRuns !== undefined) {
+          if (params.maxRuns === null || params.maxRuns === '') {
+            if (sched.maxRuns !== null) {
+              sched.maxRuns = null;
+              changed.push('maxRuns');
+            }
+          } else {
+            const n = Number(params.maxRuns);
+            if (!Number.isFinite(n) || n < 1) {
+              return { ok: false, statusCode: 400, error: 'maxRuns must be a positive integer' };
+            }
+            const nextMax = Math.floor(n);
+            if (nextMax !== sched.maxRuns) {
+              sched.maxRuns = nextMax;
+              changed.push('maxRuns');
+            }
+          }
+        }
+        if (params.deleteOnComplete !== undefined) {
+          const nextDel = parseBool(params.deleteOnComplete, Boolean(sched.deleteOnComplete));
+          if (nextDel !== Boolean(sched.deleteOnComplete)) {
+            sched.deleteOnComplete = nextDel;
+            changed.push('deleteOnComplete');
+          }
+        }
+        if (sched.triggerType === 'watcher') {
+          if (params.command !== undefined) {
+            const nextCmd = String(params.command || '').trim();
+            if (!nextCmd) return { ok: false, statusCode: 400, error: 'command cannot be empty for watcher schedules' };
+            if (nextCmd !== sched.command) {
+              sched.command = nextCmd;
+              watcherConfigChanged = true;
+              changed.push('command');
+            }
+          }
+          if (params.args !== undefined) {
+            try {
+              const nextArgs = parseWatcherArgs(params.args);
+              if (JSON.stringify(nextArgs) !== JSON.stringify(sched.args || [])) {
+                sched.args = nextArgs;
+                watcherConfigChanged = true;
+                changed.push('args');
+              }
+            } catch (e) {
+              return { ok: false, statusCode: 400, error: `Invalid watcher args: ${e.message}` };
+            }
+          }
+          if (params.cwd !== undefined) {
+            const nextCwd = String(params.cwd || '').trim();
+            if (nextCwd !== (sched.cwd || '')) {
+              sched.cwd = nextCwd;
+              watcherConfigChanged = true;
+              changed.push('cwd');
+            }
+          }
+          if (params.env !== undefined) {
+            try {
+              const nextEnv = parseWatcherEnv(params.env);
+              if (JSON.stringify(nextEnv) !== JSON.stringify(sched.env || {})) {
+                sched.env = nextEnv;
+                watcherConfigChanged = true;
+                changed.push('env');
+              }
+            } catch (e) {
+              return { ok: false, statusCode: 400, error: `Invalid watcher env: ${e.message}` };
+            }
+          }
+          const rawCooldown = params.minIntervalSeconds !== undefined ? params.minIntervalSeconds : params.cooldownSeconds;
+          if (rawCooldown !== undefined && rawCooldown !== null && rawCooldown !== '') {
+            const n = Number(rawCooldown);
+            if (!Number.isFinite(n) || n < 0) {
+              return { ok: false, statusCode: 400, error: 'minIntervalSeconds (cooldownSeconds) must be a non-negative number' };
+            }
+            if (n !== (Number(sched.minIntervalSeconds) || 0)) {
+              sched.minIntervalSeconds = n;
+              watcherConfigChanged = true;
+              changed.push('minIntervalSeconds');
+            }
+          }
+          if (params.debounceMs !== undefined && params.debounceMs !== null && params.debounceMs !== '') {
+            const n = Number(params.debounceMs);
+            if (!Number.isFinite(n) || n < 0) {
+              return { ok: false, statusCode: 400, error: 'debounceMs must be a non-negative number' };
+            }
+            const nextDb = Math.round(n);
+            if (nextDb !== (Number(sched.debounceMs) || 0)) {
+              sched.debounceMs = nextDb;
+              watcherConfigChanged = true;
+              changed.push('debounceMs');
+            }
+          }
+          if (params.maxEventsPerMinute !== undefined && params.maxEventsPerMinute !== null && params.maxEventsPerMinute !== '') {
+            const n = Number(params.maxEventsPerMinute);
+            if (!Number.isFinite(n) || n < 0) {
+              return { ok: false, statusCode: 400, error: 'maxEventsPerMinute must be a non-negative number' };
+            }
+            const nextMaxEpm = Math.round(n);
+            if (nextMaxEpm !== (Number(sched.maxEventsPerMinute) || 0)) {
+              sched.maxEventsPerMinute = nextMaxEpm;
+              watcherConfigChanged = true;
+              changed.push('maxEventsPerMinute');
+            }
+          }
+        }
+        if (params.enabled !== undefined) {
+          const nextEnabled = parseBool(params.enabled, Boolean(sched.enabled));
+          if (nextEnabled !== wasEnabled) {
+            sched.enabled = nextEnabled;
+            changed.push('enabled');
+            if (nextEnabled) {
+              sched.enabledAt = Date.now();
+              sched.retryCount = 0;
+              sched.nextRetryAt = null;
+              if (sched.triggerType === 'watcher') {
+                sched.lastStatus = 'running';
+                watcherManager.start(sched);
+                watcherConfigChanged = false;
+              }
+            } else if (sched.triggerType === 'watcher') {
+              sched.lastStatus = 'paused';
+              await watcherManager.stop(sched.id, { remove: false });
+              watcherConfigChanged = false;
+            }
+          }
+        }
+
+        if (sched.triggerType === 'watcher' && watcherConfigChanged && sched.enabled) {
+          await watcherManager.restart(sched);
+        }
+
+        store.upsertSchedule(sched, sched.enabled ? computeNextScheduleRun(sched) : null);
+        addLog(`Schedule updated: "${sched.name}" (${changed.length ? changed.join(', ') : 'no changes'})`);
+        return { ok: true, updated: changed, schedule: enrichSchedule(sched) };
+      }
+      return { ok: false, error: `Unknown schedule op "${rawOp}" (use enable, disable, pause, resume, update, run_now, restart, or delete)` };
     },
 
     inbox(params = {}) {
       const limit = Math.min(200, Math.max(1, Number(params.limit || 40)));
+      const idFilter = String(params.id || '').trim();
       const unreadOnly = Boolean(params.unreadOnly);
       const kindFilter = String(params.kind || '').trim().toLowerCase();
       const threadFilter = String(params.threadId || '').trim();
       const participantFilter = String(params.participant || '').trim().replace(/^@+/, '').toLowerCase();
+      const queryFilter = String(params.query || '').trim().toLowerCase();
       let items = state.notifications;
+      if (idFilter) items = items.filter((n) => n.id === idFilter);
       if (unreadOnly) items = items.filter((n) => !n.read);
       if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
       if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
@@ -4276,6 +4579,14 @@ export function createHub({
             .filter(Boolean);
           return fields.some((f) => f === participantFilter || f.split(/[\s,]+/).includes(participantFilter));
         });
+      }
+      if (queryFilter) {
+        items = items.filter((n) =>
+          [n.title, n.subtitle, n.message, n.from, n.to, n.replyTo, n.threadId, n.topic, n.kind, n.messageKind]
+            .join(' ')
+            .toLowerCase()
+            .includes(queryFilter)
+        );
       }
       return {
         ok: true,

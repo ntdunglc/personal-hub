@@ -845,7 +845,12 @@ try {
   assert.equal(handoff1.data.agent.handoffHistory[0].conversationId, lrConvId);
   assert.equal(handoff1.data.agent.handoffHistory[0].reason, 'context-rotation');
 
-  const schedAfterH1 = await mcp.callTool('hub_schedule_list', {});
+  const schedAfterH1Compact = await mcp.callTool('hub_schedule_list', {});
+  const migratedSchedCompact = schedAfterH1Compact.data.schedules.find((s) => s.id === handoffSchedId);
+  assert.equal(migratedSchedCompact.conversationId, gen2Id);
+  assert.equal(migratedSchedCompact.prompt, undefined, 'Default compact hub_schedule_list must omit prompt');
+
+  const schedAfterH1 = await mcp.callTool('hub_schedule_list', { verbose: true });
   const migratedSched1 = schedAfterH1.data.schedules.find((s) => s.id === handoffSchedId);
   assert.equal(migratedSched1.conversationId, gen2Id);
   assert.ok(migratedSched1.prompt.includes(gen2Id));
@@ -1084,7 +1089,16 @@ try {
   assert.equal(offStatus.data.running, false);
   assert.equal(offStatus.data.storage, 'sqlite');
 
-  const offDiscover = await mcp.callTool('hub_discover_agents', { reportsTo: 'chief-of-staff' });
+  const offDiscoverCompact = await mcp.callTool('hub_discover_agents', { reportsTo: 'chief-of-staff' });
+  assert.equal(offDiscoverCompact.data.ok, true);
+  assert.equal(offDiscoverCompact.data.running, false);
+  assert.equal(offDiscoverCompact.data.compact, true);
+  assert.equal(offDiscoverCompact.data.count, 1);
+  assert.equal(offDiscoverCompact.data.agents[0].homeDir, customHome);
+  assert.equal(offDiscoverCompact.data.agents[0].generation, 3);
+  assert.equal(offDiscoverCompact.data.agents[0].handoffHistory, undefined, 'Compact offline hub_discover_agents must omit handoffHistory');
+
+  const offDiscover = await mcp.callTool('hub_discover_agents', { reportsTo: 'chief-of-staff', verbose: true });
   assert.equal(offDiscover.data.ok, true);
   assert.equal(offDiscover.data.running, false);
   assert.equal(offDiscover.data.count, 1);
@@ -6139,6 +6153,230 @@ if (op === 'spawn') {
       if (savedFedPort === undefined) delete process.env.PERSONAL_HUB_FEDERATION_PORT;
       else process.env.PERSONAL_HUB_FEDERATION_PORT = savedFedPort;
     }
+  }
+
+  // 28. MCP DX & Output Bloat Fixes (compact-by-default MCP, verbose opt-in, FTS OR/NOT operator fix, schedule update, kind="request", headless Linux notify)
+  {
+    const { buildSafeFtsQuery, createMemoryIndex } = await import(pathToFileURL(CORE_MEMORY_MJS).href);
+    const { sendOsNotification } = await import(pathToFileURL(CORE_HUB_MJS).href);
+
+    // 28a. FTS5 query builder preserves uppercase OR/AND/NOT and NEVER quotes OR as a literal word
+    const orBuilt = buildSafeFtsQuery('archive.ph OR archive_today OR archive-redirect');
+    assert.ok(orBuilt, 'OR query must build cleanly');
+    assert.equal(orBuilt.hasExplicitOperator, true);
+    assert.deepEqual(orBuilt.terms, ['archive.ph', 'archive_today', 'archive-redirect']);
+    assert.equal(orBuilt.exprQuery, '"archive.ph" OR "archive_today" OR "archive-redirect"');
+    assert.ok(!orBuilt.exprQuery.includes('"OR"'), 'Unquoted OR must NEVER be quoted as literal "OR"');
+
+    const notBuilt = buildSafeFtsQuery('archive.ph NOT reddit');
+    assert.equal(notBuilt.hasExplicitOperator, true);
+    assert.equal(notBuilt.exprQuery, '"archive.ph" NOT "reddit"');
+
+    assert.equal(buildSafeFtsQuery('OR AND NOT'), null, 'Operator-only query must return null');
+    const quotedOrBuilt = buildSafeFtsQuery('"OR" gate');
+    assert.equal(quotedOrBuilt.hasExplicitOperator, false);
+    assert.deepEqual(quotedOrBuilt.terms, ['OR', 'gate']);
+
+    // Verify FTS search with OR does NOT match unrelated docs containing the English word "or"
+    const ftsDir = join(tmpDir, 'fts-or-fix');
+    const ftsDocsDir = join(ftsDir, 'docs');
+    mkdirSync(ftsDocsDir, { recursive: true });
+    writeFileSync(join(ftsDocsDir, 'archive.md'), '# Archive Mirrors\nUse archive.ph for snapshots.\n');
+    writeFileSync(join(ftsDocsDir, 'unrelated-1.md'), '# Cooking Notes\nAdd salt or pepper to taste.\n');
+    writeFileSync(join(ftsDocsDir, 'unrelated-2.md'), '# Networking\nUse TCP or UDP depending on latency.\n');
+    const ftsMem = createMemoryIndex({ dataDir: ftsDir, getAgents: () => [] });
+    try {
+      const orSearch = ftsMem.search('archive.ph OR archive_today OR archive-redirect', { dirs: [ftsDocsDir] });
+      assert.equal(orSearch.ok, true);
+      assert.equal(orSearch.count, 1, 'OR search must match only the 1 relevant archive file, not unrelated files containing "or"');
+      assert.equal(orSearch.results[0].relPath, 'archive.md');
+
+      const notSearch = ftsMem.search('salt NOT pepper', { dirs: [ftsDocsDir] });
+      assert.equal(notSearch.ok, true);
+      assert.equal(notSearch.count, 0, 'NOT query must exclude matching term without falling back to OR');
+    } finally {
+      ftsMem.close();
+    }
+
+    // 28b. Headless Linux notify-send returns { ok: true, skipped: "headless" } cleanly
+    let linuxExecCalled = 0;
+    const headlessNoDisplay = await sendOsNotification({
+      title: 'Test',
+      message: 'Body',
+      platform: 'linux',
+      env: {},
+      execFn: async () => { linuxExecCalled += 1; return { ok: false, error: 'should not be called' }; },
+    });
+    assert.equal(headlessNoDisplay.ok, true);
+    assert.equal(headlessNoDisplay.skipped, 'headless');
+    assert.equal(linuxExecCalled, 0, 'Headless Linux without DISPLAY/WAYLAND_DISPLAY must skip notify-send cleanly');
+
+    const headlessEnoent = await sendOsNotification({
+      title: 'Test',
+      message: 'Body',
+      platform: 'linux',
+      env: { DISPLAY: ':0' },
+      execFn: async () => ({ ok: false, code: -1, stdout: '', stderr: '', error: 'spawn notify-send ENOENT' }),
+    });
+    assert.equal(headlessEnoent.ok, true);
+    assert.equal(headlessEnoent.skipped, 'headless');
+
+    // 28c. MCP compact outputs, verbose opt-in, initialize instructions, schedule update, kind="request", inbox query
+    const dxDir = join(tmpDir, 'mcp-dx-hub');
+    const longText = 'L'.repeat(600);
+    const dxAdapter = {
+      name: 'dx-mock',
+      async sendMessage(_cid, body) {
+        return {
+          ok: true,
+          latencyMs: 12,
+          result: { response: { sendMessage: { content: body } } },
+        };
+      },
+      async spawnSession() {
+        const sid = randomUUID();
+        return { ok: true, sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    };
+    const dxHub = createHub({ dataDir: dxDir, adapter: dxAdapter });
+    dxHub.startIpcServer();
+    let dxMcp = null;
+    try {
+      const a1 = dxHub.ops.registerAgent({
+        name: 'dx-lead',
+        conversationId: randomUUID(),
+        agentType: 'lead',
+        role: 'DX Lead',
+        description: `Long description ${'D'.repeat(260)}`,
+        capabilities: ['dx', 'mcp'],
+        metadata: { huge: 'M'.repeat(1000) },
+      });
+      assert.equal(a1.ok, true);
+      // Trigger handoff so handoffHistory is non-empty
+      dxHub.ops.handoffAgent({
+        name: 'dx-lead',
+        newConversationId: randomUUID(),
+        reason: 'rotation',
+        summary: 'Rotated context.',
+      });
+      dxHub.ops.registerAgent({
+        name: 'dx-worker',
+        conversationId: randomUUID(),
+        agentType: 'worker',
+        reportsTo: 'dx-lead',
+        role: 'DX Worker',
+      });
+
+      dxMcp = createMcpClient({}, dxDir);
+      // Check initialize instructions cheat sheet
+      const initRes = await dxMcp.request('initialize', { protocolVersion: '2024-11-05' });
+      assert.ok(typeof initRes.result?.instructions === 'string' && initRes.result.instructions.includes('hub_discover_agents'), 'initialize must return MCP instructions cheat sheet');
+
+      // Compact hub_discover_agents by default vs verbose: true
+      const discDef = await dxMcp.callTool('hub_discover_agents', {});
+      assert.equal(discDef.data.ok, true);
+      assert.equal(discDef.data.compact, true);
+      const leadDef = discDef.data.agents.find((a) => a.name === 'dx-lead');
+      assert.equal(leadDef.handoffHistory, undefined);
+      assert.equal(leadDef.metadata, undefined);
+      assert.ok(leadDef.description.length <= 180, 'Compact description must be truncated <= 180 chars');
+      assert.deepEqual(leadDef.directReports, ['dx-worker']);
+
+      const discVerbose = await dxMcp.callTool('hub_discover_agents', { verbose: true });
+      const leadVerb = discVerbose.data.agents.find((a) => a.name === 'dx-lead');
+      assert.equal(leadVerb.handoffHistory.length, 1);
+      assert.ok(leadVerb.metadata?.huge);
+
+      // hub_send_to_agent accepts kind="request" and returns lean summary without echoed content
+      const sendReq = await dxMcp.callTool('hub_send_to_agent', {
+        target: 'dx-lead',
+        from: 'dx-worker',
+        kind: 'request',
+        title: 'Approval Request',
+        message: `Please approve: ${longText}`,
+      });
+      assert.equal(sendReq.data.ok, true);
+      assert.equal(sendReq.data.kind, 'request');
+      assert.equal(sendReq.data.topic, 'agent.request');
+      assert.ok(sendReq.data.notificationId, 'Compact send summary must include notificationId');
+      assert.equal(sendReq.data.delivery, undefined, 'Compact send summary must omit full delivery blob');
+      assert.equal(sendReq.data.notification, undefined, 'Compact send summary must omit full notification blob');
+      assert.ok(!JSON.stringify(sendReq.data).includes(longText), 'Compact send summary must not echo sent message body');
+
+      // Multicast send returns compact per-target results
+      const multiSend = await dxMcp.callTool('hub_send_to_agent', {
+        targets: ['dx-lead', 'dx-worker'],
+        from: 'dx-worker',
+        kind: 'direct',
+        title: 'Broadcast Check',
+        message: `Multicast body: ${longText}`,
+      });
+      assert.equal(multiSend.data.ok, true);
+      assert.equal(multiSend.data.multicast, true);
+      assert.equal(multiSend.data.sent, 2);
+      assert.ok(!JSON.stringify(multiSend.data).includes(longText), 'Compact multicast must not echo sent message body');
+
+      // hub_inbox compact by default (limit 20, preview <= 240), supports query filter & id/verbose full lookup
+      const inboxCompact = await dxMcp.callTool('hub_inbox', { query: 'Approval Request' });
+      assert.equal(inboxCompact.data.ok, true);
+      assert.equal(inboxCompact.data.compact, true);
+      assert.equal(inboxCompact.data.items.length, 1);
+      assert.equal(inboxCompact.data.items[0].message, undefined, 'Compact inbox must omit full message');
+      assert.ok(inboxCompact.data.items[0].preview.length <= 240, 'Compact inbox preview must be <= 240 chars');
+      assert.equal(inboxCompact.data.items[0].delivery?.result, undefined, 'Compact inbox must strip delivery.result');
+
+      const inboxById = await dxMcp.callTool('hub_inbox', { id: sendReq.data.notificationId });
+      assert.equal(inboxById.data.items.length, 1);
+      assert.ok(inboxById.data.items[0].message.includes(longText), 'hub_inbox({ id }) must return full message');
+
+      const inboxVerbose = await dxMcp.callTool('hub_inbox', { query: 'Approval Request', verbose: true });
+      assert.ok(inboxVerbose.data.items[0].message.includes(longText), 'hub_inbox({ verbose: true }) must return full message');
+
+      // hub_schedule_create + hub_schedule_list compact vs verbose + hub_schedule_manage op="update"
+      const crSched = await dxMcp.callTool('hub_schedule_create', {
+        name: 'DX Cron',
+        triggerType: 'cron',
+        cron: '0 8 * * *',
+        action: 'wake_agent',
+        targetAgent: 'dx-lead',
+        prompt: `Original prompt ${longText}`,
+      });
+      assert.equal(crSched.data.ok, true);
+      const dxSchedId = crSched.data.schedule.id;
+
+      const listCompact = await dxMcp.callTool('hub_schedule_list', {});
+      assert.equal(listCompact.data.compact, true);
+      assert.equal(listCompact.data.schedules[0].prompt, undefined, 'Compact schedule list must omit prompt');
+
+      const listVerbose = await dxMcp.callTool('hub_schedule_list', { verbose: true });
+      assert.ok(listVerbose.data.schedules[0].prompt.includes(longText), 'Verbose schedule list must include full prompt');
+
+      const nextExp = new Date(Date.now() + 86400000).toISOString();
+      const updSched = await dxMcp.callTool('hub_schedule_manage', {
+        id: dxSchedId,
+        op: 'update',
+        name: 'DX Cron Renamed',
+        cron: '30 9 * * 1-5',
+        prompt: 'Updated lean prompt',
+        enabled: false,
+        expiresAt: nextExp,
+      });
+      assert.equal(updSched.data.ok, true);
+      assert.equal(updSched.data.schedule.name, 'DX Cron Renamed');
+      assert.equal(updSched.data.schedule.cron, '30 9 * * 1-5');
+      assert.equal(updSched.data.schedule.prompt, 'Updated lean prompt');
+      assert.equal(updSched.data.schedule.enabled, false);
+      assert.equal(updSched.data.schedule.expiresAt, nextExp);
+      assert.ok(updSched.data.updated.includes('cron') && updSched.data.updated.includes('prompt') && updSched.data.updated.includes('enabled'));
+    } finally {
+      if (dxMcp) await dxMcp.close().catch(() => {});
+      dxHub.stop();
+    }
+
+    console.log('[test-isolated] MCP DX fixes (compact outputs, verbose opt-in, FTS OR/NOT, schedule update, kind="request", headless Linux notify) verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

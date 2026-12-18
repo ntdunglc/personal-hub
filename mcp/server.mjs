@@ -272,7 +272,8 @@ const TOOLS = [
         includePeers: { type: 'boolean', description: 'Include discoverable agents from paired remote peer hubs (defaults to true when peers are configured; pass false for local-only discovery).' },
         peer: { type: 'string', description: 'Filter discovery strictly to a specific paired peer hub slug.' },
         fresh: { type: 'boolean', description: 'Bypass the short (15s) per-peer remote discovery cache and force a live fetch from paired peer hubs (default: false).' },
-        compact: { type: 'boolean', description: 'Omit bulky handoffHistory and metadata arrays/objects for concise context-efficient discovery (default: false).' },
+        compact: { type: 'boolean', description: 'Return concise agent records (default: true in MCP; pass false or verbose: true for full handoffHistory/metadata/timestamps).' },
+        verbose: { type: 'boolean', description: 'Return full agent records including handoffHistory, metadata, subscriptions, workspace, and timestamps (default: false; alias for compact: false).' },
         limit: { type: 'number', description: 'Optional maximum number of agent records to return.' },
         offset: { type: 'number', description: 'Optional zero-based offset for pagination (default: 0).' },
       },
@@ -315,11 +316,12 @@ const TOOLS = [
         message: { type: 'string', description: 'Message content / task handoff / report / notification.' },
         from: { type: 'string', description: 'Sender agent name.' },
         title: { type: 'string', description: 'Short message subject line.' },
-        kind: { type: 'string', enum: ['direct', 'report', 'delegation', 'onboarding', 'handoff', 'query'], description: 'Message kind labeled in envelope and inbox record (default: "direct"). Topic defaults to "agent.<kind>".' },
+        kind: { type: 'string', enum: ['direct', 'report', 'delegation', 'request', 'onboarding', 'handoff', 'query'], description: 'Message kind labeled in envelope and inbox record (default: "direct"). Topic defaults to "agent.<kind>".' },
         runtime: { type: 'string', description: 'Optional explicit runtime adapter slug override (defaults to target agent runtime or daemon default).' },
         topic: { type: 'string', description: 'Optional topic label (defaults to "agent.<kind>").' },
         threadId: { type: 'string', description: 'Optional thread identifier to group related messages into one Inbox conversation thread.' },
         inReplyTo: { type: 'string', description: 'Optional parent notification ID being replied to (auto-inherits threadId when threadId is omitted).' },
+        verbose: { type: 'boolean', description: 'Return full delivery and notification payload objects instead of the compact delivery summary (default: false).' },
       },
     },
   },
@@ -399,7 +401,8 @@ const TOOLS = [
         },
         cwd: { type: 'string', description: 'Optional working directory for triggerType="watcher" (expands leading ~/ ).' },
         env: { type: 'object', properties: {}, description: 'Optional extra string key-value environment variables for triggerType="watcher".' },
-        minIntervalSeconds: { type: 'number', description: 'Optional cooldown in seconds between emitted watcher events to prevent wake storms (default: 0).' },
+        minIntervalSeconds: { type: 'number', description: 'Optional cooldown in seconds between emitted watcher events to prevent wake storms (alias: cooldownSeconds; default: 0).' },
+        cooldownSeconds: { type: 'number', description: 'Alias for minIntervalSeconds on watcher schedules.' },
         debounceMs: { type: 'number', description: 'Optional debounce window in milliseconds to coalesce rapid watcher stdout bursts (default: 0).' },
         maxEventsPerMinute: { type: 'number', description: 'Optional safety cap on watcher events per minute (default: 30; 0 disables).' },
         action: { type: 'string', enum: ['wake_agent', 'new_conversation', 'notify_user', 'emit_event'], description: 'Action to execute when triggered (defaults to "emit_event" for watcher, "wake_agent" otherwise).' },
@@ -420,36 +423,62 @@ const TOOLS = [
   },
   {
     name: 'hub_schedule_list',
-    description: 'List all persistent schedules and managed watchers in Personal Hub with their next run time, run count, live watcher runtime status (pid/state/stderrTail), and last status.',
+    description: 'List all persistent schedules and managed watchers in Personal Hub with their next run time, run count, live watcher runtime status, and last status (compact by default; pass verbose: true for full prompts and watcher config).',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        compact: { type: 'boolean', description: 'Return concise schedule summaries omitting full prompt and watcher env/args/stderrTail (default: true in MCP).' },
+        verbose: { type: 'boolean', description: 'Return full schedule objects including prompt and watcher config/stderrTail (default: false; alias for compact: false).' },
+      },
+    },
   },
   {
     name: 'hub_schedule_manage',
-    description: 'Enable/resume, disable/pause, immediately run ("run_now") / restart a watcher ("restart"), or delete a persistent schedule or watcher by id or name.',
+    description: 'Enable/resume, disable/pause, update mutable fields ("update"), immediately run ("run_now") / restart a watcher ("restart"), or delete a persistent schedule or watcher by id or name.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['op'],
       properties: {
         id: { type: 'string', description: 'Schedule ID.' },
-        name: { type: 'string', description: 'Schedule name (alternative to id).' },
-        op: { type: 'string', enum: ['enable', 'disable', 'pause', 'resume', 'run_now', 'restart', 'delete'], description: 'Operation to perform (pause/resume alias disable/enable; restart restarts a watcher subprocess).' },
+        name: { type: 'string', description: 'Schedule name (alternative to id; when id is also set with op="update", updates the schedule name).' },
+        newName: { type: 'string', description: 'New schedule name when op="update".' },
+        op: { type: 'string', enum: ['enable', 'disable', 'pause', 'resume', 'update', 'run_now', 'restart', 'delete'], description: 'Operation to perform (pause/resume alias disable/enable; update modifies mutable fields in place; restart restarts a watcher subprocess).' },
+        enabled: { type: 'boolean', description: 'For op="update": enable or disable the schedule.' },
+        cron: { type: 'string', description: 'For op="update" on cron schedules: new 5-field cron expression.' },
+        timezone: { type: 'string', description: 'For op="update": new IANA timezone.' },
+        runAt: { type: 'string', description: 'For op="update" on one-shot schedules: new ISO 8601 timestamp.' },
+        eventTopic: { type: 'string', description: 'For op="update": new event topic pattern.' },
+        title: { type: 'string', description: 'For op="update": new schedule title.' },
+        prompt: { type: 'string', description: 'For op="update": new prompt text.' },
+        message: { type: 'string', description: 'For op="update": alias for prompt.' },
+        targetAgent: { type: 'string', description: 'For op="update": new targetAgent slug.' },
+        conversationId: { type: 'string', description: 'For op="update": new conversationId/sessionId.' },
+        cooldownSeconds: { type: 'number', description: 'For op="update" on watcher schedules: cooldown in seconds (alias for minIntervalSeconds).' },
+        minIntervalSeconds: { type: 'number', description: 'For op="update" on watcher schedules: cooldown in seconds.' },
+        debounceMs: { type: 'number', description: 'For op="update" on watcher schedules: debounce window in ms.' },
+        maxEventsPerMinute: { type: 'number', description: 'For op="update" on watcher schedules: max events/min cap.' },
+        expiresAt: { type: 'string', description: 'For op="update": ISO 8601 expiration timestamp (pass "" to clear).' },
       },
     },
   },
   {
     name: 'hub_inbox',
-    description: 'Read recent notifications, emitted events, schedule executions, spawns, and agent-to-agent messages from the Personal Hub inbox.',
+    description: 'Read recent notifications, emitted events, schedule executions, spawns, and agent-to-agent messages from the Personal Hub inbox (compact previews by default; pass verbose: true, compact: false, or id for full message/payload/delivery).',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
+        id: { type: 'string', description: 'Optional exact notification ID lookup (returns the full record automatically).' },
         unreadOnly: { type: 'boolean', description: 'Only return unread items.' },
         kind: { type: 'string', description: 'Filter by item kind (e.g. "user_notification", "agent_message", "schedule_run", "event", "agent_spawn", "agent_archive", "agent_rename", "handoff").' },
         threadId: { type: 'string', description: 'Filter to items belonging to this conversation threadId.' },
         participant: { type: 'string', description: 'Filter to items where from, to, or replyTo matches this agent/user slug.' },
-        limit: { type: 'number', description: 'Max items to return (default: 40, max: 200).' },
+        query: { type: 'string', description: 'Case-insensitive substring search across title, subtitle, message, from, to, threadId, topic, and kind.' },
+        limit: { type: 'number', description: 'Max items to return (default: 20 in MCP, max: 200).' },
+        compact: { type: 'boolean', description: 'Return concise items with <=240 char preview (default: true in MCP unless id is set).' },
+        verbose: { type: 'boolean', description: 'Return full message, payload, items, and delivery blobs (default: false; alias for compact: false).' },
       },
     },
   },
@@ -783,14 +812,18 @@ function offlineFallback(toolName, args = {}) {
     return { ok: true, running: false, hint, count: paged.length, total, ...(offset ? { offset } : {}), agents: paged };
   }
   if (toolName === 'hub_schedule_list' && snapshot) {
-    return { ok: true, running: false, hint, schedules: snapshot.schedules || [] };
+    const schedules = snapshot.schedules || [];
+    return { ok: true, running: false, hint, count: schedules.length, schedules };
   }
   if (toolName === 'hub_inbox' && snapshot) {
-    const limit = Math.min(200, Math.max(1, Number(args.limit || 40)));
+    const limit = Math.min(200, Math.max(1, Number(args.limit || 20)));
+    const idFilter = String(args.id || '').trim();
     const kindFilter = String(args.kind || '').trim().toLowerCase();
     const threadFilter = String(args.threadId || '').trim();
     const participantFilter = String(args.participant || '').trim().replace(/^@+/, '').toLowerCase();
+    const queryFilter = String(args.query || '').trim().toLowerCase();
     let items = snapshot.notifications || [];
+    if (idFilter) items = items.filter((n) => n.id === idFilter);
     if (args.unreadOnly) items = items.filter((n) => !n.read);
     if (kindFilter) items = items.filter((n) => String(n.kind || '').toLowerCase() === kindFilter);
     if (threadFilter) items = items.filter((n) => (n.threadId || n.id) === threadFilter);
@@ -801,6 +834,14 @@ function offlineFallback(toolName, args = {}) {
           .filter(Boolean);
         return fields.some((f) => f === participantFilter || f.split(/[\s,]+/).includes(participantFilter));
       });
+    }
+    if (queryFilter) {
+      items = items.filter((n) =>
+        [n.title, n.subtitle, n.message, n.from, n.to, n.replyTo, n.threadId, n.topic, n.kind, n.messageKind]
+          .join(' ')
+          .toLowerCase()
+          .includes(queryFilter)
+      );
     }
     return { ok: true, running: false, hint, total: items.length, items: items.slice(0, limit) };
   }
@@ -896,6 +937,190 @@ function offlineFallback(toolName, args = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Compact MCP Response Shapers (HTTP /api/* remains full for Hub Web UI)
+// ---------------------------------------------------------------------------
+const MCP_INITIALIZE_INSTRUCTIONS = [
+  'Personal Hub MCP — quick tool & parameter cheat sheet (compact outputs by default; pass verbose:true or compact:false for full blobs):',
+  '- hub_status(): daemon health, counts, federation & outbox status.',
+  '- hub_discover_agents({ agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, limit?, offset?, verbose? }): compact agent list by default.',
+  '- hub_register_agent({ name, conversationId?, agentType?: "chief-of-staff"|"lead"|"worker", reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, homeDir?, status?, ttlMinutes? }): auto-reads ANTIGRAVITY_CONVERSATION_ID/PROJECT_ID.',
+  '- hub_spawn_session({ prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }): spawns standalone session.',
+  '- hub_handoff_agent({ name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }).',
+  '- hub_unregister_agent({ name|sessionId, archive?, cleanupSchedules? }).',
+  '- hub_archive_session({ target|sessionId, archived?, unregister?, cleanupSchedules? }).',
+  '- hub_rename_session({ target|sessionId, title }).',
+  '- hub_send_to_agent({ target|targets, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo?, verbose? }): supports "<peer>:<agent>"; returns lean delivery summary unless verbose:true.',
+  '- hub_notify_user({ title?, subtitle?, message?, from?, replyTo?, items?, sound?, macos?, threadId? }).',
+  '- hub_emit_event({ topic, title?, message?, from?, payload?, notifyUser? }).',
+  '- hub_schedule_create({ name, triggerType: "cron"|"once"|"event"|"watcher", cron?, timezone?, runAt?, eventTopic?, command?, args?, cwd?, cooldownSeconds?, action?: "wake_agent"|"new_conversation"|"notify_user"|"emit_event", targetAgent?, prompt?, expiresAt? }).',
+  '- hub_schedule_list({ verbose? }): omits full prompt & watcher config unless verbose:true.',
+  '- hub_schedule_manage({ id|name, op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete", ...mutableFieldsForUpdate }).',
+  '- hub_inbox({ id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?: 20, verbose? }): <=240 char preview by default; pass id or verbose:true for full message/payload.',
+  '- hub_memory_search({ mode?: "search"|"outline"|"stats", query?, agent?, path?, dirs?, limit?, full? }): supports uppercase OR / AND / NOT operators.',
+  '- hub_peers({ op?: "status"|"list"|"add"|"remove"|"ping"|"outbox"|"flush", name?, url?, token?, status?, limit? }).',
+  '- hub_send_file({ peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }).',
+].join('\n');
+
+function isVerboseRequested(args = {}) {
+  if (!args || typeof args !== 'object') return false;
+  if (args.verbose === true || args.verbose === 'true') return true;
+  if (args.compact === false || args.compact === 'false') return true;
+  return false;
+}
+
+function truncateText(val, maxLen = 240) {
+  const s = String(val ?? '').trim();
+  if (!s || s.length <= maxLen) return s;
+  return `${s.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function compactAgentRecord(a) {
+  if (!a || typeof a !== 'object') return a;
+  const out = {
+    name: a.name,
+    ...(a.peer ? { peer: a.peer } : {}),
+    ...(a.remote ? { remote: true } : {}),
+    agentType: a.agentType || 'lead',
+    ...(a.role ? { role: a.role } : {}),
+    status: a.effectiveStatus || a.status || 'online',
+    effectiveStatus: a.effectiveStatus || a.status || 'online',
+    ...(a.reportsTo ? { reportsTo: a.reportsTo } : {}),
+    ...(Array.isArray(a.directReports) ? { directReports: a.directReports } : {}),
+    ...(a.conversationId ? { conversationId: a.conversationId } : {}),
+    ...(a.homeDir ? { homeDir: a.homeDir } : {}),
+    ...(a.description ? { description: truncateText(a.description, 180) } : {}),
+    ...(Array.isArray(a.capabilities) && a.capabilities.length ? { capabilities: a.capabilities } : {}),
+    ...(Number(a.generation) > 1 ? { generation: Number(a.generation) } : {}),
+  };
+  return out;
+}
+
+function compactInboxItem(item) {
+  if (!item || typeof item !== 'object') return item;
+  const d = item.delivery && typeof item.delivery === 'object' ? item.delivery : null;
+  const compactDelivery = d
+    ? {
+        ok: Boolean(d.ok),
+        ...(d.queued !== undefined ? { queued: Boolean(d.queued) } : {}),
+        ...(d.status ? { status: d.status } : {}),
+        ...(d.deliveryId ? { deliveryId: d.deliveryId } : {}),
+        ...(d.error ? { error: truncateText(d.error, 160) } : {}),
+      }
+    : undefined;
+  return {
+    id: item.id,
+    kind: item.kind,
+    ...(item.messageKind ? { messageKind: item.messageKind } : {}),
+    ...(item.topic ? { topic: item.topic } : {}),
+    from: item.from,
+    to: item.to,
+    ...(item.threadId ? { threadId: item.threadId } : {}),
+    ...(item.inReplyTo ? { inReplyTo: item.inReplyTo } : {}),
+    title: item.title,
+    ...(item.subtitle ? { subtitle: item.subtitle } : {}),
+    preview: truncateText(item.message, 240),
+    read: Boolean(item.read),
+    createdAt: item.createdAt,
+    ...(Array.isArray(item.items) && item.items.length ? { itemCount: item.items.length } : {}),
+    ...(compactDelivery ? { delivery: compactDelivery } : {}),
+  };
+}
+
+function compactScheduleRecord(s) {
+  if (!s || typeof s !== 'object') return s;
+  const out = {
+    id: s.id,
+    name: s.name,
+    enabled: Boolean(s.enabled),
+    triggerType: s.triggerType,
+    ...(s.triggerType === 'cron' ? { cron: s.cron, timezone: s.timezone } : {}),
+    ...(s.triggerType === 'once' ? { runAt: s.runAt } : {}),
+    ...(s.eventTopic ? { eventTopic: s.eventTopic } : {}),
+    action: s.action,
+    ...(s.targetAgent ? { targetAgent: s.targetAgent } : {}),
+    ...(s.conversationId ? { conversationId: s.conversationId } : {}),
+    nextRunAt: s.nextRunAt ?? null,
+    runCount: Number(s.runCount) || 0,
+    lastRunAt: s.lastRunAt ?? null,
+    ...(s.lastBucket ? { lastBucket: s.lastBucket } : {}),
+    lastStatus: s.lastStatus ?? null,
+    ...(s.lastError ? { lastError: truncateText(s.lastError, 160) } : {}),
+    retryCount: Number(s.retryCount) || 0,
+    nextRetryAt: s.nextRetryAt ?? null,
+    ...(s.expiresAt ? { expiresAt: s.expiresAt } : {}),
+    ...(s.watcherState ? { watcherState: s.watcherState } : {}),
+    ...(s.watcher?.pid ? { watcherPid: s.watcher.pid } : {}),
+  };
+  return out;
+}
+
+function compactSendSingleResult(res) {
+  if (!res || typeof res !== 'object') return res;
+  const d = res.delivery && typeof res.delivery === 'object' ? res.delivery : null;
+  const err = res.error || d?.error || null;
+  const notificationId = res.notification?.id || res.notificationId || null;
+  return {
+    ok: Boolean(res.ok),
+    target: res.target,
+    ...(res.conversationId ? { conversationId: res.conversationId } : {}),
+    ...(res.sessionId && res.sessionId !== res.conversationId ? { sessionId: res.sessionId } : {}),
+    ...(res.runtime ? { runtime: res.runtime } : {}),
+    ...(res.remote ? { remote: true, peer: res.peer, agentName: res.agentName } : {}),
+    ...(res.kind ? { kind: res.kind } : {}),
+    ...(res.topic ? { topic: res.topic } : {}),
+    ...(res.threadId ? { threadId: res.threadId } : {}),
+    ...(res.inReplyTo ? { inReplyTo: res.inReplyTo } : {}),
+    ...(res.queued !== undefined ? { queued: Boolean(res.queued) } : {}),
+    ...(res.delivered !== undefined ? { delivered: Boolean(res.delivered) } : {}),
+    ...(res.deliveryId ? { deliveryId: res.deliveryId } : {}),
+    ...(res.nextRetryAt ? { nextRetryAt: res.nextRetryAt } : {}),
+    ...(notificationId ? { notificationId } : {}),
+    ...(d?.latencyMs !== undefined ? { latencyMs: d.latencyMs } : {}),
+    ...(err ? { error: String(err) } : {}),
+  };
+}
+
+function formatMcpToolOutput(toolName, out, args = {}) {
+  if (!out || typeof out !== 'object') return out;
+  if (isVerboseRequested(args)) return out;
+
+  if (toolName === 'hub_discover_agents' && Array.isArray(out.agents)) {
+    return { ...out, compact: true, agents: out.agents.map(compactAgentRecord) };
+  }
+  if (toolName === 'hub_inbox' && Array.isArray(out.items)) {
+    if (String(args.id || '').trim()) return out;
+    return { ...out, compact: true, items: out.items.map(compactInboxItem) };
+  }
+  if (toolName === 'hub_schedule_list' && Array.isArray(out.schedules)) {
+    return { ...out, compact: true, schedules: out.schedules.map(compactScheduleRecord) };
+  }
+  if (toolName === 'hub_send_to_agent') {
+    if (out.multicast && Array.isArray(out.results)) {
+      return {
+        ok: Boolean(out.ok),
+        multicast: true,
+        threadId: out.threadId,
+        ...(out.inReplyTo ? { inReplyTo: out.inReplyTo } : {}),
+        kind: out.kind,
+        topic: out.topic,
+        total: out.total,
+        sent: out.sent,
+        failed: out.failed,
+        results: out.results.map(compactSendSingleResult),
+      };
+    }
+    return compactSendSingleResult(out);
+  }
+  return out;
+}
+
+function serializeMcpPayload(out) {
+  const compact = JSON.stringify(out);
+  if (compact.length <= 400) return JSON.stringify(out, null, 2);
+  return compact;
+}
+
+// ---------------------------------------------------------------------------
 // Minimal Stdio JSON-RPC 2.0 MCP Server (supports newline-delimited JSON)
 // ---------------------------------------------------------------------------
 function send(msg) {
@@ -919,6 +1144,7 @@ async function handleRequest(msg) {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
           serverInfo: { name: 'personal_hub_mcp', version: '2.0.0' },
+          instructions: MCP_INITIALIZE_INSTRUCTIONS,
         },
       });
       return;
@@ -963,6 +1189,12 @@ async function handleRequest(msg) {
         if (callArgs.projectId === undefined && !regProjectId && envProjectId) {
           callArgs.projectId = envProjectId;
         }
+      } else if (toolName === 'hub_discover_agents') {
+        callArgs.compact = !isVerboseRequested(args);
+      } else if (toolName === 'hub_inbox') {
+        if (callArgs.limit === undefined && !String(callArgs.id || '').trim()) {
+          callArgs.limit = 20;
+        }
       }
       let out;
       try {
@@ -970,12 +1202,13 @@ async function handleRequest(msg) {
       } catch {
         out = offlineFallback(toolName, callArgs);
       }
+      const formatted = formatMcpToolOutput(toolName, out, args);
       send({
         jsonrpc: '2.0',
         id,
         result: {
-          isError: out?.ok === false,
-          content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+          isError: formatted?.ok === false,
+          content: [{ type: 'text', text: serializeMcpPayload(formatted) }],
         },
       });
       return;
