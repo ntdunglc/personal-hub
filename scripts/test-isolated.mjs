@@ -6841,12 +6841,215 @@ if (op === 'spawn') {
         assert.deepEqual(missingFromDoc, [], `${label} is missing runtime hub.* method(s): ${JSON.stringify(missingFromDoc)}`);
         assert.deepEqual(phantomInDoc, [], `${label} documents non-existent hub.* method(s): ${JSON.stringify(phantomInDoc)}`);
       }
+
+      // 29i. Code Mode hub.inbox.list() full-by-default vs compact: true + automated return-shape & itemShapes parity against real runtime responses
+      const parseShapeSpec = (specStr) => {
+        const m = String(specStr || '').match(/\{([^}]+)\}/);
+        assert.ok(m, `Could not parse shape spec: ${specStr}`);
+        const required = [];
+        const optional = [];
+        for (const rawPart of m[1].split(',')) {
+          const part = rawPart.trim();
+          if (!part) continue;
+          const keyToken = part.split(':')[0].trim();
+          if (keyToken.endsWith('?')) optional.push(keyToken.slice(0, -1).trim());
+          else required.push(keyToken);
+        }
+        return { required, optional, all: [...required, ...optional] };
+      };
+
+      // Spin up a tiny loopback mock peer so Peer, PingResult, and OutboxItem are tested on real runtime objects
+      const shapePeerSrv = createHttpServer((req, res) => {
+        if (req.url === '/api/federation/info') {
+          res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+          res.end(JSON.stringify({ ok: true, nodeName: 'shape-peer', version: '1.0.0', agentCount: 1 }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify({ ok: false, error: 'not found' }));
+      });
+      await new Promise((r) => shapePeerSrv.listen(0, '127.0.0.1', r));
+      const shapePeerPort = shapePeerSrv.address().port;
+
+      // Reserve an immediately-closed port so an offline peer produces a real queued OutboxItem
+      const deadPeerSrv = createHttpServer((_req, res) => res.end());
+      await new Promise((r) => deadPeerSrv.listen(0, '127.0.0.1', r));
+      const deadPeerPort = deadPeerSrv.address().port;
+      await new Promise((r) => deadPeerSrv.close(r));
+
+      try {
+        await cmHub.ops.peers({
+          op: 'add',
+          name: 'shape-peer',
+          url: `http://127.0.0.1:${shapePeerPort}`,
+          token: 'shape-peer-token-123456',
+          ping: true,
+        });
+        await cmHub.ops.peers({
+          op: 'add',
+          name: 'offline-shape-peer',
+          url: `http://127.0.0.1:${deadPeerPort}`,
+          token: 'offline-peer-token-123456',
+          ping: false,
+        });
+
+        const shapeRes = await cmMcp.callTool('hub_exec', {
+          code: `
+            const longBody = "LONG_INBOX_BODY_" + "X".repeat(360);
+            hub.assert(await hub.agents.send({
+              target: "cm-lead",
+              from: "cm-lead",
+              kind: "direct",
+              threadId: "cm-shape-thread",
+              title: "Shape Parity Message",
+              message: longBody,
+            }), "send-shape-msg");
+
+            // Enqueue one real offline peer message to materialize an OutboxItem
+            hub.assert(await hub.agents.send({
+              target: "offline-shape-peer:remote-worker",
+              from: "cm-lead",
+              kind: "report",
+              threadId: "cm-shape-outbox",
+              title: "Queued Outbox Shape",
+              message: "Queued payload for shape check",
+            }), "send-outbox-msg");
+
+            const crSched = hub.assert(await hub.schedules.create({
+              name: "Shape Parity Cron",
+              triggerType: "cron",
+              cron: "0 12 * * *",
+              enabled: false,
+              action: "emit_event",
+              eventTopic: "shape.parity.topic",
+            }), "create-shape-sched");
+
+            const status = hub.assert(await hub.status(), "status");
+            const discover = hub.assert(await hub.agents.discover({ includePeers: false }), "discover");
+            const schedList = hub.assert(await hub.schedules.list(), "schedules.list");
+            const inboxFull = hub.assert(await hub.inbox.list({ threadId: "cm-shape-thread", limit: 5 }), "inbox.list.full");
+            const inboxCompact = hub.assert(await hub.inbox.list({ threadId: "cm-shape-thread", limit: 5, compact: true }), "inbox.list.compact");
+            const inboxOne = hub.assert(await hub.inbox.get(inboxFull.items[0].id), "inbox.get");
+            const memSearch = hub.assert(await hub.memory.search("Release Runbook", { limit: 5 }), "memory.search");
+            const memOutline = hub.assert(await hub.memory.outline({ path: "notes.md" }), "memory.outline");
+            const memStats = hub.assert(await hub.memory.stats(), "memory.stats");
+            const peersList = hub.assert(await hub.peers.list(), "peers.list");
+            const peersStatus = hub.assert(await hub.peers.status(), "peers.status");
+            const peersPing = hub.assert(await hub.peers.ping("shape-peer"), "peers.ping");
+            const peersOutbox = hub.assert(await hub.peers.outbox({ peer: "offline-shape-peer", status: "queued" }), "peers.outbox");
+            const evEmit = hub.assert(await hub.events.emit("shape.parity.topic", {
+              title: "Shape Event",
+              message: "Emit shape test",
+              from: "cm-lead",
+            }), "events.emit");
+
+            await hub.schedules.manage(crSched.schedule.id, "delete");
+
+            return {
+              returns: {
+                'hub.status()': status,
+                'hub.agents.discover()': discover,
+                'hub.schedules.list()': schedList,
+                'hub.inbox.list()': inboxFull,
+                'hub.memory.search()': memSearch,
+                'hub.memory.outline()': memOutline,
+                'hub.memory.stats()': memStats,
+                'hub.peers.list()': peersList,
+                'hub.peers.status()': peersStatus,
+                'hub.peers.ping()': peersPing,
+                'hub.peers.outbox()': peersOutbox,
+                'hub.events.emit()': evEmit,
+              },
+              inboxCompact,
+              inboxOne,
+              items: {
+                Agent: discover.agents.find((a) => a.name === "cm-lead"),
+                Schedule: schedList.schedules.find((s) => s.id === crSched.schedule.id),
+                InboxItem: inboxFull.items[0],
+                MemoryHit: memSearch.results[0],
+                OutlineFile: memOutline.files[0],
+                OutlineSection: memOutline.files[0]?.sections?.[0],
+                StatsFile: memStats.files[0],
+                Peer: peersList.peers.find((p) => p.name === "shape-peer"),
+                PingResult: peersPing.results[0],
+                OutboxItem: peersOutbox.items[0],
+              },
+            };
+          `,
+        });
+        assert.equal(shapeRes.data.ok, true, `Shape parity hub_exec failed: ${shapeRes.data.error}`);
+
+        const { returns: actualReturns, inboxCompact, inboxOne, items: actualItems } = shapeRes.data.result;
+
+        // Verify Code Mode hub.inbox.list() returns full message by default and compact preview when compact: true
+        assert.ok(actualItems.InboxItem?.message?.includes('LONG_INBOX_BODY_'), 'hub.inbox.list() inside hub_exec must include full message by default');
+        assert.equal(actualItems.InboxItem?.preview, undefined, 'Default full hub.inbox.list() must not replace message with preview');
+        assert.equal(inboxCompact.compact, true, 'hub.inbox.list({ compact: true }) must mark compact: true');
+        assert.equal(inboxCompact.items[0]?.message, undefined, 'hub.inbox.list({ compact: true }) must omit full message');
+        assert.ok(typeof inboxCompact.items[0]?.preview === 'string' && inboxCompact.items[0].preview.length <= 240, 'hub.inbox.list({ compact: true }) must return <=240-char preview');
+        assert.ok(inboxOne.item?.message?.includes('LONG_INBOX_BODY_'), 'hub.inbox.get(id) must return full message');
+
+        // Verify every documented overview.returnShapes entry against real runtime keys
+        const documentedReturnShapes = HUB_HELP_TOPICS.overview.returnShapes || {};
+        assert.deepEqual(
+          Object.keys(actualReturns).sort(),
+          Object.keys(documentedReturnShapes).sort(),
+          'Section 29i must test every documented entry in HUB_HELP_TOPICS.overview.returnShapes'
+        );
+        for (const [fnLabel, specStr] of Object.entries(documentedReturnShapes)) {
+          const actual = actualReturns[fnLabel];
+          assert.ok(actual && typeof actual === 'object', `Missing runtime response for ${fnLabel}`);
+          const { required } = parseShapeSpec(specStr);
+          const missing = required.filter((k) => !Object.prototype.hasOwnProperty.call(actual, k));
+          assert.deepEqual(missing, [], `Runtime ${fnLabel} is missing required documented key(s): ${JSON.stringify(missing)} (actual keys: ${JSON.stringify(Object.keys(actual))})`);
+        }
+
+        // Verify every documented itemShapes entry across all HUB_HELP_TOPICS against real runtime objects
+        const documentedItemShapes = {};
+        for (const topicObj of Object.values(HUB_HELP_TOPICS)) {
+          if (topicObj && typeof topicObj === 'object' && topicObj.itemShapes) {
+            Object.assign(documentedItemShapes, topicObj.itemShapes);
+          }
+        }
+        assert.deepEqual(
+          Object.keys(actualItems).sort(),
+          Object.keys(documentedItemShapes).sort(),
+          'Section 29i must test every documented itemShape in HUB_HELP_TOPICS'
+        );
+        for (const [shapeName, specStr] of Object.entries(documentedItemShapes)) {
+          const actual = actualItems[shapeName];
+          assert.ok(actual && typeof actual === 'object', `Missing runtime sample item for ${shapeName}`);
+          const { required, all } = parseShapeSpec(specStr);
+          const missing = required.filter((k) => !Object.prototype.hasOwnProperty.call(actual, k));
+          assert.deepEqual(missing, [], `Runtime ${shapeName} is missing required documented key(s): ${JSON.stringify(missing)} (actual keys: ${JSON.stringify(Object.keys(actual))})`);
+          // Guard against known previously-drifted phantom field names sneaking back into docs
+          if (shapeName === 'MemoryHit') {
+            assert.ok(!all.includes('rank'), 'MemoryHit docs must use score (not phantom rank)');
+            assert.ok(Object.prototype.hasOwnProperty.call(actual, 'score'), 'Runtime MemoryHit must expose score');
+          }
+          if (shapeName === 'Schedule') {
+            assert.ok(!all.includes('emitTopic'), 'Schedule itemShape must use eventTopic (not phantom emitTopic)');
+          }
+          // Ensure docs/code-mode.md Inner Item Shapes block stays strictly in sync with HUB_HELP_TOPICS itemShapes
+          const escapedSpec = specStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          assert.ok(
+            new RegExp(`^${shapeName}:\\s+${escapedSpec}$`, 'm').test(codeModeDoc),
+            `docs/code-mode.md Inner Item Shapes must stay in sync with HUB_HELP_TOPICS itemShape for ${shapeName}`
+          );
+        }
+        assert.ok(!codeModeDoc.includes('hub.memory.stats()` | `{ ok, summary'), 'docs/code-mode.md must not contain phantom memory.stats summary shape');
+        assert.ok(!skillDoc.includes('rank') || !skillDoc.match(/MemoryHit[^\n]*\brank\b/), 'SKILL.md must not document phantom MemoryHit.rank');
+      } finally {
+        await cmHub.ops.peers({ op: 'remove', name: 'shape-peer' }).catch(() => {});
+        await cmHub.ops.peers({ op: 'remove', name: 'offline-shape-peer' }).catch(() => {});
+        await new Promise((r) => shapePeerSrv.close(r));
+      }
     } finally {
       if (cmMcp) await cmMcp.close().catch(() => {});
       cmHub.stop();
     }
 
-    console.log('[test-isolated] Hybrid Code Mode (hub_exec: all SDK namespaces, chaining, env auto-fill, hub.help(), errors, adversarial sandbox, sync/async timeouts & docs parity) verified.');
+    console.log('[test-isolated] Hybrid Code Mode (hub_exec: all SDK namespaces, chaining, env auto-fill, hub.help(), errors, adversarial sandbox, sync/async timeouts, docs & return-shape parity) verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

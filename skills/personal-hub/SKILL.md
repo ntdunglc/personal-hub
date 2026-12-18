@@ -78,21 +78,21 @@ hub.sessions.spawn(opts)                    // -> { ok, sessionId, conversationI
 hub.sessions.archive(targetOrOpts, opts?)   // -> { ok, sessionId, archived }
 hub.sessions.rename(targetOrOpts, title?)   // -> { ok, sessionId, title }
 hub.schedules.list(filter?)                 // -> { ok, count, schedules } (filter: enabled, triggerType, action, targetAgent, query)
-hub.schedules.create(opts)                  // required: name + triggerType (cron->cron, once->runAt, event->eventTopic, watcher->command); action: wake_agent->targetAgent|conversationId+prompt, notify_user/new_conversation->prompt, emit_event->eventTopic|emitTopic (prompt optional)
-hub.schedules.update(idOrName, patch)       // -> { ok, updated, schedule }
+hub.schedules.create(opts)                  // required: name + triggerType (cron->cron, once->runAt, event->eventTopic, watcher->command); optional: enabled, timezone, runtime, fallbackNewConversation, model, sound, expiresAt; action: wake_agent->targetAgent|conversationId+prompt, notify_user/new_conversation->prompt, emit_event->eventTopic|emitTopic (persisted as schedule.eventTopic; prompt optional)
+hub.schedules.update(idOrName, patch)       // -> { ok, updated, schedule } (use newName to rename; title updates subject separately)
 hub.schedules.manage(idOrName, op, opts?)   // -> { ok, schedule?, deleted?, execution? }
-hub.inbox.list(filter?)                     // -> { ok, unreadCount, total, items } (filter: id, unreadOnly, kind, threadId, participant, query, limit)
+hub.inbox.list(filter?)                     // -> { ok, unreadCount, total, items } (full items in-VM by default so JS can filter on message; pass compact:true for <=240-char previews; standalone hub_inbox defaults to compact)
 hub.inbox.get(id)                           // -> { ok, item }
-hub.memory.search(queryOrOpts, opts?)       // -> { ok, query, ftsQuery, count, total, results } (supports OR / AND / NOT)
-hub.memory.outline(opts?)                   // -> { ok, files }
-hub.memory.stats(opts?)                     // -> { ok, summary, files }
+hub.memory.search(queryOrOpts, opts?)       // -> { ok, mode, query, ftsQuery, fallbackOr, count, total, results, sync } (MemoryHit uses score; supports OR / AND / NOT)
+hub.memory.outline(opts?)                   // -> { ok, mode, fileCount, sectionCount, files, sync } (path matches relPath/absPath/basename; OutlineFile.sections)
+hub.memory.stats(opts?)                     // -> { ok, mode, dbPath, totalFiles, totalSections, totalLines, totalBytes, byAgent, files, advisories, sync }
 hub.peers.list()                            // -> { ok, count, federation, peers }
 hub.peers.status()                          // -> { ok, federation, peers }
 hub.peers.ping(name?)                       // -> { ok, count, results } (PingResult: { name, url, ok, latencyMs, version, agentCount, queuedCount })
 hub.peers.outbox(filter?)                   // -> { ok, queuedCount, queuedByPeer, count, items }
 hub.peers.flush(peer?)                      // -> { ok, attempted, delivered, expired, failed, remaining, peers }
 hub.peers.sendFile(opts)                    // -> { ok, transferId, bytes, sha256, remotePath }
-hub.events.emit(topic, opts?)               // -> { ok, topic, matchedAgents, matchedSchedules, deliveries, notification }
+hub.events.emit(topicOrOpts, opts?)         // -> { ok, topic, matchedAgents, matchedSchedules, deliveries, notification }
 hub.notifyUser(opts)                        // -> { ok, notification, macos? }
 ```
 
