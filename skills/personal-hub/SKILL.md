@@ -59,6 +59,80 @@ Personal Hub is a runtime-agnostic always-on daemon + MCP server (`personal_hub_
 - Call `hub_peers` (`op: "status" | "list" | "add" | "remove" | "ping"`) to inspect federation status or manage paired remote Personal Hubs across machines (never echoes raw Bearer tokens). For TV-style 6-digit PIN mutual pairing between two machines, open **Pair New Machine** in the UI (or run `personal-hub peer pair`) on one machine and **Join Nearby Hub** (or `personal-hub peer join <host> <6-digit-pin>`) on the other.
 - Call `hub_send_file` (`peer`, `sourcePath`, optional `filename`, `targetAgent`, `threadId`, `title`, `message`) — or run `personal-hub peer send-file <peer> <path> [--to <agent>]` / `personal-hub peer transfers` — to stream large files directly to a paired peer hub over `:4189` with incremental SHA-256 verification, atomic `.part` commit into `<DATA_DIR>/transfers/incoming/<transferId>/`, and optional target-agent wake-up.
 
+### 4. Hybrid Code Mode (`hub_exec`) — Multi-Step Queries, Filtering & Orchestration
+Use `hub_exec({ code, timeoutMs? })` whenever you need to chain 2+ Personal Hub calls, filter/aggregate large lists, or project only the exact fields you need in **one tool turn** instead of multiple round-trips. Your `code` runs as `async (hub, env) => { <code> }` inside an isolated VM (no `process`, `require`, `fs`, or `fetch`; 24 KB result cap; call `hub.help(topic?)` anytime for inline docs).
+
+**Important:** Always unwrap response object keys (e.g., `(await hub.agents.discover()).agents`, `(await hub.inbox.list()).items`, `(await hub.memory.search(q)).results`, `(await hub.schedules.list()).schedules`, `(await hub.peers.list()).peers`).
+
+```ts
+env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>
+hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env")
+hub.status()                                // -> { ok, running, adapter, counts, federation }
+hub.agents.discover(filter?)                // -> { ok, count, total, agents, peerErrors? }
+hub.agents.register(opts)                   // -> { ok, agent } (auto-fills conversationId/projectId from env)
+hub.agents.unregister(name, opts?)          // -> { ok, removed }
+hub.agents.handoff(opts)                    // -> { ok, agent }
+hub.agents.send(opts)                       // -> { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }
+hub.sessions.spawn(opts)                    // -> { ok, sessionId, conversationId, projectId?, registeredAgent? }
+hub.sessions.archive(targetOrOpts, opts?)   // -> { ok, sessionId, archived }
+hub.sessions.rename(targetOrOpts, title?)   // -> { ok, sessionId, title }
+hub.schedules.list(filter?)                 // -> { ok, count, schedules } (filter: enabled, triggerType, action, targetAgent, query)
+hub.schedules.create(opts)                  // -> { ok, schedule }
+hub.schedules.update(idOrName, patch)       // -> { ok, updated, schedule }
+hub.schedules.manage(idOrName, op, opts?)   // -> { ok, schedule?, deleted?, execution? }
+hub.inbox.list(filter?)                     // -> { ok, unreadCount, total, items } (filter: id, unreadOnly, kind, threadId, participant, query, limit)
+hub.inbox.get(id)                           // -> { ok, item }
+hub.memory.search(queryOrOpts, opts?)       // -> { ok, query, ftsQuery, count, total, results } (supports OR / AND / NOT)
+hub.memory.outline(opts?)                   // -> { ok, files }
+hub.memory.stats(opts?)                     // -> { ok, summary, files }
+hub.peers.list()                            // -> { ok, count, federation, peers }
+hub.peers.ping(name?)                       // -> { ok, count, results }
+hub.peers.outbox(filter?)                   // -> { ok, queuedCount, queuedByPeer, count, items }
+hub.peers.flush(peer?)                      // -> { ok, attempted, delivered, expired, failed, remaining, peers }
+hub.peers.sendFile(opts)                    // -> { ok, transferId, bytes, sha256, remotePath }
+hub.events.emit(topic, opts?)               // -> { ok, event, woken }
+hub.notifyUser(opts)                        // -> { ok, notification, macos? }
+```
+
+**Copy-Pasteable 1-Call Recipes:**
+1. **Compact team roster (local + remote):**
+   ```js
+   const { agents } = await hub.agents.discover({ includePeers: true });
+   return agents.map(a => ({ name: a.name, type: a.agentType, role: a.role, status: a.effectiveStatus }));
+   ```
+2. **Cross-check memory + recent inbox thread in parallel:**
+   ```js
+   const [mem, box] = await Promise.all([
+     hub.memory.search("deploy OR rollback", { limit: 5 }),
+     hub.inbox.list({ threadId: "release-prep", limit: 10 }),
+   ]);
+   return {
+     hits: mem.results.map(r => ({ agent: r.agent, file: r.relPath, heading: r.headingPath, snippet: r.snippet })),
+     messages: box.items.map(i => ({ from: i.from, title: i.title, text: i.message.slice(0, 200) })),
+   };
+   ```
+3. **Update a schedule in place and confirm next run:**
+   ```js
+   const res = await hub.schedules.update("Daily Digest", { cron: "30 8 * * 1-5", enabled: true });
+   return { ok: res.ok, updated: res.updated, nextRunAt: res.schedule?.nextRunAt };
+   ```
+4. **Inspect peer health and flush queued outbox messages:**
+   ```js
+   const { peers } = await hub.peers.list();
+   const queuedPeers = peers.filter(p => p.queuedCount > 0);
+   const flushed = queuedPeers.length ? await hub.peers.flush() : null;
+   return { peers: peers.map(p => ({ name: p.name, queued: p.queuedCount, err: p.lastError })), flushed };
+   ```
+5. **Find offline/stale agents and active schedules targeting them:**
+   ```js
+   const [{ agents }, { schedules }] = await Promise.all([
+     hub.agents.discover({ includePeers: false }),
+     hub.schedules.list({ enabled: true }),
+   ]);
+   const stale = new Set(agents.filter(a => a.effectiveStatus !== "online").map(a => a.name));
+   return schedules.filter(s => stale.has(s.targetAgent)).map(s => ({ id: s.id, name: s.name, target: s.targetAgent }));
+   ```
+
 ## Bundled Skills
 
 - `personal-hub`: Core workflows for registration, discovery, spawning, scheduling, and pub/sub events.

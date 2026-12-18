@@ -1,0 +1,262 @@
+# Personal Hub Hybrid Code Mode (`hub_exec`)
+
+`hub_exec` is an opt-in Hybrid Code Mode tool exposed alongside the 18 individual Personal Hub MCP tools. Use individual tools for simple single-step calls (compact by default), and use `hub_exec` when you want to chain multiple Personal Hub calls, run parallel lookups (`Promise.all`), filter/join data in JavaScript, or project only the exact fields you need in one tool turn.
+
+## Signature & Sandbox Guarantees
+
+- **MCP input:** `{ code: string, timeoutMs?: number }` (`timeoutMs` defaults to `30000`, clamped `1000..120000`).
+- **Execution wrapper:** Your `code` runs as `async (hub, env, console) => { <code> }`.
+- **Isolation:** Executed in a fresh Node.js `vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } })` with **no** `process`, `require`, `fs`, `child_process`, `fetch`, `Buffer`, or host-realm prototype exposure. Every `hub.*` method and returned Promise belongs to the guest realm and communicates exclusively via JSON strings over local Personal Hub IPC (`hub.sock`, with automatic offline read fallback).
+- **Output cap:** Return values must be JSON-serializable and are capped at **24 KB** (`24576` bytes). If exceeded, `hub_exec` returns `{ ok: true, truncated: true, resultBytes, maxBytes, preview, hint }`.
+- **Logs:** `console.log` / `warn` / `error` output is captured (bounded to 50 lines / 8 KB) and included under `logs` only when non-empty.
+- **Built-in help:** Call `return hub.help()` (overview + return shapes) or `return hub.help("<namespace>")` (`"agents"`, `"sessions"`, `"schedules"`, `"inbox"`, `"memory"`, `"peers"`, `"events"`, `"notifyUser"`, `"env"`) anytime inside `hub_exec`.
+
+## Typed `hub.*` SDK Reference & Return Shapes
+
+Every method returns a response object — always unwrap the named collection key (`agents`, `schedules`, `items`, `results`, `peers`) rather than mapping the wrapper object directly.
+
+### Environment (`env`)
+```ts
+env: Readonly<{
+  conversationId: string; // auto-filled on hub.agents.register() when omitted
+  projectId: string;      // auto-filled on hub.agents.register() & hub.sessions.spawn() when omitted
+  dataDir: string;
+}>
+```
+
+### Status & Help
+```ts
+hub.help(topic?: string): HelpDoc
+hub.status(): Promise<{
+  ok: boolean;
+  running: boolean;
+  adapter: string;
+  availableRuntimes: string[];
+  counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply };
+  federation: { enabled, listening, nodeName, port, url, peerCount, enabledPeerCount, queuedOutbox };
+}>
+```
+
+### Agents (`hub.agents`)
+```ts
+hub.agents.discover(filter?: {
+  agentType?: "chief-of-staff" | "lead" | "worker";
+  reportsTo?: string;
+  capability?: string;
+  workspace?: string;
+  projectId?: string;
+  tag?: string;
+  status?: string;
+  subscription?: string;
+  query?: string;
+  includeHidden?: boolean;
+  includePeers?: boolean;
+  peer?: string;
+  fresh?: boolean;
+  compact?: boolean;
+  limit?: number;
+  offset?: number;
+}): Promise<{ ok: boolean; count: number; total: number; agents: Agent[]; peerErrors?: PeerError[] }>
+
+hub.agents.register(opts: {
+  name: string;
+  conversationId?: string;
+  agentType?: "chief-of-staff" | "lead" | "worker";
+  reportsTo?: string;
+  role?: string;
+  description?: string;
+  capabilities?: string[];
+  tags?: string[];
+  subscriptions?: string[];
+  workspace?: string;
+  homeDir?: string;
+  status?: "online" | "idle" | "busy" | "offline";
+  ttlMinutes?: number;
+  metadata?: Record<string, unknown>;
+}): Promise<{ ok: boolean; agent: Agent }>
+
+hub.agents.unregister(name: string, opts?: { archive?: boolean; cleanupSchedules?: boolean }): Promise<{ ok: boolean; removed: string }>
+
+hub.agents.handoff(opts: {
+  name: string;
+  newConversationId?: string;
+  newSessionId?: string;
+  oldConversationId?: string;
+  oldSessionId?: string;
+  reason?: string;
+  summary?: string;
+  migrateSchedules?: boolean;
+}): Promise<{ ok: boolean; agent: Agent }>
+
+hub.agents.send(opts: {
+  target?: string;      // local slug, "<peer>:<agent>", or sessionId
+  targets?: string[];   // multicast sharing one threadId
+  message: string;
+  from?: string;
+  title?: string;
+  kind?: "direct" | "report" | "delegation" | "request" | "onboarding" | "handoff" | "query";
+  topic?: string;
+  threadId?: string;
+  inReplyTo?: string;
+  runtime?: string;
+}): Promise<{ ok: boolean; target?: string; threadId?: string; queued?: boolean; delivered?: boolean; deliveryId?: string; results?: unknown[] }>
+```
+
+### Sessions (`hub.sessions`)
+```ts
+hub.sessions.spawn(opts: {
+  prompt: string;
+  title?: string;
+  model?: string;
+  profile?: string;
+  projectId?: string;
+  runtime?: string;
+  from?: string;
+  registerAs?: string | Record<string, unknown>;
+}): Promise<{ ok: boolean; sessionId: string | null; conversationId: string | null; projectId?: string; registeredAgent?: Agent | null }>
+
+hub.sessions.archive(targetOrOpts: string | { target?: string; sessionId?: string; conversationId?: string; archived?: boolean; unregister?: boolean; cleanupSchedules?: boolean }, opts?): Promise<{ ok: boolean; sessionId: string; archived: boolean }>
+
+hub.sessions.rename(targetOrOpts: string | { target?: string; sessionId?: string; conversationId?: string; title: string }, title?: string): Promise<{ ok: boolean; sessionId: string; title: string }>
+```
+
+### Schedules (`hub.schedules`)
+```ts
+hub.schedules.list(filter?: {
+  enabled?: boolean;
+  triggerType?: "cron" | "once" | "event" | "watcher";
+  action?: "wake_agent" | "new_conversation" | "notify_user" | "emit_event";
+  targetAgent?: string;
+  query?: string;
+}): Promise<{ ok: boolean; count: number; schedules: Schedule[] }>
+
+hub.schedules.create(opts: Record<string, unknown>): Promise<{ ok: boolean; schedule: Schedule }>
+
+hub.schedules.update(idOrName: string, patch: {
+  name?: string;
+  title?: string;
+  cron?: string;
+  timezone?: string;
+  runAt?: string;
+  eventTopic?: string;
+  prompt?: string;
+  message?: string;
+  enabled?: boolean;
+  cooldownSeconds?: number;
+  minIntervalSeconds?: number;
+  debounceMs?: number;
+  maxEventsPerMinute?: number;
+  expiresAt?: string;
+  targetAgent?: string;
+}): Promise<{ ok: boolean; updated: string[]; schedule: Schedule }>
+
+hub.schedules.manage(idOrName: string, op: "enable" | "disable" | "pause" | "resume" | "update" | "run_now" | "restart" | "delete", opts?: Record<string, unknown>): Promise<{ ok: boolean; schedule?: Schedule; deleted?: string; execution?: unknown }>
+```
+
+### Inbox (`hub.inbox`)
+```ts
+hub.inbox.list(filter?: {
+  id?: string;
+  unreadOnly?: boolean;
+  kind?: string;
+  threadId?: string;
+  participant?: string;
+  query?: string;
+  limit?: number;
+}): Promise<{ ok: boolean; unreadCount: number; total: number; items: Notification[] }>
+
+hub.inbox.get(id: string): Promise<{ ok: boolean; item: Notification | null }>
+```
+
+### Markdown Memory (`hub.memory`)
+```ts
+hub.memory.search(
+  queryOrOpts: string | { query: string; agent?: string; dirs?: string | string[]; limit?: number; full?: boolean },
+  opts?: { agent?: string; dirs?: string | string[]; limit?: number; full?: boolean }
+): Promise<{ ok: boolean; mode: "search"; query: string; ftsQuery: string; count: number; total: number; results: MemoryHit[] }>
+
+hub.memory.outline(opts?: { agent?: string; path?: string; dirs?: string | string[] }): Promise<{ ok: boolean; mode: "outline"; files: unknown[] }>
+hub.memory.stats(opts?: { agent?: string; dirs?: string | string[]; oversizedLines?: number }): Promise<{ ok: boolean; mode: "stats"; summary: unknown; files: unknown[] }>
+```
+`hub.memory.search` preserves uppercase `OR`, `AND`, and `NOT` FTS5 boolean operators without quoting them as literal words.
+
+### Peers & Federation Outbox (`hub.peers`)
+```ts
+hub.peers.list(): Promise<{ ok: boolean; count: number; federation: FederationStatus; peers: Peer[] }>
+hub.peers.status(): Promise<{ ok: boolean; federation: FederationStatus; peers: Peer[] }>
+hub.peers.ping(name?: string): Promise<{ ok: boolean; count: number; results: PingResult[] }>
+hub.peers.outbox(filter?: { peer?: string; status?: "queued" | "delivered" | "expired" | "failed"; limit?: number }): Promise<{ ok: boolean; queuedCount: number; queuedByPeer: Record<string, number>; count: number; items: OutboxItem[] }>
+hub.peers.flush(peer?: string): Promise<{ ok: boolean; attempted: number; delivered: number; expired: number; failed: number; remaining: number; peers: unknown[] }>
+hub.peers.sendFile(opts: { peer: string; sourcePath: string; filename?: string; targetAgent?: string; threadId?: string; title?: string; message?: string; from?: string }): Promise<{ ok: boolean; transferId: string; bytes: number; sha256: string; remotePath: string }>
+```
+
+### Events & User Notifications
+```ts
+hub.events.emit(topic: string, opts?: { title?: string; message?: string; from?: string; payload?: Record<string, unknown>; notifyUser?: boolean; sound?: string }): Promise<{ ok: boolean; event: Notification; woken: unknown[] }>
+hub.notifyUser(opts: { title?: string; subtitle?: string; message?: string; from?: string; replyTo?: string; items?: unknown[]; sound?: string; macos?: boolean; threadId?: string }): Promise<{ ok: boolean; notification: Notification; macos?: unknown }>
+```
+
+## Recipes
+
+### 1. Compact Team Directory Across Local + Paired Peers
+```js
+const { agents, peerErrors } = await hub.agents.discover({ includePeers: true });
+return {
+  agents: agents.map(a => ({
+    name: a.name,
+    type: a.agentType,
+    role: a.role,
+    status: a.effectiveStatus,
+    reportsTo: a.reportsTo || null,
+  })),
+  peerErrors: peerErrors || [],
+};
+```
+
+### 2. Combined Memory Search + Thread Context in One Turn
+```js
+const [mem, inbox] = await Promise.all([
+  hub.memory.search("archive.ph OR archive_today OR archive-redirect", { limit: 6 }),
+  hub.inbox.list({ query: "archive", limit: 10 }),
+]);
+return {
+  memoryHits: mem.results.map(r => ({ agent: r.agent, file: r.relPath, lines: `${r.startLine}-${r.endLine}`, heading: r.headingPath, snippet: r.snippet })),
+  inboxHits: inbox.items.map(i => ({ id: i.id, from: i.from, to: i.to, title: i.title, preview: String(i.message || "").slice(0, 180) })),
+};
+```
+
+### 3. Audit Stale Agents With Active Schedules
+```js
+const [{ agents }, { schedules }] = await Promise.all([
+  hub.agents.discover({ includePeers: false }),
+  hub.schedules.list({ enabled: true }),
+]);
+const stale = new Set(agents.filter(a => a.effectiveStatus !== "online").map(a => a.name));
+return schedules
+  .filter(s => stale.has(s.targetAgent))
+  .map(s => ({ id: s.id, name: s.name, target: s.targetAgent, trigger: s.cron || s.runAt || s.eventTopic }));
+```
+
+### 4. Update a Cron Schedule Without Delete + Recreate
+```js
+const res = await hub.schedules.update("Daily Digest", {
+  cron: "30 8 * * 1-5",
+  prompt: "Run the weekday 8:30 AM digest.",
+  enabled: true,
+});
+return { ok: res.ok, updated: res.updated, nextRunAt: res.schedule?.nextRunAt };
+```
+
+### 5. Check Peer Outbox & Flush Queued Messages
+```js
+const [peersRes, outboxRes] = await Promise.all([
+  hub.peers.list(),
+  hub.peers.outbox({ status: "queued" }),
+]);
+const flushRes = outboxRes.queuedCount > 0 ? await hub.peers.flush() : null;
+return {
+  peers: peersRes.peers.map(p => ({ name: p.name, queued: p.queuedCount, lastError: p.lastError })),
+  queuedBefore: outboxRes.queuedCount,
+  flushRes,
+};
+```

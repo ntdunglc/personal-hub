@@ -32,6 +32,7 @@ const APP_JS = join(ROOT, 'ui', 'app.js');
 const CRON_MJS = join(ROOT, 'plugins', 'antigravity', 'sidecars', 'hub', 'cron.mjs');
 const AGY_MCP_MJS = join(ROOT, 'plugins', 'antigravity', 'mcp', 'server.mjs');
 const MCP_MJS = join(ROOT, 'mcp', 'server.mjs');
+const MCP_CODE_MODE_MJS = join(ROOT, 'mcp', 'code-mode.mjs');
 const SELF_TEST_MJS = join(ROOT, 'scripts', 'test-isolated.mjs');
 const MIGRATE_SCRIPT_MJS = join(ROOT, 'scripts', 'migrate-json-to-sqlite.mjs');
 const MOCK_LLM_MJS = join(ROOT, 'scripts', 'mock-llm-server.mjs');
@@ -57,6 +58,7 @@ const ALL_JS_FILES = [
   CRON_MJS,
   AGY_MCP_MJS,
   MCP_MJS,
+  MCP_CODE_MODE_MJS,
   SELF_TEST_MJS,
   MIGRATE_SCRIPT_MJS,
   MOCK_LLM_MJS,
@@ -286,7 +288,7 @@ try {
 
   const toolsRes = await mcp.request('tools/list');
   const tools = toolsRes.result?.tools || [];
-  assert.equal(tools.length, 18, 'Expected 18 MCP tools');
+  assert.equal(tools.length, 19, 'Expected 19 MCP tools');
   const regSchema = tools.find((t) => t.name === 'hub_register_agent')?.inputSchema;
   assert.ok(regSchema?.properties?.homeDir, 'hub_register_agent schema must expose homeDir');
   assert.ok(regSchema?.properties?.agentType, 'hub_register_agent schema must expose agentType');
@@ -1207,6 +1209,7 @@ try {
       assert.ok(uiHtml.includes('<code>hub_memory_search</code>'), 'Store card must list hub_memory_search');
       assert.ok(uiHtml.includes('<code>hub_peers</code>'), 'Store card must list hub_peers');
       assert.ok(uiHtml.includes('<code>hub_send_file</code>'), 'Store card must list hub_send_file');
+      assert.ok(uiHtml.includes('<code>hub_exec</code>'), 'Store card must list hub_exec');
       assert.ok(!uiHtml.includes('type="submit" value="cancel"'), 'Modals must not use type="submit" value="cancel" (breaks Enter key submission)');
       for (const submitId of ['submit-register', 'submit-message', 'submit-schedule', 'submit-notify', 'submit-event', 'submit-join-peer', 'submit-add-peer']) {
         assert.ok(
@@ -2835,6 +2838,7 @@ if (op === 'spawn') {
       'hub_memory_search',
       'hub_peers',
       'hub_send_file',
+      'hub_exec',
     ]) {
       assert.ok(readmeText.includes(`\`${toolName}\``), `README.md must list MCP tool ${toolName}`);
     }
@@ -6194,6 +6198,20 @@ if (op === 'spawn') {
       const notSearch = ftsMem.search('salt NOT pepper', { dirs: [ftsDocsDir] });
       assert.equal(notSearch.ok, true);
       assert.equal(notSearch.count, 0, 'NOT query must exclude matching term without falling back to OR');
+
+      const andSearch = ftsMem.search('salt AND pepper', { dirs: [ftsDocsDir] });
+      assert.equal(andSearch.ok, true);
+      assert.equal(andSearch.count, 1);
+      assert.equal(andSearch.results[0].relPath, 'unrelated-1.md');
+
+      const andMissSearch = ftsMem.search('salt AND latency', { dirs: [ftsDocsDir] });
+      assert.equal(andMissSearch.ok, true);
+      assert.equal(andMissSearch.count, 0, 'Explicit AND miss must not silently degrade to OR');
+
+      // Lowercase "or" is treated as ordinary text, whereas uppercase "OR" is a boolean operator
+      const lowerOrBuilt = buildSafeFtsQuery('salt or pepper');
+      assert.equal(lowerOrBuilt.hasExplicitOperator, false, 'Lowercase "or" must not be treated as uppercase FTS OR operator');
+      assert.ok(lowerOrBuilt.terms.includes('or'));
     } finally {
       ftsMem.close();
     }
@@ -6273,7 +6291,12 @@ if (op === 'spawn') {
       dxMcp = createMcpClient({}, dxDir);
       // Check initialize instructions cheat sheet
       const initRes = await dxMcp.request('initialize', { protocolVersion: '2024-11-05' });
-      assert.ok(typeof initRes.result?.instructions === 'string' && initRes.result.instructions.includes('hub_discover_agents'), 'initialize must return MCP instructions cheat sheet');
+      assert.ok(
+        typeof initRes.result?.instructions === 'string' &&
+          initRes.result.instructions.includes('hub_discover_agents') &&
+          initRes.result.instructions.includes('hub_exec'),
+        'initialize must return MCP instructions cheat sheet referencing core tools and hub_exec'
+      );
 
       // Compact hub_discover_agents by default vs verbose: true
       const discDef = await dxMcp.callTool('hub_discover_agents', {});
@@ -6289,6 +6312,9 @@ if (op === 'spawn') {
       const leadVerb = discVerbose.data.agents.find((a) => a.name === 'dx-lead');
       assert.equal(leadVerb.handoffHistory.length, 1);
       assert.ok(leadVerb.metadata?.huge);
+
+      const discCompactFalse = await dxMcp.callTool('hub_discover_agents', { compact: false });
+      assert.equal(discCompactFalse.data.agents.find((a) => a.name === 'dx-lead').handoffHistory.length, 1, 'compact: false must match verbose: true');
 
       // hub_send_to_agent accepts kind="request" and returns lean summary without echoed content
       const sendReq = await dxMcp.callTool('hub_send_to_agent', {
@@ -6371,12 +6397,359 @@ if (op === 'spawn') {
       assert.equal(updSched.data.schedule.enabled, false);
       assert.equal(updSched.data.schedule.expiresAt, nextExp);
       assert.ok(updSched.data.updated.includes('cron') && updSched.data.updated.includes('prompt') && updSched.data.updated.includes('enabled'));
+
+      // Validation errors on hub_schedule_manage op="update": invalid cron, empty prompt, nonexistent ID, empty no-op patch
+      const badCronUpd = await dxMcp.callTool('hub_schedule_manage', { id: dxSchedId, op: 'update', cron: 'not a cron' });
+      assert.equal(badCronUpd.data.ok, false, 'Invalid cron on update must fail');
+      assert.match(String(badCronUpd.data.error || ''), /invalid cron/i);
+
+      const emptyPromptUpd = await dxMcp.callTool('hub_schedule_manage', { id: dxSchedId, op: 'update', prompt: '   ' });
+      assert.equal(emptyPromptUpd.data.ok, false, 'Empty prompt on non-watcher update must fail');
+
+      const missingSchedUpd = await dxMcp.callTool('hub_schedule_manage', { id: 'does-not-exist-sched', op: 'update', enabled: false });
+      assert.equal(missingSchedUpd.data.ok, false, 'Nonexistent schedule ID on update must fail');
+      assert.match(String(missingSchedUpd.data.error || ''), /not found/i);
+
+      const noopUpd = await dxMcp.callTool('hub_schedule_manage', { id: dxSchedId, op: 'update' });
+      assert.equal(noopUpd.data.ok, true, 'Empty patch on existing schedule must succeed as a no-op');
+      assert.deepEqual(noopUpd.data.updated, []);
     } finally {
       if (dxMcp) await dxMcp.close().catch(() => {});
       dxHub.stop();
     }
 
-    console.log('[test-isolated] MCP DX fixes (compact outputs, verbose opt-in, FTS OR/NOT, schedule update, kind="request", headless Linux notify) verified.');
+    console.log('[test-isolated] MCP DX fixes (compact outputs, verbose/compact=false opt-in, FTS OR/AND/NOT, schedule update + validations, kind="request", headless Linux notify) verified.');
+  }
+
+  // 29. Comprehensive Hybrid Code Mode (`hub_exec`) E2E Suite: all SDK namespaces, chaining, env auto-fill, hub.help(), error handling, adversarial sandbox & timeouts, and docs parity
+  {
+    const cmDir = join(tmpDir, 'code-mode-hub');
+    const cmMemDocs = join(cmDir, 'agents', 'cm-lead');
+    mkdirSync(cmMemDocs, { recursive: true });
+    writeFileSync(join(cmMemDocs, 'notes.md'), '# Release Runbook\nUse archive.ph for snapshots and rollback-v2 if smoke tests fail.\n');
+
+    const cmArchived = [];
+    const cmRenamed = [];
+    const cmSent = [];
+    const cmSpawned = [];
+    const cmAdapter = {
+      name: 'cm-mock',
+      canArchiveSession: () => true,
+      canRenameSession: () => true,
+      async sendMessage(cid, body, opts = {}) {
+        cmSent.push({ cid, body, title: opts.title || '' });
+        return { ok: true, adapter: 'cm-mock' };
+      },
+      async spawnSession(prompt, opts = {}) {
+        const sid = randomUUID();
+        cmSpawned.push({ sid, prompt, opts });
+        return { ok: true, adapter: 'cm-mock', sessionId: sid, conversationId: sid, ...(opts.projectId ? { projectId: opts.projectId } : {}) };
+      },
+      async archiveSession(cid, { archived = true } = {}) {
+        cmArchived.push({ cid, archived });
+        return { ok: true, sessionId: cid, archived };
+      },
+      async renameSession(cid, title) {
+        cmRenamed.push({ cid, title });
+        return { ok: true, sessionId: cid, title };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    };
+
+    const cmHub = createHub({ dataDir: cmDir, adapter: cmAdapter });
+    cmHub.startIpcServer();
+    const envConvId = randomUUID();
+    const envProjId = randomUUID();
+    let cmMcp = null;
+    try {
+      cmMcp = createMcpClient(
+        {
+          PERSONAL_HUB_HOST: 'antigravity',
+          ANTIGRAVITY_CONVERSATION_ID: envConvId,
+          ANTIGRAVITY_PROJECT_ID: envProjId,
+        },
+        cmDir
+      );
+
+      // 29a. hub_exec schema includes inline SDK docs & timeoutMs
+      const cmTools = await cmMcp.request('tools/list');
+      const execTool = (cmTools.result?.tools || []).find((t) => t.name === 'hub_exec');
+      assert.ok(execTool, 'hub_exec must be registered in tools/list');
+      assert.ok(execTool.description.includes('hub.agents.discover') && execTool.description.includes('hub.help'), 'hub_exec description must include typed SDK signature');
+      assert.ok(execTool.inputSchema?.properties?.code && execTool.inputSchema?.properties?.timeoutMs);
+
+      // 29b. hub.help() overview + per-topic docs + unknown topic
+      const helpRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          return {
+            overview: hub.help(),
+            agents: hub.help("agents"),
+            schedules: hub.help("schedules"),
+            unknown: hub.help("nonexistent"),
+          };
+        `,
+      });
+      assert.equal(helpRes.data.ok, true);
+      assert.equal(helpRes.data.logs, undefined, 'logs must be omitted when console was not called');
+      assert.ok(Array.isArray(helpRes.data.result.overview.namespaces));
+      assert.ok(helpRes.data.result.agents.methods['hub.agents.discover(filter?)']);
+      assert.ok(helpRes.data.result.schedules.methods['hub.schedules.update(idOrName, patch)']);
+      assert.match(String(helpRes.data.result.unknown.error || ''), /unknown help topic/i);
+
+      // 29c. env read-only exposure + auto-fill on hub.agents.register & hub.sessions.spawn
+      const envRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          const reg = await hub.agents.register({
+            name: "cm-lead",
+            agentType: "lead",
+            role: "Code Mode Lead",
+            homeDir: env.dataDir + "/agents/cm-lead",
+          });
+          const sp = await hub.sessions.spawn({
+            prompt: "Run worker task",
+            title: "CM Worker",
+            registerAs: { name: "cm-worker", agentType: "worker", reportsTo: "cm-lead" },
+          });
+          return {
+            env,
+            regConv: reg.agent.conversationId,
+            regProj: reg.agent.projectId,
+            spawnProj: sp.projectId,
+            workerName: sp.registeredAgent?.name,
+          };
+        `,
+      });
+      assert.equal(envRes.data.ok, true, `env auto-fill hub_exec failed: ${envRes.data.error}`);
+      assert.equal(envRes.data.result.env.conversationId, envConvId);
+      assert.equal(envRes.data.result.env.projectId, envProjId);
+      assert.equal(envRes.data.result.regConv, envConvId, 'hub.agents.register must auto-fill conversationId from env');
+      assert.equal(envRes.data.result.regProj, envProjId, 'hub.agents.register must auto-fill projectId from env');
+      assert.equal(envRes.data.result.spawnProj, envProjId, 'hub.sessions.spawn must auto-fill projectId from env');
+      assert.equal(envRes.data.result.workerName, 'cm-worker');
+
+      // 29d. Exercise ALL remaining SDK namespaces end-to-end in chained/parallel workflows
+      const allNsRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          console.log("starting full namespace check");
+          const status = await hub.status();
+          const sent = await hub.agents.send({
+            target: "cm-worker",
+            from: "cm-lead",
+            kind: "request",
+            threadId: "cm-thread-1",
+            title: "Run Archive Check",
+            message: "Check archive.ph snapshots",
+          });
+          const ev = await hub.events.emit("cm.ready", { title: "CM Ready", message: "All systems go", from: "cm-lead" });
+          const notif = await hub.notifyUser({ title: "CM Notice", message: "Decision ready", from: "cm-lead", macos: false });
+          const cr = await hub.schedules.create({
+            name: "CM Cron",
+            triggerType: "cron",
+            cron: "0 9 * * *",
+            action: "wake_agent",
+            targetAgent: "cm-lead",
+            prompt: "Initial CM prompt",
+          });
+          const upd = await hub.schedules.update(cr.schedule.id, { cron: "15 10 * * *", prompt: "Updated CM prompt" });
+          const paused = await hub.schedules.manage(cr.schedule.id, "pause");
+
+          // Parallel multi-call chaining: discover + memory.search (string & object args) + inbox.list + schedules.list(filter) + peers
+          const [disc, memStr, memObj, box, boxSingle, schedPaused, peersList, peersOutbox, peersFlush] = await Promise.all([
+            hub.agents.discover({ includePeers: false }),
+            hub.memory.search("archive.ph OR rollback-v2", { limit: 5 }),
+            hub.memory.search({ query: "Release Runbook", limit: 3 }),
+            hub.inbox.list({ threadId: "cm-thread-1", limit: 10 }),
+            hub.inbox.get(notif.notification.id),
+            hub.schedules.list({ enabled: false, triggerType: "cron" }),
+            hub.peers.list(),
+            hub.peers.outbox({ status: "queued" }),
+            hub.peers.flush(),
+          ]);
+
+          const ren = await hub.sessions.rename("cm-worker", "Renamed CM Worker");
+          const newLeadCid = "11111111-1111-4111-8111-111111111111";
+          const ho = await hub.agents.handoff({ name: "cm-lead", newConversationId: newLeadCid, reason: "cm-test" });
+          const arch = await hub.sessions.archive("cm-worker", { archived: true });
+          const unreg = await hub.agents.unregister("cm-worker", { archive: false });
+          const delSched = await hub.schedules.manage(cr.schedule.id, "delete");
+
+          return {
+            statusOk: status.ok,
+            sentOk: sent.ok,
+            evOk: ev.ok,
+            notifId: notif.notification.id,
+            updCron: upd.schedule.cron,
+            pausedEnabled: paused.schedule.enabled,
+            agentNames: disc.agents.map((a) => a.name).sort(),
+            memStrCount: memStr.count,
+            memObjCount: memObj.count,
+            inboxCount: box.items.length,
+            boxSingleTitle: boxSingle.item?.title,
+            schedPausedCount: schedPaused.count,
+            peersOk: peersList.ok,
+            outboxOk: peersOutbox.ok,
+            flushOk: peersFlush.ok,
+            renamedTitle: ren.title,
+            handoffGen: ho.agent.generation,
+            archivedOk: arch.ok,
+            unregOk: unreg.ok,
+            delSchedOk: delSched.ok,
+          };
+        `,
+      });
+      assert.equal(allNsRes.data.ok, true, `Full namespace hub_exec failed: ${allNsRes.data.error}`);
+      assert.deepEqual(allNsRes.data.logs, ['starting full namespace check']);
+      const r = allNsRes.data.result;
+      assert.equal(r.statusOk, true);
+      assert.equal(r.sentOk, true);
+      assert.equal(r.evOk, true);
+      assert.equal(r.updCron, '15 10 * * *');
+      assert.equal(r.pausedEnabled, false);
+      assert.deepEqual(r.agentNames, ['cm-lead', 'cm-worker']);
+      assert.equal(r.memStrCount, 1);
+      assert.equal(r.memObjCount, 1);
+      assert.equal(r.inboxCount, 1);
+      assert.equal(r.boxSingleTitle, 'CM Notice');
+      assert.equal(r.schedPausedCount, 1);
+      assert.equal(r.peersOk, true);
+      assert.equal(r.outboxOk, true);
+      assert.equal(r.flushOk, true);
+      assert.equal(r.renamedTitle, 'Renamed CM Worker');
+      assert.equal(r.handoffGen, 2);
+      assert.equal(r.archivedOk, true);
+      assert.equal(r.unregOk, true);
+      assert.equal(r.delSchedOk, true);
+      assert.equal(cmRenamed.length, 1);
+      assert.equal(cmArchived.length, 1);
+
+      // 29e. Error handling & edge cases (empty/missing code, syntax error, ReferenceError, rejected promise, BigInt, circular, undefined, function return, noisy logs, >24KB truncation)
+      const emptyCodeRes = await cmMcp.callTool('hub_exec', { code: '   ' });
+      assert.equal(emptyCodeRes.data.ok, false);
+      assert.match(String(emptyCodeRes.data.error || ''), /code is required/i);
+
+      const missingCodeRes = await cmMcp.callTool('hub_exec', {});
+      assert.equal(missingCodeRes.data.ok, false);
+
+      const syntaxErrRes = await cmMcp.callTool('hub_exec', { code: 'const x = ;' });
+      assert.equal(syntaxErrRes.data.ok, false);
+      assert.match(String(syntaxErrRes.data.error || ''), /SyntaxError/i);
+
+      const refErrRes = await cmMcp.callTool('hub_exec', { code: 'return undeclaredIdentifier;' });
+      assert.equal(refErrRes.data.ok, false);
+      assert.match(String(refErrRes.data.error || ''), /ReferenceError/i);
+
+      const rejRes = await cmMcp.callTool('hub_exec', { code: 'await Promise.reject(new Error("boom-async"));' });
+      assert.equal(rejRes.data.ok, false);
+      assert.match(String(rejRes.data.error || ''), /boom-async/);
+
+      const bigIntRes = await cmMcp.callTool('hub_exec', { code: 'return { n: 42n };' });
+      assert.equal(bigIntRes.data.ok, false);
+      assert.match(String(bigIntRes.data.error || ''), /not JSON-serializable/i);
+
+      const circularRes = await cmMcp.callTool('hub_exec', { code: 'const a = {}; a.self = a; return a;' });
+      assert.equal(circularRes.data.ok, false);
+      assert.match(String(circularRes.data.error || ''), /not JSON-serializable/i);
+
+      const fnRetRes = await cmMcp.callTool('hub_exec', { code: 'return () => 123;' });
+      assert.equal(fnRetRes.data.ok, false);
+      assert.match(String(fnRetRes.data.error || ''), /not JSON-serializable/i);
+
+      const undefRetRes = await cmMcp.callTool('hub_exec', { code: 'await hub.status();' });
+      assert.equal(undefRetRes.data.ok, true);
+      assert.equal(undefRetRes.data.result, null);
+
+      const noisyLogsRes = await cmMcp.callTool('hub_exec', {
+        code: 'for (let i = 0; i < 200; i++) console.log("line-" + i + "-" + "X".repeat(100)); return { ok: true };',
+      });
+      assert.equal(noisyLogsRes.data.ok, true);
+      assert.ok(noisyLogsRes.data.logs.length <= 50, 'console.log capture must be bounded to <= 50 lines');
+
+      const hugeRes = await cmMcp.callTool('hub_exec', { code: 'return { blob: "Z".repeat(40000) };' });
+      assert.equal(hugeRes.data.ok, true);
+      assert.equal(hugeRes.data.truncated, true, 'Results > 24 KB must be cleanly truncated');
+      assert.ok(hugeRes.data.resultBytes > 24576);
+      assert.match(String(hugeRes.data.hint || ''), /filter|slice|24 KB/i);
+
+      // 29f. Adversarial sandbox isolation checks (no process/require/fetch/eval/Function/constructor-chain escapes)
+      const sandboxProbes = await cmMcp.callTool('hub_exec', {
+        code: `
+          const checks = {
+            hasProcess: typeof process !== "undefined",
+            hasRequire: typeof require !== "undefined",
+            hasFetch: typeof fetch !== "undefined",
+            hasGlobalProcess: typeof globalThis.process !== "undefined",
+            hasBridgeGlobal: typeof __bridge !== "undefined",
+          };
+          const tryEscape = (fn) => {
+            try { fn(); return "ESCAPED"; } catch (e) { return "BLOCKED:" + (e.name || "Error"); }
+          };
+          checks.evalBlock = tryEscape(() => eval("1+1"));
+          checks.functionBlock = tryEscape(() => Function("return process")());
+          checks.objCtorBlock = tryEscape(() => ({}).constructor.constructor("return process")());
+          checks.hubFnCtorBlock = tryEscape(() => hub.status.constructor.constructor("return process")());
+          const p = hub.status();
+          checks.promiseCtorBlock = tryEscape(() => p.constructor.constructor("return process")());
+          await p;
+          return checks;
+        `,
+      });
+      assert.equal(sandboxProbes.data.ok, true, `Sandbox probe failed: ${sandboxProbes.data.error}`);
+      const sc = sandboxProbes.data.result;
+      assert.equal(sc.hasProcess, false);
+      assert.equal(sc.hasRequire, false);
+      assert.equal(sc.hasFetch, false);
+      assert.equal(sc.hasGlobalProcess, false);
+      assert.equal(sc.hasBridgeGlobal, false);
+      assert.ok(sc.evalBlock.startsWith('BLOCKED:'), `eval must be blocked, got ${sc.evalBlock}`);
+      assert.ok(sc.functionBlock.startsWith('BLOCKED:'), `Function() must be blocked, got ${sc.functionBlock}`);
+      assert.ok(sc.objCtorBlock.startsWith('BLOCKED:'), `({}).constructor.constructor must be blocked, got ${sc.objCtorBlock}`);
+      assert.ok(sc.hubFnCtorBlock.startsWith('BLOCKED:'), `hub.status.constructor.constructor must be blocked, got ${sc.hubFnCtorBlock}`);
+      assert.ok(sc.promiseCtorBlock.startsWith('BLOCKED:'), `Promise.constructor.constructor must be blocked, got ${sc.promiseCtorBlock}`);
+
+      // 29g. Timeout enforcement: sync infinite loop AND async hung promise
+      const syncLoopRes = await cmMcp.callTool('hub_exec', { code: 'while (true) {}', timeoutMs: 1000 });
+      assert.equal(syncLoopRes.data.ok, false, 'Synchronous infinite loop must time out');
+      assert.match(String(syncLoopRes.data.error || ''), /timed out/i);
+
+      const asyncHangRes = await cmMcp.callTool('hub_exec', { code: 'await new Promise(() => {});', timeoutMs: 1000 });
+      assert.equal(asyncHangRes.data.ok, false, 'Hung async promise must time out');
+      assert.match(String(asyncHangRes.data.error || ''), /timed out/i);
+
+      // 29h. Docs parity check: every `hub.<...>(...)` method documented in skills/personal-hub/SKILL.md, docs/code-mode.md, and hub.help() exists as a function on runtime `hub`
+      const skillDoc = readFileSync(join(ROOT, 'skills', 'personal-hub', 'SKILL.md'), 'utf8');
+      const codeModeDoc = readFileSync(join(ROOT, 'docs', 'code-mode.md'), 'utf8');
+      const { HUB_HELP_TOPICS } = await import(pathToFileURL(MCP_CODE_MODE_MJS).href);
+      const helpBlob = JSON.stringify(HUB_HELP_TOPICS);
+      const methodPaths = new Set();
+      for (const blob of [skillDoc, codeModeDoc, helpBlob]) {
+        for (const m of blob.matchAll(/\bhub\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?)\s*\(/g)) {
+          methodPaths.add(m[1]);
+        }
+      }
+      assert.ok(methodPaths.size >= 20, `Expected >= 20 documented hub.* methods, found ${methodPaths.size}`);
+      const parityRes = await cmMcp.callTool('hub_exec', {
+        code: `
+          const paths = ${JSON.stringify([...methodPaths])};
+          const missing = [];
+          for (const p of paths) {
+            const parts = p.split('.');
+            let cur = hub;
+            for (const part of parts) cur = cur ? cur[part] : undefined;
+            if (typeof cur !== 'function') missing.push(p);
+          }
+          return { checked: paths.length, missing };
+        `,
+      });
+      assert.equal(parityRes.data.ok, true);
+      assert.deepEqual(parityRes.data.result.missing, [], `Documented hub.* methods missing from runtime SDK: ${JSON.stringify(parityRes.data.result.missing)}`);
+    } finally {
+      if (cmMcp) await cmMcp.close().catch(() => {});
+      cmHub.stop();
+    }
+
+    console.log('[test-isolated] Hybrid Code Mode (hub_exec: all SDK namespaces, chaining, env auto-fill, hub.help(), errors, adversarial sandbox, sync/async timeouts & docs parity) verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

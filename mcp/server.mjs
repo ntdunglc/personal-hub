@@ -11,6 +11,11 @@ import { matchTopic } from '../core/cron.mjs';
 import { maskToken } from '../core/federation.mjs';
 import { createMemoryIndex } from '../core/memory.mjs';
 import { readStoreSnapshot } from '../core/store.mjs';
+import {
+  DEFAULT_HUB_EXEC_TIMEOUT_MS,
+  HUB_EXEC_SDK_SIGNATURE,
+  executeHubCode,
+} from './code-mode.mjs';
 
 const PKG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 const AGY_DEFAULT_DIR = join(homedir(), '.gemini', 'antigravity', 'personal-hub');
@@ -552,6 +557,25 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'hub_exec',
+    description: HUB_EXEC_SDK_SIGNATURE,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['code'],
+      properties: {
+        code: {
+          type: 'string',
+          description: 'Async JavaScript body executed as `async (hub, env) => { <code> }` inside an isolated VM against local Personal Hub IPC. Return a JSON-serializable value (24 KB cap). Call `hub.help(topic?)` for inline SDK docs.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: `Optional execution timeout in milliseconds (default: ${DEFAULT_HUB_EXEC_TIMEOUT_MS}, clamped 1000..120000).`,
+        },
+      },
+    },
+  },
 ];
 
 const TOOL_TO_OP = {
@@ -959,6 +983,7 @@ const MCP_INITIALIZE_INSTRUCTIONS = [
   '- hub_memory_search({ mode?: "search"|"outline"|"stats", query?, agent?, path?, dirs?, limit?, full? }): supports uppercase OR / AND / NOT operators.',
   '- hub_peers({ op?: "status"|"list"|"add"|"remove"|"ping"|"outbox"|"flush", name?, url?, token?, status?, limit? }).',
   '- hub_send_file({ peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }).',
+  '- hub_exec({ code, timeoutMs? }): Hybrid Code Mode — run async JS (`async (hub, env) => { <code> }`) in an isolated VM to chain, filter, and project multiple Hub calls in one turn. SDK: hub.help(topic?), hub.status(), hub.agents.{discover,register,unregister,handoff,send}, hub.sessions.{spawn,archive,rename}, hub.schedules.{list,create,update,manage}, hub.inbox.{list,get}, hub.memory.{search,outline,stats}, hub.peers.{list,status,ping,outbox,flush,sendFile}, hub.events.emit, hub.notifyUser, plus read-only env.{conversationId,projectId,dataDir}. Always unwrap response keys (e.g. `(await hub.agents.discover()).agents`, `(await hub.inbox.list()).items`, `(await hub.memory.search(q)).results`, `(await hub.schedules.list()).schedules`, `(await hub.peers.list()).peers`).',
 ].join('\n');
 
 function isVerboseRequested(args = {}) {
@@ -1160,6 +1185,43 @@ async function handleRequest(msg) {
     if (method === 'tools/call') {
       const toolName = params?.name;
       const args = params?.arguments || {};
+
+      if (toolName === 'hub_exec') {
+        const allowAgyEnv = process.env.PERSONAL_HUB_HOST === 'antigravity' || !IS_ISOLATED_NON_AGY_DIR;
+        const envSessionId = process.env.PERSONAL_HUB_SESSION_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_CONVERSATION_ID : '');
+        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_PROJECT_ID : '');
+        const opToTool = Object.fromEntries(Object.entries(TOOL_TO_OP).map(([t, o]) => [o, t]));
+        const execOut = await executeHubCode({
+          code: args.code,
+          timeoutMs: args.timeoutMs,
+          env: {
+            conversationId: envSessionId || '',
+            projectId: envProjectId || '',
+            dataDir: DATA_DIR,
+          },
+          callOp: async (opName, opParams) => {
+            try {
+              return await callHubDaemon(opName, opParams);
+            } catch {
+              if (opName === 'listOutbox') {
+                return offlineFallback('hub_peers', { ...opParams, op: 'outbox' });
+              }
+              const fallbackTool = opToTool[opName] || '';
+              return offlineFallback(fallbackTool, opParams);
+            }
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: execOut?.ok === false,
+            content: [{ type: 'text', text: serializeMcpPayload(execOut) }],
+          },
+        });
+        return;
+      }
+
       const op = TOOL_TO_OP[toolName];
       if (!op) {
         send({

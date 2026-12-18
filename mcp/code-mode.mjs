@@ -1,0 +1,567 @@
+// Hybrid Code Mode sandbox for Personal Hub MCP (`hub_exec`).
+// Runs an async JS body inside an isolated Node vm context (codeGeneration disabled,
+// no process/require/fs/fetch/host-prototype escapes) with a typed `hub.*` client
+// mapped 100% to existing Personal Hub IPC operations.
+
+import vm from 'node:vm';
+
+export const DEFAULT_HUB_EXEC_TIMEOUT_MS = 30000;
+export const MIN_HUB_EXEC_TIMEOUT_MS = 1000;
+export const MAX_HUB_EXEC_TIMEOUT_MS = 120000;
+export const DEFAULT_HUB_EXEC_MAX_RESULT_BYTES = 24 * 1024;
+
+export const HUB_EXEC_SDK_SIGNATURE = [
+  'Run async JS (`async (hub, env) => { <code> }`) against the local Personal Hub in one tool call to chain, filter, aggregate, or project results without bloating context. Return a JSON-serializable value (24 KB cap). Call `hub.help(topic?)` for inline docs.',
+  '',
+  '```ts',
+  'env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>',
+  'hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env"): HelpDoc',
+  'hub.status(): Promise<{ ok, running, adapter, counts, federation }>',
+  'hub.agents.discover(filter?: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }): Promise<{ ok, count, total, agents: Agent[], peerErrors? }>',
+  'hub.agents.register(opts: { name, conversationId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, homeDir?, status?, ttlMinutes? }): Promise<{ ok, agent }>',
+  'hub.agents.unregister(name: string, opts?: { archive?, cleanupSchedules? }): Promise<{ ok, removed }>',
+  'hub.agents.handoff(opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }): Promise<{ ok, agent }>',
+  'hub.agents.send(opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }): Promise<{ ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }>',
+  'hub.sessions.spawn(opts: { prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }): Promise<{ ok, sessionId, conversationId, projectId?, registeredAgent? }>',
+  'hub.sessions.archive(opts: { target?|sessionId?, archived?, unregister?, cleanupSchedules? }): Promise<{ ok, sessionId, archived }>',
+  'hub.sessions.rename(opts: { target?|sessionId?, title }): Promise<{ ok, sessionId, title }>',
+  'hub.schedules.list(filter?: { enabled?, triggerType?, action?, targetAgent?, query? }): Promise<{ ok, count, schedules: Schedule[] }>',
+  'hub.schedules.create(opts): Promise<{ ok, schedule }>',
+  'hub.schedules.update(idOrName: string, patch: { name?, cron?, timezone?, runAt?, eventTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }): Promise<{ ok, updated: string[], schedule }>',
+  'hub.schedules.manage(idOrName: string, op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete", opts?): Promise<{ ok, schedule?, deleted?, execution? }>',
+  'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit? }): Promise<{ ok, unreadCount, total, items: Notification[] }>',
+  'hub.inbox.get(id: string): Promise<{ ok, item: Notification|null }>',
+  'hub.memory.search(query: string | { query, agent?, dirs?, limit?, full? }, opts?: { agent?, dirs?, limit?, full? }): Promise<{ ok, query, ftsQuery, count, total, results: MemoryHit[] }>',
+  'hub.memory.outline(opts?: { agent?, path?, dirs? }): Promise<{ ok, files }>',
+  'hub.memory.stats(opts?: { agent?, dirs?, oversizedLines? }): Promise<{ ok, summary, files }>',
+  'hub.peers.list(): Promise<{ ok, count, federation, peers: Peer[] }>',
+  'hub.peers.ping(name?: string): Promise<{ ok, count, results }>',
+  'hub.peers.outbox(filter?: { peer?, status?, limit? }): Promise<{ ok, queuedCount, queuedByPeer, count, items }>',
+  'hub.peers.flush(peer?: string): Promise<{ ok, attempted, delivered, expired, failed, remaining, peers }>',
+  'hub.peers.sendFile(opts: { peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }): Promise<{ ok, transferId, bytes, sha256, remotePath }>',
+  'hub.events.emit(topic: string, opts?: { title?, message?, from?, payload?, notifyUser? }): Promise<{ ok, event, woken }>',
+  'hub.notifyUser(opts: { title?, subtitle?, message?, from?, replyTo?, items?, sound?, macos?, threadId? }): Promise<{ ok, notification, macos? }>',
+  '```',
+].join('\n');
+
+export const HUB_HELP_TOPICS = {
+  overview: {
+    summary: 'Personal Hub Code Mode (`hub_exec`) runs async JS in an isolated VM against local Personal Hub IPC. Always unwrap response fields (e.g. `(await hub.agents.discover()).agents`).',
+    namespaces: ['status', 'agents', 'sessions', 'schedules', 'inbox', 'memory', 'peers', 'events', 'notifyUser', 'env'],
+    tip: 'Call hub.help("<namespace>") for exact method signatures, return keys, and copy-pasteable recipes.',
+    returnShapes: {
+      'hub.status()': '{ ok, running, adapter, counts, federation }',
+      'hub.agents.discover()': '{ ok, count, total, agents, peerErrors? }',
+      'hub.schedules.list()': '{ ok, count, schedules }',
+      'hub.inbox.list()': '{ ok, unreadCount, total, items }',
+      'hub.memory.search()': '{ ok, query, ftsQuery, count, total, results }',
+      'hub.peers.list()': '{ ok, count, federation, peers }',
+      'hub.peers.outbox()': '{ ok, queuedCount, queuedByPeer, count, items }',
+    },
+  },
+  agents: {
+    methods: {
+      'hub.agents.discover(filter?)': 'Filter: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, query?, includePeers?, peer?, fresh?, compact?, limit?, offset? }. Returns { ok, count, total, agents, peerErrors? }.',
+      'hub.agents.register(opts)': 'Register/heartbeat agent. Auto-fills conversationId & projectId from env when omitted. Returns { ok, agent }.',
+      'hub.agents.unregister(name, opts?)': 'Opts: { archive?: boolean, cleanupSchedules?: boolean }. Returns { ok, removed }.',
+      'hub.agents.handoff(opts)': 'Opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }. Returns { ok, agent }.',
+      'hub.agents.send(opts)': 'Opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }. Supports "<peer>:<agent>". Returns { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }.',
+    },
+    example: 'const { agents } = await hub.agents.discover({ includePeers: true }); return agents.map(a => ({ name: a.name, role: a.role, status: a.effectiveStatus }));',
+  },
+  sessions: {
+    methods: {
+      'hub.sessions.spawn(opts)': 'Opts: { prompt, title?, model?, profile?, projectId?, runtime?, from?, registerAs? }. Auto-fills projectId from env when omitted. Returns { ok, sessionId, conversationId, projectId?, registeredAgent? }.',
+      'hub.sessions.archive(targetOrOpts, opts?)': 'Accepts ({ target|sessionId, archived?, unregister?, cleanupSchedules? }) or (target, opts). Returns { ok, sessionId, archived }.',
+      'hub.sessions.rename(targetOrOpts, title?)': 'Accepts ({ target|sessionId, title }) or (target, title). Returns { ok, sessionId, title }.',
+    },
+    example: 'return await hub.sessions.rename("my-worker", "Clean Sidebar Title");',
+  },
+  schedules: {
+    methods: {
+      'hub.schedules.list(filter?)': 'Optional client filter: { enabled?, triggerType?, action?, targetAgent?, query? }. Returns { ok, count, schedules }.',
+      'hub.schedules.create(opts)': 'Create cron/once/event/watcher schedule. Returns { ok, schedule }.',
+      'hub.schedules.update(idOrName, patch)': 'Update mutable fields in-place ({ name?, cron?, timezone?, runAt?, eventTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }). Returns { ok, updated, schedule }.',
+      'hub.schedules.manage(idOrName, op, opts?)': 'op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete". Returns { ok, schedule?, deleted?, execution? }.',
+    },
+    example: 'const { schedules } = await hub.schedules.list({ enabled: true }); return schedules.map(s => ({ id: s.id, name: s.name, trigger: s.cron || s.runAt || s.eventTopic, status: s.lastStatus }));',
+  },
+  inbox: {
+    methods: {
+      'hub.inbox.list(filter?)': 'Filter: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit? }. Returns { ok, unreadCount, total, items }.',
+      'hub.inbox.get(id)': 'Lookup a single notification by exact ID. Returns { ok, item }.',
+    },
+    example: 'const { items } = await hub.inbox.list({ threadId: "my-thread", limit: 20 }); return items.map(i => ({ id: i.id, from: i.from, title: i.title, text: i.message.slice(0, 200) }));',
+  },
+  memory: {
+    methods: {
+      'hub.memory.search(queryOrOpts, opts?)': 'Accepts (queryString, { agent?, dirs?, limit?, full? }) or ({ query, ... }). Supports uppercase OR / AND / NOT operators. Returns { ok, query, ftsQuery, count, total, results }.',
+      'hub.memory.outline(opts?)': 'Opts: { agent?, path?, dirs? }. Returns { ok, files }.',
+      'hub.memory.stats(opts?)': 'Opts: { agent?, dirs?, oversizedLines? }. Returns { ok, summary, files }.',
+    },
+    example: 'const { results } = await hub.memory.search("archive.ph OR archive_today", { limit: 5 }); return results.map(r => ({ agent: r.agent, file: r.relPath, heading: r.headingPath, snippet: r.snippet }));',
+  },
+  peers: {
+    methods: {
+      'hub.peers.list()': 'Returns { ok, count, federation, peers } (each peer has name, url, lastSeenAt, lastError, queuedCount).',
+      'hub.peers.status()': 'Returns { ok, federation, peers }.',
+      'hub.peers.ping(name?)': 'Ping one or all enabled peers. Returns { ok, count, results }.',
+      'hub.peers.outbox(filter?)': 'Filter: { peer?, status?, limit? }. Returns { ok, queuedCount, queuedByPeer, count, items }.',
+      'hub.peers.flush(peer?)': 'Force immediate FIFO retry for one or all peers. Returns { ok, attempted, delivered, expired, failed, remaining, peers }.',
+      'hub.peers.sendFile(opts)': 'Stream local file to peer. Opts: { peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }. Returns { ok, transferId, bytes, sha256, remotePath }.',
+    },
+    example: 'const [p, ob] = await Promise.all([hub.peers.list(), hub.peers.outbox({ status: "queued" })]); return { peers: p.peers.map(x => ({ name: x.name, queued: x.queuedCount, err: x.lastError })), queued: ob.queuedCount };',
+  },
+  events: {
+    methods: {
+      'hub.events.emit(topicOrOpts, opts?)': 'Accepts (topic, { title?, message?, from?, payload?, notifyUser? }) or ({ topic, ... }). Returns { ok, event, woken }.',
+    },
+    example: 'return await hub.events.emit("build.done", { title: "Build green", message: "All tests passed", from: "ci-worker" });',
+  },
+  notifyUser: {
+    methods: {
+      'hub.notifyUser(opts)': 'Opts: { title?, subtitle?, message?, from?, replyTo?, items?, sound?, macos?, threadId? }. Returns { ok, notification, macos? }.',
+    },
+    example: 'return await hub.notifyUser({ title: "Ready for review", message: "PR #42 passed checks.", from: "ci-worker" });',
+  },
+  env: {
+    fields: {
+      'env.conversationId': 'Current session/conversation ID from host environment (auto-filled on hub.agents.register when omitted).',
+      'env.projectId': 'Current project ID from host environment (auto-filled on hub.agents.register and hub.sessions.spawn when omitted).',
+      'env.dataDir': 'Resolved Personal Hub DATA_DIR path.',
+    },
+  },
+};
+
+export function getHubHelp(topic) {
+  const raw = String(topic || '').trim();
+  if (!raw) return HUB_HELP_TOPICS.overview;
+  const low = raw.toLowerCase();
+  const aliasMap = {
+    status: 'overview',
+    agent: 'agents',
+    agents: 'agents',
+    session: 'sessions',
+    sessions: 'sessions',
+    schedule: 'schedules',
+    schedules: 'schedules',
+    inbox: 'inbox',
+    notifications: 'inbox',
+    memory: 'memory',
+    peer: 'peers',
+    peers: 'peers',
+    outbox: 'peers',
+    event: 'events',
+    events: 'events',
+    notify: 'notifyUser',
+    notifyuser: 'notifyUser',
+    env: 'env',
+  };
+  const key = aliasMap[low] || raw;
+  if (Object.prototype.hasOwnProperty.call(HUB_HELP_TOPICS, key)) {
+    return { topic: key, ...HUB_HELP_TOPICS[key] };
+  }
+  return {
+    error: `Unknown help topic "${raw}"`,
+    availableTopics: Object.keys(HUB_HELP_TOPICS),
+  };
+}
+
+const ALLOWED_BRIDGE_OPS = new Set([
+  'status',
+  'discoverAgents',
+  'registerAgent',
+  'unregisterAgent',
+  'handoffAgent',
+  'sendToAgent',
+  'spawnSession',
+  'archiveSession',
+  'renameSession',
+  'listSchedules',
+  'createSchedule',
+  'manageSchedule',
+  'inbox',
+  'memorySearch',
+  'peers',
+  'listOutbox',
+  'flushOutbox',
+  'sendFile',
+  'emitEvent',
+  'notifyUser',
+]);
+
+// Bootstrap runs strictly inside the guest VM realm so every `hub.*` method and returned Promise
+// belongs to the guest realm (no host-function or host-object prototypes ever reach user code).
+const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
+  'use strict';
+  const env = Object.freeze(JSON.parse(__envJson));
+  const helpTopics = JSON.parse(__helpJson);
+  const logs = [];
+  let logBytes = 0;
+  const MAX_LOG_LINES = 50;
+  const MAX_LOG_BYTES = 8192;
+
+  function formatLogArg(v) {
+    if (typeof v === 'string') return v;
+    if (v === undefined) return 'undefined';
+    if (v === null) return 'null';
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    try { return JSON.stringify(v); } catch { return String(v); }
+  }
+
+  function pushLog(prefix, args) {
+    if (logs.length >= MAX_LOG_LINES || logBytes >= MAX_LOG_BYTES) return;
+    const line = (prefix ? prefix + ' ' : '') + Array.from(args).map(formatLogArg).join(' ');
+    const clipped = line.length > 500 ? line.slice(0, 499) + '…' : line;
+    logs.push(clipped);
+    logBytes += clipped.length;
+  }
+
+  const sandboxConsole = Object.freeze({
+    log: function() { pushLog('', arguments); },
+    info: function() { pushLog('', arguments); },
+    warn: function() { pushLog('[warn]', arguments); },
+    error: function() { pushLog('[error]', arguments); },
+  });
+
+  async function rpc(op, params) {
+    const raw = await __bridge(op, JSON.stringify(params === undefined ? {} : params));
+    const envelope = JSON.parse(raw);
+    if (!envelope.ok) {
+      throw new Error(envelope.error || ('Hub op "' + op + '" failed'));
+    }
+    return envelope.value;
+  }
+
+  function help(topic) {
+    const raw = String(topic || '').trim();
+    if (!raw) return helpTopics.overview;
+    const low = raw.toLowerCase();
+    const aliasMap = {
+      status: 'overview',
+      agent: 'agents',
+      agents: 'agents',
+      session: 'sessions',
+      sessions: 'sessions',
+      schedule: 'schedules',
+      schedules: 'schedules',
+      inbox: 'inbox',
+      notifications: 'inbox',
+      memory: 'memory',
+      peer: 'peers',
+      peers: 'peers',
+      outbox: 'peers',
+      event: 'events',
+      events: 'events',
+      notify: 'notifyUser',
+      notifyuser: 'notifyUser',
+      env: 'env',
+    };
+    const key = aliasMap[low] || raw;
+    if (Object.prototype.hasOwnProperty.call(helpTopics, key)) {
+      return Object.assign({ topic: key }, helpTopics[key]);
+    }
+    return { error: 'Unknown help topic "' + raw + '"', availableTopics: Object.keys(helpTopics) };
+  }
+
+  const hub = Object.freeze({
+    help,
+    status: async () => rpc('status', {}),
+    agents: Object.freeze({
+      discover: async (filter) => rpc('discoverAgents', filter || {}),
+      register: async (opts) => rpc('registerAgent', opts || {}),
+      unregister: async (nameOrOpts, opts) => {
+        if (typeof nameOrOpts === 'string') return rpc('unregisterAgent', Object.assign({}, opts || {}, { name: nameOrOpts }));
+        return rpc('unregisterAgent', nameOrOpts || {});
+      },
+      handoff: async (opts) => rpc('handoffAgent', opts || {}),
+      send: async (opts) => rpc('sendToAgent', opts || {}),
+    }),
+    sessions: Object.freeze({
+      spawn: async (opts) => rpc('spawnSession', opts || {}),
+      archive: async (targetOrOpts, opts) => {
+        if (typeof targetOrOpts === 'string') return rpc('archiveSession', Object.assign({}, opts || {}, { target: targetOrOpts }));
+        return rpc('archiveSession', targetOrOpts || {});
+      },
+      rename: async (targetOrOpts, title) => {
+        if (typeof targetOrOpts === 'string') return rpc('renameSession', { target: targetOrOpts, title });
+        return rpc('renameSession', targetOrOpts || {});
+      },
+    }),
+    schedules: Object.freeze({
+      list: async (filter) => {
+        const res = await rpc('listSchedules', {});
+        if (!filter || typeof filter !== 'object' || !Array.isArray(res && res.schedules)) return res;
+        let list = res.schedules;
+        if (filter.enabled !== undefined) list = list.filter((s) => Boolean(s.enabled) === Boolean(filter.enabled));
+        if (filter.triggerType) {
+          const tt = String(filter.triggerType).trim().toLowerCase();
+          list = list.filter((s) => String(s.triggerType || '').toLowerCase() === tt);
+        }
+        if (filter.action) {
+          const act = String(filter.action).trim().toLowerCase();
+          list = list.filter((s) => String(s.action || '').toLowerCase() === act);
+        }
+        if (filter.targetAgent) {
+          const ta = String(filter.targetAgent).trim().replace(/^@+/, '').toLowerCase();
+          list = list.filter((s) => String(s.targetAgent || '').trim().replace(/^@+/, '').toLowerCase() === ta);
+        }
+        if (filter.query) {
+          const q = String(filter.query).trim().toLowerCase();
+          list = list.filter((s) => [s.id, s.name, s.cron, s.eventTopic, s.targetAgent, s.prompt].join(' ').toLowerCase().includes(q));
+        }
+        return Object.assign({}, res, { count: list.length, schedules: list });
+      },
+      create: async (opts) => rpc('createSchedule', opts || {}),
+      update: async (idOrObj, patch) => {
+        if (typeof idOrObj === 'string') {
+          return rpc('manageSchedule', Object.assign({}, patch || {}, { id: idOrObj, op: 'update' }));
+        }
+        return rpc('manageSchedule', Object.assign({}, idOrObj || {}, { op: 'update' }));
+      },
+      manage: async (idOrObj, op, opts) => {
+        if (typeof idOrObj === 'string') {
+          return rpc('manageSchedule', Object.assign({}, opts || {}, { id: idOrObj, op }));
+        }
+        return rpc('manageSchedule', idOrObj || {});
+      },
+    }),
+    inbox: Object.freeze({
+      list: async (filter) => rpc('inbox', filter || {}),
+      get: async (id) => {
+        const res = await rpc('inbox', { id: String(id || '').trim(), limit: 1 });
+        const item = Array.isArray(res && res.items) && res.items.length ? res.items[0] : null;
+        return { ok: Boolean(res && res.ok), item };
+      },
+    }),
+    memory: Object.freeze({
+      search: async (queryOrOpts, opts) => {
+        if (typeof queryOrOpts === 'string') {
+          return rpc('memorySearch', Object.assign({}, opts || {}, { mode: 'search', query: queryOrOpts }));
+        }
+        return rpc('memorySearch', Object.assign({ mode: 'search' }, queryOrOpts || {}));
+      },
+      outline: async (opts) => rpc('memorySearch', Object.assign({}, opts || {}, { mode: 'outline' })),
+      stats: async (opts) => rpc('memorySearch', Object.assign({}, opts || {}, { mode: 'stats' })),
+    }),
+    peers: Object.freeze({
+      list: async () => rpc('peers', { op: 'list' }),
+      status: async () => rpc('peers', { op: 'status' }),
+      ping: async (name) => rpc('peers', name ? { op: 'ping', name } : { op: 'ping' }),
+      outbox: async (filter) => rpc('listOutbox', filter || {}),
+      flush: async (peerOrOpts) => {
+        if (typeof peerOrOpts === 'string') return rpc('flushOutbox', { peer: peerOrOpts, force: true });
+        return rpc('flushOutbox', Object.assign({ force: true }, peerOrOpts || {}));
+      },
+      sendFile: async (opts) => rpc('sendFile', opts || {}),
+    }),
+    events: Object.freeze({
+      emit: async (topicOrOpts, opts) => {
+        if (typeof topicOrOpts === 'string') {
+          return rpc('emitEvent', Object.assign({}, opts || {}, { topic: topicOrOpts }));
+        }
+        return rpc('emitEvent', topicOrOpts || {});
+      },
+    }),
+    notifyUser: async (opts) => rpc('notifyUser', opts || {}),
+  });
+
+  return async function runUser(userFn) {
+    try {
+      const result = await userFn(hub, env, sandboxConsole);
+      if (typeof result === 'function' || typeof result === 'symbol') {
+        return JSON.stringify({
+          ok: false,
+          error: 'Return value is not JSON-serializable (' + typeof result + ')',
+          logs,
+        });
+      }
+      let resultJson;
+      try {
+        resultJson = JSON.stringify(result === undefined ? null : result);
+      } catch (serErr) {
+        return JSON.stringify({
+          ok: false,
+          error: 'Return value is not JSON-serializable: ' + String(serErr && serErr.message ? serErr.message : serErr),
+          logs,
+        });
+      }
+      if (resultJson === undefined) resultJson = 'null';
+      return JSON.stringify({ ok: true, resultJson, logs });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      const name = err && err.name ? String(err.name) : 'Error';
+      const stack = err && err.stack ? String(err.stack).split('\\n').slice(0, 6).join('\\n') : '';
+      return JSON.stringify({
+        ok: false,
+        error: name === 'Error' ? msg : (name + ': ' + msg),
+        stack,
+        logs,
+      });
+    }
+  };
+})`;
+
+const compiledBootstrap = new vm.Script(VM_BOOTSTRAP_SRC, { filename: 'hub_exec_bootstrap.js' });
+const compiledInvoke = new vm.Script(
+  '(() => { const r = __hubExecRun; const f = __hubExecFn; delete globalThis.__hubExecRun; delete globalThis.__hubExecFn; return r(f); })()',
+  { filename: 'hub_exec_invoke.js' }
+);
+
+/**
+ * Execute an async JavaScript body in an isolated VM context against Personal Hub ops.
+ */
+export async function executeHubCode({
+  code,
+  timeoutMs = DEFAULT_HUB_EXEC_TIMEOUT_MS,
+  callOp,
+  env = {},
+  maxResultBytes = DEFAULT_HUB_EXEC_MAX_RESULT_BYTES,
+} = {}) {
+  const src = String(code ?? '').trim();
+  if (!src) return { ok: false, error: 'code is required' };
+  if (typeof callOp !== 'function') return { ok: false, error: 'callOp callback is required' };
+
+  const rawTimeout = Number(timeoutMs);
+  const effectiveTimeout = Number.isFinite(rawTimeout)
+    ? Math.max(MIN_HUB_EXEC_TIMEOUT_MS, Math.min(MAX_HUB_EXEC_TIMEOUT_MS, Math.floor(rawTimeout)))
+    : DEFAULT_HUB_EXEC_TIMEOUT_MS;
+  const effectiveMaxBytes = Number.isFinite(Number(maxResultBytes)) && Number(maxResultBytes) > 0
+    ? Math.floor(Number(maxResultBytes))
+    : DEFAULT_HUB_EXEC_MAX_RESULT_BYTES;
+
+  const envObj = {
+    conversationId: String(env.conversationId || ''),
+    projectId: String(env.projectId || ''),
+    dataDir: String(env.dataDir || ''),
+  };
+
+  let timedOut = false;
+
+  const bridgeCall = async (opName, argsJson) => {
+    if (timedOut) {
+      return JSON.stringify({ ok: false, error: `hub_exec timed out after ${effectiveTimeout}ms` });
+    }
+    const op = String(opName || '').trim();
+    if (!ALLOWED_BRIDGE_OPS.has(op)) {
+      return JSON.stringify({ ok: false, error: `Operation "${op}" is not allowed inside hub_exec` });
+    }
+    let parsedArgs = {};
+    try {
+      const p = argsJson ? JSON.parse(String(argsJson)) : {};
+      parsedArgs = p && typeof p === 'object' && !Array.isArray(p) ? { ...p } : {};
+    } catch {
+      return JSON.stringify({ ok: false, error: `Invalid arguments for "${op}"` });
+    }
+
+    if (op === 'registerAgent') {
+      if (!String(parsedArgs.conversationId || parsedArgs.sessionId || '').trim() && envObj.conversationId) {
+        parsedArgs.conversationId = envObj.conversationId;
+      }
+      if (!String(parsedArgs.projectId || '').trim() && envObj.projectId) {
+        parsedArgs.projectId = envObj.projectId;
+      }
+    } else if (op === 'spawnSession') {
+      const regProjectId = typeof parsedArgs.registerAs === 'object' && parsedArgs.registerAs && !Array.isArray(parsedArgs.registerAs)
+        ? String(parsedArgs.registerAs.projectId || '').trim()
+        : '';
+      if (parsedArgs.projectId === undefined && !regProjectId && envObj.projectId) {
+        parsedArgs.projectId = envObj.projectId;
+      }
+    }
+
+    try {
+      const value = await callOp(op, parsedArgs);
+      return JSON.stringify({ ok: true, value });
+    } catch (err) {
+      return JSON.stringify({ ok: false, error: String(err?.message || err) });
+    }
+  };
+
+  // Fresh isolated VM context with string/wasm code generation disabled
+  const ctx = vm.createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  // Compile user function inside the isolated realm (catches syntax errors cleanly with line info)
+  let userScript;
+  try {
+    userScript = new vm.Script(`(async function(hub, env, console) {\n${src}\n})`, {
+      filename: 'hub_exec.js',
+      lineOffset: -1,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: `SyntaxError: ${err?.message || err}`,
+    };
+  }
+
+  let execPromise;
+  try {
+    const bootstrapFactory = compiledBootstrap.runInContext(ctx, { timeout: effectiveTimeout });
+    const runUser = bootstrapFactory(bridgeCall, JSON.stringify(envObj), JSON.stringify(HUB_HELP_TOPICS));
+    const userFn = userScript.runInContext(ctx, { timeout: effectiveTimeout });
+    ctx.__hubExecRun = runUser;
+    ctx.__hubExecFn = userFn;
+    execPromise = compiledInvoke.runInContext(ctx, { timeout: effectiveTimeout });
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${err?.name || 'Error'}: ${err?.message || err}`,
+    };
+  }
+
+  let timer = null;
+  try {
+    const rawOutcome = await Promise.race([
+      Promise.resolve(execPromise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`hub_exec timed out after ${effectiveTimeout}ms`));
+        }, effectiveTimeout);
+        timer.unref?.();
+      }),
+    ]);
+
+    const outcome = JSON.parse(String(rawOutcome || '{}'));
+    const logs = Array.isArray(outcome.logs) ? outcome.logs : [];
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        error: outcome.error || 'hub_exec runtime error',
+        ...(outcome.stack ? { stack: outcome.stack } : {}),
+        ...(logs.length ? { logs } : {}),
+      };
+    }
+
+    const resultJson = String(outcome.resultJson ?? 'null');
+    const resultBytes = Buffer.byteLength(resultJson, 'utf8');
+    if (resultBytes > effectiveMaxBytes) {
+      return {
+        ok: true,
+        truncated: true,
+        resultBytes,
+        maxBytes: effectiveMaxBytes,
+        preview: `${resultJson.slice(0, 4000)}…`,
+        hint: `Result exceeded ${Math.round(effectiveMaxBytes / 1024)} KB limit; filter, slice, or map only the needed fields inside your hub_exec code.`,
+        ...(logs.length ? { logs } : {}),
+      };
+    }
+
+    const parsedResult = JSON.parse(resultJson);
+    return {
+      ok: true,
+      result: parsedResult,
+      ...(logs.length ? { logs } : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: String(err?.message || err),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

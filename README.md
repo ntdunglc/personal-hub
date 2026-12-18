@@ -78,11 +78,12 @@ personal-hub/
 | `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
 | `hub_schedule_create` | Create a persistent `cron`, `once` (`deleteOnComplete: true` default), `event`, or managed `watcher` schedule (optional `expiresAt` / `endAt`) |
 | `hub_schedule_list` | List all schedules and watchers with next run time, live runtime status, and status |
-| `hub_schedule_manage` | `enable`/`resume`, `disable`/`pause`, `run_now`/`restart`, or `delete` a schedule or watcher |
-| `hub_inbox` | Read recent notifications, events, spawns, and agent messages |
-| `hub_memory_search` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5) |
-| `hub_peers` | Inspect federation status or manage paired peer hubs (`status`, `list`, `add`, `remove`, `ping`; tokens always masked) |
+| `hub_schedule_manage` | `enable`/`resume`, `disable`/`pause`, `update` (mutable fields in place), `run_now`/`restart`, or `delete` a schedule or watcher |
+| `hub_inbox` | Read recent notifications, events, spawns, and agent messages (compact previews by default; `query`, `id`, or `verbose: true`) |
+| `hub_memory_search` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5 with uppercase `OR`/`AND`/`NOT`) |
+| `hub_peers` | Inspect federation status, manage paired peer hubs, or inspect/flush the durable federation outbox (`status`, `list`, `add`, `remove`, `ping`, `outbox`, `flush`; tokens always masked) |
 | `hub_send_file` | Stream a local file directly to a paired peer hub over `:4189` with SHA-256 verification and optional remote agent wake-up |
+| `hub_exec` | Hybrid Code Mode: run async JS (`async (hub, env) => { ... }`) in an isolated VM against typed `hub.*` IPC methods to chain, filter, and project results in one turn (see [docs/code-mode.md](docs/code-mode.md)) |
 
 ## Usage
 
@@ -275,7 +276,7 @@ git clone <repo-url> ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 18 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 19 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
