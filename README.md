@@ -2,6 +2,20 @@
 
 An always-on, runtime-agnostic personal agent hub structured as a clean multi-host monorepo: persistent cron/one-shot/event scheduling, native user & agent-to-agent notifications, standalone session spawning (`hub_spawn_session`), linked session handoffs (`hub_handoff_agent`), collaborative team coordination (`chief-of-staff` · `lead` · `worker`), and pluggable runtime adapters — with **all Antigravity-specific files cleanly encapsulated under `plugins/antigravity/`** alongside room for future host plugins (`plugins/codex/`, `plugins/claude-code/`, etc.).
 
+## Quick Start (Prompt Your Agent)
+
+Copy and paste one prompt into a fresh agent session to install Personal Hub and onboard your Chief of Staff:
+
+**Antigravity:**
+```text
+Install Personal Hub from https://github.com/ntdunglc/personal-hub by cloning it and symlinking plugins/antigravity to ~/.gemini/config/plugins/personal-hub, tell me when to enable Personal Hub in Plugins Manager, and once enabled become my @chief-of-staff using the chief-of-staff and agent-home skills.
+```
+
+**Claude Code / Codex / Cursor / Standalone:**
+```text
+Install Personal Hub from https://github.com/ntdunglc/personal-hub, start the local daemon, connect the personal-hub MCP server and skills for this host, and register yourself as my @chief-of-staff using the chief-of-staff and agent-home skills.
+```
+
 ## Repository Layout
 
 ```text
@@ -284,11 +298,11 @@ WantedBy=default.target
 Clone this repo into your workspace and symlink (or copy) `plugins/antigravity/` into Antigravity's plugins folder:
 
 ```bash
-git clone <repo-url> ~/workspace/personal-hub
+git clone https://github.com/ntdunglc/personal-hub.git ~/workspace/personal-hub
 ln -s ~/workspace/personal-hub/plugins/antigravity ~/.gemini/config/plugins/personal-hub
 ```
 
-When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes the 19 MCP tools via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
+When enabled in Antigravity (`customization://personal-hub`), the encapsulated plugin runs `plugins/antigravity/sidecars/hub/main.mjs` with `adapters/antigravity.mjs`, mounts the Web UI in Antigravity's left sidebar (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`) and Aux Pane (`sidecar://personal-hub/hub/`), exposes Code Mode (`hub_exec` by default; set `PERSONAL_HUB_MCP_MODE=hybrid` to opt into the 18 legacy `hub_*` tools) via `plugins/antigravity/mcp/server.mjs`, resolves all 5 skills through `plugins/antigravity/skills`, and loads `plugins/antigravity/rules/AGENTS.md` automatically.
 
 ## Testing & Safe Reload
 
