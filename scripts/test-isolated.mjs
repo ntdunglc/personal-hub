@@ -178,7 +178,10 @@ function rpc(op, params = {}) {
 }
 
 function createMcpClient(envOverrides = {}, dataDirOverride = tmpDir, serverScript = MCP_MJS, extraArgs = []) {
-  const env = { ...process.env, ...envOverrides };
+  const env = { ...process.env, PERSONAL_HUB_MCP_MODE: 'hybrid', ...envOverrides };
+  if (env.PERSONAL_HUB_MCP_MODE === undefined) {
+    delete env.PERSONAL_HUB_MCP_MODE;
+  }
   if (dataDirOverride !== null && dataDirOverride !== undefined) {
     env.PERSONAL_HUB_DATA_DIR = dataDirOverride;
   } else {
@@ -6466,6 +6469,7 @@ if (op === 'spawn') {
     try {
       cmMcp = createMcpClient(
         {
+          PERSONAL_HUB_MCP_MODE: undefined, // Test true default Code-Mode-Only behavior (1 tool: hub_exec)
           PERSONAL_HUB_HOST: 'antigravity',
           ANTIGRAVITY_CONVERSATION_ID: envConvId,
           ANTIGRAVITY_PROJECT_ID: envProjId,
@@ -6473,12 +6477,63 @@ if (op === 'spawn') {
         cmDir
       );
 
-      // 29a. hub_exec schema includes inline SDK docs & timeoutMs
+      // 29a. Default MCP mode is Code-Mode-Only: strictly 1 tool (`hub_exec`), compact instructions, retired-tool migration hints, and opt-in --mcp-mode=hybrid
+      const cmInit = await cmMcp.request('initialize', { protocolVersion: '2024-11-05' });
+      assert.ok(
+        typeof cmInit.result?.instructions === 'string' &&
+          cmInit.result.instructions.includes('hub_exec') &&
+          cmInit.result.instructions.includes('status.counts') &&
+          !cmInit.result.instructions.includes('hub_schedule_create'),
+        'Default Code Mode initialize instructions must focus on hub_exec and status.counts without legacy tool bloat'
+      );
+
       const cmTools = await cmMcp.request('tools/list');
-      const execTool = (cmTools.result?.tools || []).find((t) => t.name === 'hub_exec');
-      assert.ok(execTool, 'hub_exec must be registered in tools/list');
-      assert.ok(execTool.description.includes('hub.agents.discover') && execTool.description.includes('hub.help'), 'hub_exec description must include typed SDK signature');
+      const cmToolNames = (cmTools.result?.tools || []).map((t) => t.name);
+      assert.deepEqual(cmToolNames, ['hub_exec'], `Default Code Mode tools/list must expose strictly ["hub_exec"], got ${JSON.stringify(cmToolNames)}`);
+      const execTool = cmTools.result.tools[0];
+      assert.ok(
+        execTool.description.includes('hub.agents.discover') &&
+          execTool.description.includes('hub.help') &&
+          execTool.description.includes('onlineAgents'),
+        'hub_exec description must include typed SDK signature and status.counts keys'
+      );
       assert.ok(execTool.inputSchema?.properties?.code && execTool.inputSchema?.properties?.timeoutMs);
+
+      // Calling retired legacy hub_* tools directly in default Code Mode must return an actionable migration hint
+      for (const [legacyTool, expectedHint] of [
+        ['hub_send_to_agent', 'hub.agents.send'],
+        ['hub_status', 'hub.status'],
+        ['hub_register_agent', 'hub.agents.register'],
+        ['hub_schedule_create', 'hub.schedules.create'],
+      ]) {
+        const retiredRes = await cmMcp.callTool(legacyTool, {});
+        assert.equal(retiredRes.isError, true, `${legacyTool} in default code mode must return isError: true`);
+        assert.equal(retiredRes.data.ok, false);
+        assert.equal(retiredRes.data.mode, 'code');
+        assert.ok(String(retiredRes.data.replacement || '').includes(expectedHint), `${legacyTool} replacement must mention ${expectedHint}`);
+        assert.match(String(retiredRes.data.error || ''), /disabled in Code Mode.*hub_exec.*PERSONAL_HUB_MCP_MODE=hybrid/i);
+      }
+
+      // Opt-in CLI --mcp-mode=hybrid (with PERSONAL_HUB_MCP_MODE unset) must expose all 19 tools
+      const hybridCliMcp = createMcpClient({ PERSONAL_HUB_MCP_MODE: undefined }, cmDir, MCP_MJS, ['--mcp-mode=hybrid']);
+      try {
+        const hybridTools = await hybridCliMcp.request('tools/list');
+        const hybridNames = (hybridTools.result?.tools || []).map((t) => t.name);
+        assert.equal(hybridNames.length, 19, `--mcp-mode=hybrid must expose all 19 tools, got ${hybridNames.length}`);
+        assert.ok(hybridNames.includes('hub_exec') && hybridNames.includes('hub_send_to_agent') && hybridNames.includes('hub_status'));
+      } finally {
+        await hybridCliMcp.close().catch(() => {});
+      }
+
+      // Invalid --mcp-mode flag must fail fast with non-zero exit
+      let invalidModeFailed = false;
+      try {
+        execFileSync(process.execPath, [MCP_MJS, '--mcp-mode=invalid'], { stdio: 'pipe' });
+      } catch (err) {
+        invalidModeFailed = true;
+        assert.match(String(err.stderr || ''), /Invalid --mcp-mode/i);
+      }
+      assert.equal(invalidModeFailed, true, 'Invalid --mcp-mode must exit non-zero');
 
       // 29b. hub.help() overview + per-topic docs + inner item shapes + unknown topic
       const helpRes = await cmMcp.callTool('hub_exec', {
@@ -6979,6 +7034,7 @@ if (op === 'spawn') {
                 removedSchedules: unregHidden.removedSchedules,
               },
               items: {
+                StatusCounts: status.counts,
                 Agent: discover.agents.find((a) => a.name === "cm-lead"),
                 Schedule: schedList.schedules.find((s) => s.id === crSched.schedule.id),
                 InboxItem: inboxFull.items[0],

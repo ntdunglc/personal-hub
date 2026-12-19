@@ -209,7 +209,7 @@ async function testClaude({ bin, tmpDir, mockUrl, aimockBin, skipCommandAdapter 
       mcpServers: {
         'personal-hub': {
           command: process.execPath,
-          args: [MCP_MJS, '--data-dir', hubDir],
+          args: [MCP_MJS, '--data-dir', hubDir, '--mcp-mode=hybrid'],
         },
       },
     }),
@@ -359,7 +359,7 @@ async function testCodex({ bin, tmpDir, aimockBin, skipCommandAdapter }) {
         '',
         '[mcp_servers.personal-hub]',
         `command = ${JSON.stringify(process.execPath)}`,
-        `args = [${JSON.stringify(MCP_MJS)}, "--data-dir", ${JSON.stringify(hubDir)}]`,
+        `args = [${JSON.stringify(MCP_MJS)}, "--data-dir", ${JSON.stringify(hubDir)}, "--mcp-mode=hybrid"]`,
         '',
       ].join('\n'),
     );
@@ -481,7 +481,7 @@ async function testPi({ bin, tmpDir, aimockBin, skipCommandAdapter }) {
         mcpServers: {
           'personal-hub': {
             command: process.execPath,
-            args: [MCP_MJS, '--data-dir', hubDir],
+            args: [MCP_MJS, '--data-dir', hubDir, '--mcp-mode=hybrid'],
             exposure: 'direct',
           },
         },

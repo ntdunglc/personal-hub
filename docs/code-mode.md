@@ -1,6 +1,8 @@
-# Personal Hub Hybrid Code Mode (`hub_exec`)
+# Personal Hub Code Mode (`hub_exec`)
 
-`hub_exec` is an opt-in Hybrid Code Mode tool exposed alongside the 18 individual Personal Hub MCP tools. Use individual tools for simple single-step calls (compact by default), and use `hub_exec` when you want to chain multiple Personal Hub calls, run parallel lookups (`Promise.all`), filter/join data in JavaScript, or project only the exact fields you need in one tool turn.
+By default (`PERSONAL_HUB_MCP_MODE=code`, or `--mcp-mode=code`), `personal_hub_mcp` exposes a **single MCP tool**: `hub_exec`. This cuts MCP tool-schema overhead by ~95% while letting agents run single calls, parallel lookups (`Promise.all`), JavaScript filtering/joins, and compact projections in one tool turn.
+
+To re-enable the 18 legacy individual `hub_*` tools alongside `hub_exec` for older MCP clients, set `PERSONAL_HUB_MCP_MODE=hybrid` (or pass `--mcp-mode=hybrid`). In default `code` mode, invoking a retired `hub_*` tool directly returns an actionable error showing the exact `hub_exec` replacement.
 
 ## Signature & Sandbox Guarantees
 
@@ -247,17 +249,18 @@ hub.notifyUser(opts: { title?: string; subtitle?: string; message?: string; from
 
 ### Inner Item Shapes
 ```ts
-Agent:          { name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }
-Schedule:       { id, name, enabled, triggerType, cron?, timezone?, runAt?, eventTopic?, action, targetAgent?, conversationId?, title, prompt, nextRunAt, runCount, lastRunAt, lastStatus, lastError, retryCount, nextRetryAt, expiresAt?, watcherState? }
+StatusCounts:     { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }
+Agent:            { name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }
+Schedule:         { id, name, enabled, triggerType, cron?, timezone?, runAt?, eventTopic?, action, targetAgent?, conversationId?, title, prompt, nextRunAt, runCount, lastRunAt, lastStatus, lastError, retryCount, nextRetryAt, expiresAt?, watcherState? }
 InboxItem:        { id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, replyTo?, userResponse?, delivery?, items?, payload? }
 CompactInboxItem: { id, kind, messageKind?, topic?, from, to, threadId?, inReplyTo?, title, subtitle?, preview, read, createdAt, itemCount?, delivery? }
-MemoryHit:      { agent, relPath, absPath, heading, headingPath, level, tags, startLine, endLine, bytes, score, snippet, body? }
-OutlineFile:    { agent, relPath, absPath, lineCount, size, sections: OutlineSection[] }
-OutlineSection: { heading, headingPath, level, tags, startLine, endLine, bytes }
-StatsFile:      { agent, relPath, absPath, lineCount, sectionCount, size }
-Peer:           { name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount }
-PingResult:     { name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, error? }
-OutboxItem:     { deliveryId, peerName, targetAgent, fromAgent, kind, title, threadId, status, attempts, lastError, createdAt, nextRetryAt, expiresAt, deliveredAt }
+MemoryHit:        { agent, relPath, absPath, heading, headingPath, level, tags, startLine, endLine, bytes, score, snippet, body? }
+OutlineFile:      { agent, relPath, absPath, lineCount, size, sections: OutlineSection[] }
+OutlineSection:   { heading, headingPath, level, tags, startLine, endLine, bytes }
+StatsFile:        { agent, relPath, absPath, lineCount, sectionCount, size }
+Peer:             { name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount }
+PingResult:       { name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, error? }
+OutboxItem:       { deliveryId, peerName, targetAgent, fromAgent, kind, title, threadId, status, attempts, lastError, createdAt, nextRetryAt, expiresAt, deliveredAt }
 ```
 
 ## Recipes

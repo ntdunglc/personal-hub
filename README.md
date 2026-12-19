@@ -24,7 +24,8 @@ personal-hub/
 │   ├── exec.mjs               # Safe spawn helper (shell: false)
 │   └── index.mjs              # createAdapter() resolver & auto-detection
 ├── mcp/
-│   └── server.mjs             # Zero-dependency 18-tool stdio JSON-RPC 2.0 MCP server
+│   ├── server.mjs             # Zero-dependency stdio JSON-RPC 2.0 MCP server (Code Mode default: 1 tool hub_exec; opt-in hybrid: 19 tools)
+│   └── code-mode.mjs          # Isolated Node vm sandbox & typed hub.* SDK for hub_exec
 ├── skills/                    # Single source of truth: 5 runtime-agnostic portable skills
 │   ├── personal-hub/SKILL.md
 │   ├── chief-of-staff/SKILL.md
@@ -63,27 +64,38 @@ personal-hub/
 
 ## MCP Tools (`personal_hub_mcp`)
 
+By default, `personal_hub_mcp` runs in **Code Mode** (`PERSONAL_HUB_MCP_MODE=code`, or `--mcp-mode=code`), exposing a **single MCP tool** — **`hub_exec`** — to cut MCP tool-schema overhead by ~95% while supporting both single-step calls and chained multi-step workflows in one turn (see [docs/code-mode.md](docs/code-mode.md)).
+
+To re-enable the 18 legacy individual `hub_*` tools alongside `hub_exec` for older MCP clients, set `PERSONAL_HUB_MCP_MODE=hybrid` (or pass `--mcp-mode=hybrid`). In default `code` mode, calling any retired `hub_*` tool directly returns an actionable migration hint pointing to the exact `hub_exec` equivalent.
+
+### Default Tool (`PERSONAL_HUB_MCP_MODE=code`)
+
 | Tool | Purpose |
 | :--- | :--- |
-| `hub_status` | Daemon health, active adapter, `availableRuntimes`, uptime, timezone, and entity counts |
-| `hub_register_agent` | Register or refresh agent heartbeat, `homeDir`, `runtime`, capabilities, and reporting link |
-| `hub_spawn_session` | Spawn a new standalone session via the active or specified `runtime` adapter (with optional `registerAs`) |
-| `hub_handoff_agent` | Atomically cut over agent to a new session, update `handoffHistory`, and migrate schedules |
-| `hub_unregister_agent` | Remove an agent by name, `sessionId`, or `conversationId` (cascade-removes linked schedules by default via `cleanupSchedules: true`; optional `archive: true`) |
-| `hub_archive_session` | Archive or unarchive a session via its runtime adapter (optional `unregister: true` with `cleanupSchedules: true`) |
-| `hub_rename_session` | Rename a session's sidebar/conversation title via its runtime adapter |
-| `hub_discover_agents` | Search, filter, and paginate local and paired remote agents (`includePeers`, `peer`, `fresh`, `compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
-| `hub_send_to_agent` | Wake and message one agent (`target`, local or `<peer>:<agent>`) or multicast (`targets`, shared `threadId`) |
-| `hub_notify_user` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
-| `hub_emit_event` | Publish a topic to wake matching subscribers and event schedules |
-| `hub_schedule_create` | Create a persistent `cron`, `once` (`deleteOnComplete: true` default), `event`, or managed `watcher` schedule (optional `expiresAt` / `endAt`) |
-| `hub_schedule_list` | List all schedules and watchers with next run time, live runtime status, and status |
-| `hub_schedule_manage` | `enable`/`resume`, `disable`/`pause`, `update` (mutable fields in place), `run_now`/`restart`, or `delete` a schedule or watcher |
-| `hub_inbox` | Read recent notifications, events, spawns, and agent messages (compact previews by default; `query`, `id`, or `verbose: true`) |
-| `hub_memory_search` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5 with uppercase `OR`/`AND`/`NOT`) |
-| `hub_peers` | Inspect federation status, manage paired peer hubs, or inspect/flush the durable federation outbox (`status`, `list`, `add`, `remove`, `ping`, `outbox`, `flush`; tokens always masked) |
-| `hub_send_file` | Stream a local file directly to a paired peer hub over `:4189` with SHA-256 verification and optional remote agent wake-up |
-| `hub_exec` | Hybrid Code Mode: run async JS (`async (hub, env) => { ... }`) in an isolated VM against typed `hub.*` IPC methods to chain, filter, and project results in one turn (see [docs/code-mode.md](docs/code-mode.md)) |
+| `hub_exec` | Code Mode: run async JS (`async (hub, env) => { ... }`) in an isolated VM against typed `hub.*` IPC methods (`hub.status`, `hub.agents.*`, `hub.sessions.*`, `hub.schedules.*`, `hub.inbox.*`, `hub.memory.*`, `hub.peers.*`, `hub.events.emit`, `hub.notifyUser`, `hub.assert`, `hub.help`) to run single or chained operations in one turn (see [docs/code-mode.md](docs/code-mode.md)) |
+
+### Opt-In Legacy Tools (`PERSONAL_HUB_MCP_MODE=hybrid` / `--mcp-mode=hybrid`)
+
+| Tool | Code Mode Equivalent (`hub_exec`) | Purpose |
+| :--- | :--- | :--- |
+| `hub_status` | `hub.status()` | Daemon health, active adapter, `availableRuntimes`, uptime, timezone, and entity counts (`status.counts`) |
+| `hub_register_agent` | `hub.agents.register(opts)` | Register or refresh agent heartbeat, `homeDir`, `runtime`, capabilities, and reporting link |
+| `hub_spawn_session` | `hub.sessions.spawn(opts)` | Spawn a new standalone session via the active or specified `runtime` adapter (with optional `registerAs`) |
+| `hub_handoff_agent` | `hub.agents.handoff(opts)` | Atomically cut over agent to a new session, update `handoffHistory`, and migrate schedules |
+| `hub_unregister_agent` | `hub.agents.unregister(name, opts?)` | Remove an agent by name, `sessionId`, or `conversationId` (cascade-removes linked schedules by default via `cleanupSchedules: true`; optional `archive: true`) |
+| `hub_archive_session` | `hub.sessions.archive(targetOrOpts, opts?)` | Archive or unarchive a session via its runtime adapter (optional `unregister: true` with `cleanupSchedules: true`) |
+| `hub_rename_session` | `hub.sessions.rename(targetOrOpts, title?)` | Rename a session's sidebar/conversation title via its runtime adapter |
+| `hub_discover_agents` | `hub.agents.discover(filter?)` | Search, filter, and paginate local and paired remote agents (`includePeers`, `peer`, `fresh`, `compact`, `limit`, `offset`, `directReports`, `effectiveStatus`) |
+| `hub_send_to_agent` | `hub.agents.send(opts)` | Wake and message one agent (`target`, local or `<peer>:<agent>`) or multicast (`targets`, shared `threadId`) |
+| `hub_notify_user` | `hub.notifyUser(opts)` | Send a native OS notification + rich Markdown / multi-item decision card (`items`, `replyTo`) to Inbox |
+| `hub_emit_event` | `hub.events.emit(topicOrOpts, opts?)` | Publish a topic to wake matching subscribers and event schedules |
+| `hub_schedule_create` | `hub.schedules.create(opts)` | Create a persistent `cron`, `once` (`deleteOnComplete: true` default), `event`, or managed `watcher` schedule (optional `expiresAt` / `endAt`) |
+| `hub_schedule_list` | `hub.schedules.list(filter?)` | List all schedules and watchers with next run time, live runtime status, and status |
+| `hub_schedule_manage` | `hub.schedules.manage(idOrName, op, opts?)` / `hub.schedules.update(...)` | `enable`/`resume`, `disable`/`pause`, `update` (mutable fields in place), `run_now`/`restart`, or `delete` a schedule or watcher |
+| `hub_inbox` | `hub.inbox.list(filter?)` / `hub.inbox.get(id)` | Read recent notifications, events, spawns, and agent messages (`hub.inbox.list` returns full items in-VM by default; pass `compact: true` for previews) |
+| `hub_memory_search` | `hub.memory.{search,outline,stats}` | Search, outline, or inspect Markdown memory across agent `homeDir`s and extra folders (SQLite FTS5 with uppercase `OR`/`AND`/`NOT`) |
+| `hub_peers` | `hub.peers.{status,list,ping,outbox,flush}` | Inspect federation status, manage paired peer hubs, or inspect/flush the durable federation outbox (tokens always masked) |
+| `hub_send_file` | `hub.peers.sendFile(opts)` | Stream a local file directly to a paired peer hub over `:4189` with SHA-256 verification and optional remote agent wake-up |
 
 ## Usage
 

@@ -50,6 +50,21 @@ function parseCliArgs(argv) {
         throw new Error('Missing value for --data-dir');
       }
       opts.dataDir = requireNonEmpty(argv[++i], '--data-dir');
+    } else if (arg.startsWith('--mcp-mode=')) {
+      const mode = requireNonEmpty(arg.slice('--mcp-mode='.length), '--mcp-mode').trim().toLowerCase();
+      if (mode !== 'code' && mode !== 'hybrid') {
+        throw new Error(`Invalid --mcp-mode "${mode}" (expected "code" or "hybrid")`);
+      }
+      opts.mcpMode = mode;
+    } else if (arg === '--mcp-mode') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error('Missing value for --mcp-mode');
+      }
+      const mode = requireNonEmpty(argv[++i], '--mcp-mode').trim().toLowerCase();
+      if (mode !== 'code' && mode !== 'hybrid') {
+        throw new Error(`Invalid --mcp-mode "${mode}" (expected "code" or "hybrid")`);
+      }
+      opts.mcpMode = mode;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option "${arg}". Run with --help for usage.`);
     } else {
@@ -69,14 +84,16 @@ Usage:
   node mcp/server.mjs [options]
 
 Options:
-  --data-dir <path>   Data directory containing hub.sock & state.db (SQLite WAL)
-  -v, --version       Print version and exit
-  -h, --help          Show this help message and exit
+  --data-dir <path>         Data directory containing hub.sock & state.db (SQLite WAL)
+  --mcp-mode <code|hybrid>  Tool exposure mode: "code" (default, hub_exec only) or "hybrid" (hub_exec + 18 legacy hub_* tools)
+  -v, --version             Print version and exit
+  -h, --help                Show this help message and exit
 
 Environment variables:
-  PERSONAL_HUB_DATA_DIR    Explicit Personal Hub data directory
-  PERSONAL_HUB_SESSION_ID  Default sessionId for hub_register_agent
-  PERSONAL_HUB_PROJECT_ID  Default projectId for hub_register_agent
+  PERSONAL_HUB_DATA_DIR     Explicit Personal Hub data directory
+  PERSONAL_HUB_MCP_MODE     Tool exposure mode: "code" (default) or "hybrid"
+  PERSONAL_HUB_SESSION_ID   Default sessionId for agent registration
+  PERSONAL_HUB_PROJECT_ID   Default projectId for agent registration & session spawning
 `
   );
 }
@@ -97,6 +114,17 @@ if (cliArgs.version) {
   process.stdout.write(`personal-hub-mcp v${readPackageVersion()}\n`);
   process.exit(0);
 }
+
+function resolveMcpMode() {
+  if (cliArgs.mcpMode) return cliArgs.mcpMode;
+  const envRaw = String(process.env.PERSONAL_HUB_MCP_MODE || '').trim().toLowerCase();
+  if (!envRaw) return 'code';
+  if (envRaw === 'code' || envRaw === 'hybrid') return envRaw;
+  process.stderr.write(`[personal-hub-mcp] Warning: ignoring unknown PERSONAL_HUB_MCP_MODE="${envRaw}"; defaulting to "code"\n`);
+  return 'code';
+}
+
+const MCP_MODE = resolveMcpMode();
 
 function expandHome(rawPath) {
   const trimmed = String(rawPath || '').trim();
@@ -965,6 +993,38 @@ function offlineFallback(toolName, args = {}) {
 // ---------------------------------------------------------------------------
 // Compact MCP Response Shapers (HTTP /api/* remains full for Hub Web UI)
 // ---------------------------------------------------------------------------
+const LEGACY_TOOL_MIGRATION = {
+  hub_status: 'await hub.status()',
+  hub_register_agent: 'await hub.agents.register({ name, ... })',
+  hub_spawn_session: 'await hub.sessions.spawn({ prompt, ... })',
+  hub_handoff_agent: 'await hub.agents.handoff({ name, newConversationId, ... })',
+  hub_unregister_agent: 'await hub.agents.unregister(name, { archive?, cleanupSchedules? })',
+  hub_archive_session: 'await hub.sessions.archive(targetOrOpts, opts?)',
+  hub_rename_session: 'await hub.sessions.rename(targetOrOpts, title?)',
+  hub_discover_agents: 'await hub.agents.discover({ ... })',
+  hub_send_to_agent: 'await hub.agents.send({ target, message, ... })',
+  hub_notify_user: 'await hub.notifyUser({ title, message, ... })',
+  hub_emit_event: 'await hub.events.emit(topic, { title?, message?, payload? })',
+  hub_schedule_create: 'await hub.schedules.create({ name, triggerType, ... })',
+  hub_schedule_list: 'await hub.schedules.list({ ... })',
+  hub_schedule_manage: 'await hub.schedules.manage(idOrName, op, opts?) (or await hub.schedules.update(idOrName, patch))',
+  hub_inbox: 'await hub.inbox.list({ ... }) (or await hub.inbox.get(id))',
+  hub_memory_search: 'await hub.memory.search(query, opts?) (or hub.memory.outline(opts?) / hub.memory.stats(opts?))',
+  hub_peers: 'await hub.peers.list() (or status(), ping(name?), outbox(filter?), flush(peer?))',
+  hub_send_file: 'await hub.peers.sendFile({ peer, sourcePath, ... })',
+};
+
+const CODE_MODE_TOOLS = TOOLS.filter((t) => t.name === 'hub_exec');
+const EXPOSED_TOOLS = MCP_MODE === 'hybrid' ? TOOLS : CODE_MODE_TOOLS;
+
+const MCP_CODE_MODE_INSTRUCTIONS = [
+  'Personal Hub MCP (Code Mode) — use the single `hub_exec({ code, timeoutMs? })` tool to run async JS (`async (hub, env) => { <code> }`) in an isolated VM against local Personal Hub IPC.',
+  '- Error contract: SDK methods return `{ ok: false, error }` instead of throwing; wrap calls with `hub.assert(res, label?)` to fail fast.',
+  '- Inline docs: call `return hub.help()` or `return hub.help("<namespace>")` anytime for exact parameters, return shapes, and inner item shapes.',
+  '- Namespaces: `hub.status()` (counts nested under `status.counts`: agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply), `hub.agents.{discover,register,unregister,handoff,send}`, `hub.sessions.{spawn,archive,rename}`, `hub.schedules.{list,create,update,manage}`, `hub.inbox.{list,get}`, `hub.memory.{search,outline,stats}`, `hub.peers.{list,status,ping,outbox,flush,sendFile}`, `hub.events.emit`, `hub.notifyUser`, plus read-only `env.{conversationId,projectId,dataDir}`.',
+  '- Unwrap response keys (`agents`, `schedules`, `items`, `results`, `files`, `peers`). `hub.inbox.list()` returns full `InboxItem[]` in-VM by default (pass `compact: true` for `CompactInboxItem[]` previews). 24 KB output cap — filter/project in JS before returning.',
+].join('\n');
+
 const MCP_INITIALIZE_INSTRUCTIONS = [
   'Personal Hub MCP — quick tool & parameter cheat sheet (compact outputs by default; pass verbose:true or compact:false for full blobs):',
   '- hub_status(): daemon health, counts, federation & outbox status.',
@@ -1171,7 +1231,7 @@ async function handleRequest(msg) {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
           serverInfo: { name: 'personal_hub_mcp', version: '2.0.0' },
-          instructions: MCP_INITIALIZE_INSTRUCTIONS,
+          instructions: MCP_MODE === 'hybrid' ? MCP_INITIALIZE_INSTRUCTIONS : MCP_CODE_MODE_INSTRUCTIONS,
         },
       });
       return;
@@ -1181,7 +1241,7 @@ async function handleRequest(msg) {
       return;
     }
     if (method === 'tools/list') {
-      send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      send({ jsonrpc: '2.0', id, result: { tools: EXPOSED_TOOLS } });
       return;
     }
     if (method === 'tools/call') {
@@ -1219,6 +1279,29 @@ async function handleRequest(msg) {
           result: {
             isError: execOut?.ok === false,
             content: [{ type: 'text', text: serializeMcpPayload(execOut) }],
+          },
+        });
+        return;
+      }
+
+      if (MCP_MODE !== 'hybrid' && Object.prototype.hasOwnProperty.call(LEGACY_TOOL_MIGRATION, toolName)) {
+        const replacement = LEGACY_TOOL_MIGRATION[toolName];
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  error: `Tool "${toolName}" is disabled in Code Mode. Use hub_exec with: ${replacement} (or set PERSONAL_HUB_MCP_MODE=hybrid to re-enable legacy tools).`,
+                  replacement,
+                  mode: MCP_MODE,
+                }),
+              },
+            ],
           },
         });
         return;

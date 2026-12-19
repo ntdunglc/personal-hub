@@ -15,9 +15,9 @@ Unlike per-conversation ephemeral scratch folders, `homeDir` persists
 independently of any single session ID.
 
 - **Canonical path**: `<DATA_DIR>/agents/<agent-name>/` — automatically populated
-  and returned as `homeDir` by `hub_register_agent` and `hub_discover_agents`
-  (for example `~/.personal-hub/agents/<agent-name>/`, or your host's configured
-  `PERSONAL_HUB_DATA_DIR`).
+  and returned as `homeDir` by `hub.agents.register` and `hub.agents.discover`
+  via `hub_exec` (for example `~/.personal-hub/agents/<agent-name>/`, or your
+  host's configured `PERSONAL_HUB_DATA_DIR`).
 
 ---
 
@@ -52,7 +52,7 @@ meta-files like `runbook.md`, `backlog.md`, or `runs.jsonl` — `mandate.md` and
 | :--- | :--- | :--- |
 | **`chief-of-staff`** | Auto-defaulted to `<DATA_DIR>/agents/chief-of-staff/` | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
 | **`lead`** | Auto-defaulted to `<DATA_DIR>/agents/<name>/` (unless custom `homeDir` passed) | Full layout (`mandate.md`, `rules.md`, `state.json`, `notes.md` or `docs/`, optional `scripts/`, `handoff.md` on rotation) |
-| **Recurring / domain `worker`** | Optional opt-in (pass `homeDir` explicitly on `hub_register_agent`) | Lightweight layout: `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`. No `mandate.md` required until promoted to `lead` |
+| **Recurring / domain `worker`** | Optional opt-in (pass `homeDir` explicitly on `hub.agents.register`) | Lightweight layout: `rules.md`, `state.json`, `notes.md` (or `docs/`), optional `scripts/`. No `mandate.md` required until promoted to `lead` |
 | **One-off `worker`** | Folderless (`homeDir: ""`) | None — self-contained in task brief |
 
 ---
@@ -95,9 +95,10 @@ shared Markdown memory:
     structure so turns retrieve only the relevant topic instead of reading one
     monolithic file.
   - Query across your own memory, peers' `homeDir`s, or extra Markdown folders
-    using **`hub_memory_search`** (`mode: "search" | "outline" | "stats"`,
-    incremental SQLite FTS5 across both headings and section content — never
-    indexes `state.json`) or the CLI (`personal-hub memory search|outline|stats`).
+    using **`hub_exec`** (`hub.memory.search`, `hub.memory.outline`,
+    `hub.memory.stats` — incremental SQLite FTS5 across both headings and
+    section content; never indexes `state.json`) or the CLI
+    (`personal-hub memory search|outline|stats`).
 - **Keep `homeDir` lean**: follow Section 3—bulky catalogs, databases, caches,
   and generated deliverables belong in the workspace project directory, with
   only lightweight pointers kept in `state.json`.
