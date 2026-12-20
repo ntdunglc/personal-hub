@@ -213,6 +213,11 @@ hub.inbox.list(filter?: {
 }): Promise<{ ok: boolean; compact?: true; unreadCount: number; total: number; items: InboxItem[] | CompactInboxItem[] }>
 
 hub.inbox.get(id: string): Promise<{ ok: boolean; item: InboxItem | null }>
+
+// Requires an id string or an options object with at least one filter (id, ids, from, threadId) or { all: true }.
+hub.inbox.markRead(
+  idOrOpts: string | { id?: string; ids?: string[]; from?: string; threadId?: string; all?: boolean }
+): Promise<{ ok: boolean; markedCount: number; ids: string[]; unreadCount: number; unreadInbox: number }>
 ```
 
 ### Markdown Memory (`hub.memory`)

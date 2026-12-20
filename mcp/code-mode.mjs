@@ -33,6 +33,7 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   'hub.schedules.manage(idOrName: string, op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete", opts?): Promise<{ ok, schedule?, deleted?, execution? }>',
   'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }): Promise<{ ok, compact?: true, unreadCount, total, items: InboxItem[] | CompactInboxItem[] }> // returns full InboxItem[] in-VM by default; pass compact:true for CompactInboxItem[] (<=240-char preview, omits message/payload)',
   'hub.inbox.get(id: string): Promise<{ ok, item: InboxItem|null }>',
+  'hub.inbox.markRead(idOrOpts: string | { id?, ids?, from?, threadId?, all? }): Promise<{ ok, markedCount, ids: string[], unreadCount, unreadInbox }>',
   'hub.memory.search(query: string | { query, agent?, dirs?, limit?, full? }, opts?: { agent?, dirs?, limit?, full? }): Promise<{ ok, mode, query, ftsQuery, fallbackOr, count, total, results: MemoryHit[], sync }>',
   'hub.memory.outline(opts?: { agent?, path?, dirs? }): Promise<{ ok, mode, fileCount, sectionCount, files: OutlineFile[], sync }> // path matches relPath, absPath, or basename',
   'hub.memory.stats(opts?: { agent?, dirs?, oversizedLines? }): Promise<{ ok, mode, dbPath, totalFiles, totalSections, totalLines, totalBytes, byAgent, files: StatsFile[], advisories, sync }>',
@@ -62,6 +63,7 @@ export const HUB_HELP_TOPICS = {
       'hub.agents.discover()': '{ ok, count, total, agents: Agent[], peerErrors? }',
       'hub.schedules.list()': '{ ok, count, schedules: Schedule[] }',
       'hub.inbox.list()': '{ ok, unreadCount, total, items: InboxItem[] }',
+      'hub.inbox.markRead()': '{ ok, markedCount, ids, unreadCount, unreadInbox }',
       'hub.memory.search()': '{ ok, mode, query, ftsQuery, fallbackOr, count, total, results: MemoryHit[], sync }',
       'hub.memory.outline()': '{ ok, mode, fileCount, sectionCount, files: OutlineFile[], sync }',
       'hub.memory.stats()': '{ ok, mode, dbPath, totalFiles, totalSections, totalLines, totalBytes, byAgent, files: StatsFile[], advisories, sync }',
@@ -112,6 +114,7 @@ export const HUB_HELP_TOPICS = {
     methods: {
       'hub.inbox.list(filter?)': 'Filter: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }. Returns full InboxItem[] (with full message + payload + optional replyTo/userResponse) in-VM by default so JS code can filter/regex directly before projecting (unlike standalone hub_inbox which defaults to compact previews). Pass compact: true to return { ok, compact: true, unreadCount, total, items: CompactInboxItem[] } (<=240-char preview instead of full message, omitting payload and empty inReplyTo/subtitle/threadId).',
       'hub.inbox.get(id)': 'Lookup a single full notification by exact ID. Returns { ok, item: InboxItem|null }.',
+      'hub.inbox.markRead(idOrOpts)': 'Mark unread notifications read. Accepts a notification id string or { id?, ids?, from?, threadId?, all? } (requires at least one filter or all: true). Returns { ok, markedCount, ids: string[], unreadCount, unreadInbox }.',
     },
     itemShapes: {
       InboxItem: '{ id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, replyTo?, userResponse?, delivery?, items?, payload? }',
@@ -218,6 +221,7 @@ const ALLOWED_BRIDGE_OPS = new Set([
   'createSchedule',
   'manageSchedule',
   'inbox',
+  'markNotificationsRead',
   'memorySearch',
   'peers',
   'listOutbox',
@@ -409,6 +413,17 @@ const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
         const res = await rpc('inbox', { id: String(id || '').trim(), limit: 1 });
         const item = Array.isArray(res && res.items) && res.items.length ? res.items[0] : null;
         return { ok: Boolean(res && res.ok), item };
+      },
+      markRead: async (idOrOpts) => {
+        if (typeof idOrOpts === 'string') {
+          const id = idOrOpts.trim();
+          if (!id) return { ok: false, error: 'hub.inbox.markRead requires a non-empty id, { ids }, { from }, { threadId }, or { all: true }' };
+          return rpc('markNotificationsRead', { id, requireExplicitFilter: true });
+        }
+        if (!idOrOpts || typeof idOrOpts !== 'object' || Array.isArray(idOrOpts)) {
+          return { ok: false, error: 'hub.inbox.markRead requires an id string or options object ({ id?, ids?, from?, threadId?, all? })' };
+        }
+        return rpc('markNotificationsRead', Object.assign({}, idOrOpts, { requireExplicitFilter: true }));
       },
     }),
     memory: Object.freeze({

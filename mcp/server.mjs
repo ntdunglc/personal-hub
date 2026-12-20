@@ -196,7 +196,7 @@ const TOOLS = [
         workspace: { type: 'string', description: 'Workspace directory path this agent operates in.' },
         homeDir: { type: 'string', description: 'Durable per-agent home directory for mandate.md, rules.md, state.json, notes.md (or docs/), optional scripts/, and handoff.md — no data/outputs inside homeDir (defaults to <DATA_DIR>/agents/<name> for chief-of-staff and lead agents; empty for workers unless provided).' },
         status: { type: 'string', enum: ['online', 'idle', 'busy', 'offline'], description: 'Current availability state (default: "online").' },
-        ttlMinutes: { type: 'number', description: 'Minutes without heartbeat before marked stale (default: 120).' },
+        ttlMinutes: { type: 'number', description: 'Minutes without heartbeat before marked stale (default: 43200 / 30 days).' },
         metadata: { type: 'object', properties: {}, description: 'Optional structured JSON metadata object stored alongside the agent record.' },
       },
     },
@@ -719,7 +719,7 @@ function enrichOfflineAgents(agentsObj) {
   const now = Date.now();
   return all.map((a) => {
     const ageMs = now - (a.lastHeartbeatAt || a.registeredAt || now);
-    const ttlMs = (a.ttlMinutes || 120) * 60 * 1000;
+    const ttlMs = (a.ttlMinutes || 43200) * 60 * 1000;
     const effectiveStatus = a.status === 'offline' ? 'offline' : (ageMs > ttlMs ? 'stale' : (a.status || 'online'));
     const ids = getAgentIdentifiers(a);
     const directReports = [];
@@ -1021,7 +1021,7 @@ const MCP_CODE_MODE_INSTRUCTIONS = [
   'Personal Hub MCP (Code Mode) — use the single `hub_exec({ code, timeoutMs? })` tool to run async JS (`async (hub, env) => { <code> }`) in an isolated VM against local Personal Hub IPC.',
   '- Error contract: SDK methods return `{ ok: false, error }` instead of throwing; wrap calls with `hub.assert(res, label?)` to fail fast.',
   '- Inline docs: call `return hub.help()` or `return hub.help("<namespace>")` anytime for exact parameters, return shapes, and inner item shapes.',
-  '- Namespaces: `hub.status()` (counts nested under `status.counts`: agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply), `hub.agents.{discover,register,unregister,handoff,send}`, `hub.sessions.{spawn,archive,rename}`, `hub.schedules.{list,create,update,manage}`, `hub.inbox.{list,get}`, `hub.memory.{search,outline,stats}`, `hub.peers.{list,status,ping,outbox,flush,sendFile}`, `hub.events.emit`, `hub.notifyUser`, plus read-only `env.{conversationId,projectId,dataDir}`.',
+  '- Namespaces: `hub.status()` (counts nested under `status.counts`: agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply), `hub.agents.{discover,register,unregister,handoff,send}`, `hub.sessions.{spawn,archive,rename}`, `hub.schedules.{list,create,update,manage}`, `hub.inbox.{list,get,markRead}`, `hub.memory.{search,outline,stats}`, `hub.peers.{list,status,ping,outbox,flush,sendFile}`, `hub.events.emit`, `hub.notifyUser`, plus read-only `env.{conversationId,projectId,dataDir}`.',
   '- Unwrap response keys (`agents`, `schedules`, `items`, `results`, `files`, `peers`). `hub.inbox.list()` returns full `InboxItem[]` in-VM by default (pass `compact: true` for `CompactInboxItem[]` previews). 24 KB output cap — filter/project in JS before returning.',
 ].join('\n');
 
@@ -1045,7 +1045,7 @@ const MCP_INITIALIZE_INSTRUCTIONS = [
   '- hub_memory_search({ mode?: "search"|"outline"|"stats", query?, agent?, path?, dirs?, limit?, full? }): supports uppercase OR / AND / NOT operators.',
   '- hub_peers({ op?: "status"|"list"|"add"|"remove"|"ping"|"outbox"|"flush", name?, url?, token?, status?, limit? }).',
   '- hub_send_file({ peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }).',
-  '- hub_exec({ code, timeoutMs? }): Hybrid Code Mode — run async JS (`async (hub, env) => { <code> }`) in an isolated VM to chain, filter, and project multiple Hub calls in one turn. Methods return `{ ok: false, error }` (use `hub.assert(res, label?)` to fail fast). SDK: hub.assert(res, label?), hub.help(topic?), hub.status(), hub.agents.{discover,register,unregister,handoff,send}, hub.sessions.{spawn,archive,rename}, hub.schedules.{list,create,update,manage}, hub.inbox.{list,get}, hub.memory.{search,outline,stats}, hub.peers.{list,status,ping,outbox,flush,sendFile}, hub.events.emit, hub.notifyUser, plus read-only env.{conversationId,projectId,dataDir}. Inside hub_exec, hub.inbox.list() returns full InboxItem[] by default (pass compact:true for CompactInboxItem[] previews). Always unwrap response keys (`agents`, `schedules`, `items`, `results`, `files`, `peers`).',
+  '- hub_exec({ code, timeoutMs? }): Hybrid Code Mode — run async JS (`async (hub, env) => { <code> }`) in an isolated VM to chain, filter, and project multiple Hub calls in one turn. Methods return `{ ok: false, error }` (use `hub.assert(res, label?)` to fail fast). SDK: hub.assert(res, label?), hub.help(topic?), hub.status(), hub.agents.{discover,register,unregister,handoff,send}, hub.sessions.{spawn,archive,rename}, hub.schedules.{list,create,update,manage}, hub.inbox.{list,get,markRead}, hub.memory.{search,outline,stats}, hub.peers.{list,status,ping,outbox,flush,sendFile}, hub.events.emit, hub.notifyUser, plus read-only env.{conversationId,projectId,dataDir}. Inside hub_exec, hub.inbox.list() returns full InboxItem[] by default (pass compact:true for CompactInboxItem[] previews). Always unwrap response keys (`agents`, `schedules`, `items`, `results`, `files`, `peers`).',
 ].join('\n');
 
 function isVerboseRequested(args = {}) {

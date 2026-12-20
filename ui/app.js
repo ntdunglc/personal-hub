@@ -572,7 +572,7 @@ function renderAgents() {
         <div class="card-row">
           <div>
             <h3 class="card-title">${esc(a.displayName || a.name)} <span class="muted mono">@${esc(a.name)}</span></h3>
-            <p class="muted">${esc(a.role || 'Agent')} · heartbeat ${ago(a.lastHeartbeatAt)} (TTL ${a.ttlMinutes || 120}m)</p>
+            <p class="muted">${esc(a.role || 'Agent')} · heartbeat ${ago(a.lastHeartbeatAt)} (TTL ${a.ttlMinutes || 43200}m)</p>
           </div>
           <span class="badge ${stClass}">${esc(a.effectiveStatus)}</span>
         </div>
@@ -606,7 +606,7 @@ function renderAgents() {
               <dt>Home Dir</dt><dd class="mono">${esc(a.homeDir || '—')}</dd>
               <dt>Registered At</dt><dd>${esc(fmtTime(a.registeredAt))}</dd>
               <dt>Last Heartbeat</dt><dd>${esc(fmtTime(a.lastHeartbeatAt))}</dd>
-              <dt>TTL Minutes</dt><dd>${esc(a.ttlMinutes ?? 120)}</dd>
+              <dt>TTL Minutes</dt><dd>${esc(a.ttlMinutes ?? 43200)}</dd>
               <dt>Linked Schedules</dt><dd>${linkedSchedules.length ? linkedSchedules.map((s) => esc(s.name)).join(', ') : 'None'}</dd>
             </dl>
             ${chainHtml}
@@ -1844,7 +1844,7 @@ function openRegisterModal(agent = null) {
     form.elements.agentType.value = agent.agentType || 'lead';
     form.elements.reportsTo.value = agent.reportsTo || '';
     form.elements.role.value = agent.role || '';
-    form.elements.ttlMinutes.value = agent.ttlMinutes ?? 120;
+    form.elements.ttlMinutes.value = agent.ttlMinutes ?? 43200;
     form.elements.workspace.value = agent.workspace || '';
     form.elements.homeDir.value = agent.homeDir || '';
     if (form.elements.runtime) form.elements.runtime.value = agent.runtime || '';
@@ -1873,7 +1873,7 @@ $('#form-register').addEventListener('submit', async (e) => {
   if (!form.reportValidity()) return;
   const fd = new FormData(form);
   const body = Object.fromEntries(fd.entries());
-  body.ttlMinutes = Number(body.ttlMinutes || 120);
+  body.ttlMinutes = Number(body.ttlMinutes || 43200);
   body.discoverable = form.elements.discoverable.checked;
   if (!String(body.homeDir || '').trim()) delete body.homeDir;
   if (body.metadata && body.metadata.trim()) {

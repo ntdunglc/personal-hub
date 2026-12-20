@@ -802,9 +802,11 @@ export function createHub({
     return item;
   }
 
+  const DEFAULT_AGENT_TTL_MINUTES = 43200; // 30 days
+
   function enrichAgent(a, { directReportsMap = null, now = Date.now() } = {}) {
     const ageMs = now - (a.lastHeartbeatAt || a.registeredAt || now);
-    const ttlMs = (a.ttlMinutes || 120) * 60 * 1000;
+    const ttlMs = (a.ttlMinutes || DEFAULT_AGENT_TTL_MINUTES) * 60 * 1000;
     const effectiveStatus = a.status === 'offline' ? 'offline' : (ageMs > ttlMs ? 'stale' : (a.status || 'online'));
     const directReports = directReportsMap
       ? [...(directReportsMap.get(a.name) || [])]
@@ -853,6 +855,30 @@ export function createHub({
       return { name: raw.slice(0, 8), conversationId: raw, unregistered: true };
     }
     return null;
+  }
+
+  function touchAgentActivity(agentOrIdentifier, { now = Date.now() } = {}) {
+    let rec = null;
+    if (agentOrIdentifier && typeof agentOrIdentifier === 'object') {
+      if (!agentOrIdentifier.unregistered && agentOrIdentifier.name && state.agents[agentOrIdentifier.name]) {
+        rec = state.agents[agentOrIdentifier.name];
+      }
+    } else {
+      const raw = String(agentOrIdentifier || '').trim();
+      if (raw && raw.toLowerCase() !== 'personal-hub' && !raw.includes(':')) {
+        const found = resolveAgentTarget(raw);
+        if (found && !found.unregistered && state.agents[found.name]) {
+          rec = state.agents[found.name];
+        }
+      }
+    }
+    if (!rec) return null;
+    rec.lastHeartbeatAt = now;
+    if (rec.status === 'stale') {
+      rec.status = 'online';
+    }
+    store.upsertAgent(rec);
+    return rec;
   }
 
   // -------------------------------------------------------------------------
@@ -1837,6 +1863,7 @@ export function createHub({
         ...(body.originalCreatedAt ? { originalCreatedAt: Number(body.originalCreatedAt) } : {}),
         ...rawDelivery,
       };
+      if (delivery.ok) touchAgentActivity(target);
 
       const extraPayload =
         body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
@@ -1978,6 +2005,7 @@ export function createHub({
           const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title: effectiveTitle });
           const delivery = { adapter: rt.adapter.name, federated: true, fileTransfer: true, ...rawDelivery };
           delivered = Boolean(delivery.ok);
+          if (delivered) touchAgentActivity(target);
           if (!delivered) deliveryError = delivery.error || 'Delivery failed';
           pushNotification({
             kind: 'agent_message',
@@ -2296,6 +2324,7 @@ export function createHub({
           if (result && typeof result === 'object' && !result.adapter) {
             result = { adapter: rt.adapter.name, ...result };
           }
+          if (result?.ok) touchAgentActivity(target);
 
           if (!result.ok && sched.fallbackNewConversation) {
             addLog(`Schedule "${sched.name}" wake failed (${result.error}); falling back to new session`);
@@ -2359,6 +2388,7 @@ export function createHub({
           if (result && typeof result === 'object' && !result.adapter) {
             result = { adapter: rt.adapter.name, ...result };
           }
+          if (result?.ok) touchAgentActivity(target);
         }
         const spawnedId = result.sessionId || result.conversationId;
         pushNotification({
@@ -2816,7 +2846,7 @@ export function createHub({
       const defaultRoleByType =
         agentType === 'chief-of-staff' ? 'Chief of Staff' : (agentType === 'worker' ? 'Worker' : 'Domain Lead');
 
-      let ttlMinutes = Number(prev.ttlMinutes) > 0 ? Number(prev.ttlMinutes) : 120;
+      let ttlMinutes = Number(prev.ttlMinutes) > 0 ? Number(prev.ttlMinutes) : DEFAULT_AGENT_TTL_MINUTES;
       if (params.ttlMinutes !== undefined && params.ttlMinutes !== null && params.ttlMinutes !== '') {
         const parsedTtl = Number(params.ttlMinutes);
         if (!Number.isFinite(parsedTtl) || parsedTtl < 1) {
@@ -3463,8 +3493,10 @@ export function createHub({
       }
       const topic = String(params.topic || `agent.${kind}`).trim();
       const from = String(params.from || 'personal-hub').trim();
+      touchAgentActivity(from);
       const title = String(params.title || `Message from ${from}`).trim();
       const inReplyTo = String(params.inReplyTo || '').trim();
+      touchAgentActivity(from);
       let threadId = String(params.threadId || '').trim();
       if (!threadId && inReplyTo) {
         const parent = state.notifications.find((n) => n.id === inReplyTo);
@@ -3739,6 +3771,7 @@ export function createHub({
         ].join('\n');
         const rawDelivery = await rt.adapter.sendMessage(target.conversationId, envelope, { title });
         const delivery = { adapter: rt.adapter.name, ...rawDelivery };
+        if (delivery.ok) touchAgentActivity(target);
 
         const record = pushNotification({
           kind: 'agent_message',
@@ -3848,6 +3881,7 @@ export function createHub({
       const notifId = randomUUID();
       const threadId = String(params.threadId || notifId).trim();
       const inReplyTo = String(params.inReplyTo || '').trim();
+      touchAgentActivity(from);
 
       const mac = params.macos === false
         ? { ok: true, skipped: true }
@@ -3957,6 +3991,7 @@ export function createHub({
       const topic = String(params.topic || '').trim();
       if (!topic) return { ok: false, error: 'topic is required' };
       const from = String(params.from || 'personal-hub').trim();
+      touchAgentActivity(from);
       const title = String(params.title || `Event: ${topic}`).trim();
       const message = String(params.message || '').trim();
       const payload = params.payload ?? null;
@@ -3995,6 +4030,7 @@ export function createHub({
           return { target: `agent:${agent.name}`, conversationId: agent.conversationId, sessionId: agent.conversationId, ok: false, error: rt.error };
         }
         const res = await rt.adapter.sendMessage(agent.conversationId, body, { title: `[${topic}] ${title}` });
+        if (res?.ok) touchAgentActivity(agent);
         return { target: `agent:${agent.name}`, adapter: rt.adapter.name, conversationId: agent.conversationId, sessionId: agent.conversationId, ...res };
       });
       for (const d of subDeliveries) {
@@ -4626,24 +4662,54 @@ export function createHub({
     },
 
     markNotificationsRead(params = {}) {
-      const idsSet = Array.isArray(params.ids) && params.ids.length
+      const hasIds = Array.isArray(params.ids);
+      const idsSet = hasIds
         ? new Set(params.ids.map((x) => String(x || '').trim()).filter(Boolean))
         : null;
-      const id = params.id ? String(params.id) : null;
+      const id = params.id !== undefined && params.id !== null ? String(params.id).trim() : '';
+      const fromFilter = params.from !== undefined && params.from !== null
+        ? String(params.from).trim().replace(/^@+/, '').toLowerCase()
+        : '';
+      const threadId = params.threadId !== undefined && params.threadId !== null
+        ? String(params.threadId).trim()
+        : '';
+      const all = parseBool(params.all, false);
+      const requireExplicitFilter = parseBool(params.requireExplicitFilter, false);
+
+      const hasAnyFilter = hasIds || Boolean(id) || Boolean(fromFilter) || Boolean(threadId);
+      if (requireExplicitFilter && !hasAnyFilter && !all) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: 'markNotificationsRead requires at least one filter: id, ids, from, threadId, or all: true',
+        };
+      }
+
       const changedItems = [];
       for (const n of state.notifications) {
-        if (idsSet) {
-          if (idsSet.has(n.id) && !n.read) {
-            n.read = true;
-            changedItems.push(n);
+        if (n.read) continue;
+        if (hasAnyFilter) {
+          if (idsSet && !idsSet.has(n.id)) continue;
+          if (id && n.id !== id) continue;
+          if (fromFilter) {
+            const notifFrom = String(n.from || '').trim().replace(/^@+/, '').toLowerCase();
+            if (notifFrom !== fromFilter) continue;
           }
-        } else if ((!id || n.id === id) && !n.read) {
-          n.read = true;
-          changedItems.push(n);
+          if (threadId && n.threadId !== threadId && n.id !== threadId) continue;
         }
+        n.read = true;
+        changedItems.push(n);
       }
       if (changedItems.length) store.updateNotificationsBatch(changedItems);
-      return { ok: true };
+      const unreadCount = state.notifications.filter((n) => !n.read).length;
+      const unreadInbox = state.notifications.filter((n) => n.kind === 'user_notification' && !n.read).length;
+      return {
+        ok: true,
+        markedCount: changedItems.length,
+        ids: changedItems.map((n) => n.id),
+        unreadCount,
+        unreadInbox,
+      };
     },
 
     rethreadNotifications(params = {}) {

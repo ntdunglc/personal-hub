@@ -1201,7 +1201,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=38') && uiHtml.includes('/app.js?v=38'));
+      assert.ok(uiHtml.includes('/styles.css?v=39') && uiHtml.includes('/app.js?v=39'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -4820,7 +4820,7 @@ if (op === 'spawn') {
       assert.match(appJsSrc, /addEventListener\(['"]visibilitychange['"]/, 'ui/app.js must pause/resume polling on visibilitychange');
       assert.match(appJsSrc, /document\.hidden/, 'ui/app.js must check document.hidden to pause polling');
       assert.match(appJsSrc, /clearInterval\(/, 'ui/app.js must clear poll interval when hidden');
-      assert.match(indexHtmlSrc, /\/app\.js\?v=38/, 'ui/index.html must bump app.js cache-bust version');
+      assert.match(indexHtmlSrc, /\/app\.js\?v=39/, 'ui/index.html must bump app.js cache-bust version');
       const stylesCssSrc = readFileSync(join(ROOT, 'ui', 'styles.css'), 'utf8');
       assert.match(stylesCssSrc, /\.card-row > :first-child\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-inline-size:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/, 'card-row left column must shrink and wrap long paths');
       assert.match(stylesCssSrc, /\.card-row > \.badge\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?white-space:\s*nowrap;[\s\S]*?width:\s*max-content;/, 'card-row status pill must never shrink or overflow its border');
@@ -6985,6 +6985,13 @@ if (op === 'spawn') {
             const inboxFull = hub.assert(await hub.inbox.list({ threadId: "cm-shape-thread", limit: 5 }), "inbox.list.full");
             const inboxCompact = hub.assert(await hub.inbox.list({ threadId: "cm-shape-thread", limit: 5, compact: true }), "inbox.list.compact");
             const inboxOne = hub.assert(await hub.inbox.get(inboxFull.items[0].id), "inbox.get");
+            const unreadSample = hub.assert(await hub.notifyUser({
+              title: "Shape MarkRead Sample",
+              message: "Unread sample for markRead shape check",
+              from: "cm-lead",
+              macos: false,
+            }), "notify-markread-sample");
+            const inboxMarkRead = hub.assert(await hub.inbox.markRead(unreadSample.notification.id), "inbox.markRead");
             const memSearch = hub.assert(await hub.memory.search("Release Runbook", { limit: 5 }), "memory.search");
             const memOutline = hub.assert(await hub.memory.outline({ path: "notes.md" }), "memory.outline");
             const memStats = hub.assert(await hub.memory.stats(), "memory.stats");
@@ -7016,6 +7023,7 @@ if (op === 'spawn') {
                 'hub.agents.discover()': discover,
                 'hub.schedules.list()': schedList,
                 'hub.inbox.list()': inboxFull,
+                'hub.inbox.markRead()': inboxMarkRead,
                 'hub.memory.search()': memSearch,
                 'hub.memory.outline()': memOutline,
                 'hub.memory.stats()': memStats,
@@ -7124,12 +7132,265 @@ if (op === 'spawn') {
         await cmHub.ops.peers({ op: 'remove', name: 'offline-shape-peer' }).catch(() => {});
         await new Promise((r) => shapePeerSrv.close(r));
       }
+
+      // 29j. hub.inbox.markRead(...) filters, safety guardrails, and counts
+      {
+        const mrRes = await cmMcp.callTool('hub_exec', {
+          code: `
+            const missingFilter1 = await hub.inbox.markRead();
+            const missingFilter2 = await hub.inbox.markRead({});
+            const nA = hub.assert(await hub.notifyUser({ title: "Retired Alert 1", message: "a", from: "retired-agent", threadId: "mr-thread-1", macos: false }), "nA");
+            const nB = hub.assert(await hub.notifyUser({ title: "Retired Alert 2", message: "b", from: "retired-agent", threadId: "mr-thread-2", macos: false }), "nB");
+            const nC = hub.assert(await hub.notifyUser({ title: "Active Alert 1", message: "c", from: "active-agent", threadId: "mr-thread-3", macos: false }), "nC");
+            const nD = hub.assert(await hub.notifyUser({ title: "Active Alert 2", message: "d", from: "active-agent", threadId: "mr-thread-3", macos: false }), "nD");
+            const nE = hub.assert(await hub.notifyUser({ title: "Other Alert", message: "e", from: "other-agent", threadId: "mr-thread-4", macos: false }), "nE");
+
+            // Empty ids array must mark 0 items (never mark all read!)
+            const emptyIds = hub.assert(await hub.inbox.markRead({ ids: [] }), "emptyIds");
+            // Single string ID
+            const byId = hub.assert(await hub.inbox.markRead(nA.notification.id), "byId");
+            // By sender (from) - marks remaining unread from retired-agent (nB only)
+            const byFrom = hub.assert(await hub.inbox.markRead({ from: "@retired-agent" }), "byFrom");
+            // By batch ids
+            const byIds = hub.assert(await hub.inbox.markRead({ ids: [nC.notification.id] }), "byIds");
+            // By threadId - marks remaining unread in mr-thread-3 (nD only)
+            const byThread = hub.assert(await hub.inbox.markRead({ threadId: "mr-thread-3" }), "byThread");
+            // Remaining unread before all: true should include nE
+            const beforeAll = hub.assert(await hub.inbox.list({ unreadOnly: true, limit: 20 }), "beforeAll");
+            const byAll = hub.assert(await hub.inbox.markRead({ all: true }), "byAll");
+            const afterAll = hub.assert(await hub.inbox.list({ unreadOnly: true, limit: 20 }), "afterAll");
+
+            return {
+              missingFilter1Ok: missingFilter1.ok,
+              missingFilter2Ok: missingFilter2.ok,
+              emptyIdsCount: emptyIds.markedCount,
+              byIdCount: byId.markedCount,
+              byFromCount: byFrom.markedCount,
+              byFromIds: byFrom.ids,
+              byIdsCount: byIds.markedCount,
+              byThreadCount: byThread.markedCount,
+              byThreadIds: byThread.ids,
+              hadNEBeforeAll: beforeAll.items.some((i) => i.id === nE.notification.id),
+              byAllCount: byAll.markedCount,
+              afterAllUnread: afterAll.items.length,
+              finalUnreadCount: byAll.unreadCount,
+              finalUnreadInbox: byAll.unreadInbox,
+              nBId: nB.notification.id,
+              nDId: nD.notification.id,
+            };
+          `,
+        });
+        assert.equal(mrRes.data.ok, true, `hub.inbox.markRead E2E failed: ${mrRes.data.error}`);
+        const mr = mrRes.data.result;
+        assert.equal(mr.missingFilter1Ok, false, 'hub.inbox.markRead() with no args must fail safely');
+        assert.equal(mr.missingFilter2Ok, false, 'hub.inbox.markRead({}) with empty object must fail safely');
+        assert.equal(mr.emptyIdsCount, 0, 'hub.inbox.markRead({ ids: [] }) must mark 0 items');
+        assert.equal(mr.byIdCount, 1);
+        assert.equal(mr.byFromCount, 1);
+        assert.deepEqual(mr.byFromIds, [mr.nBId]);
+        assert.equal(mr.byIdsCount, 1);
+        assert.equal(mr.byThreadCount, 1);
+        assert.deepEqual(mr.byThreadIds, [mr.nDId]);
+        assert.equal(mr.hadNEBeforeAll, true);
+        assert.ok(mr.byAllCount >= 1);
+        assert.equal(mr.afterAllUnread, 0);
+        assert.equal(mr.finalUnreadCount, 0);
+        assert.equal(mr.finalUnreadInbox, 0);
+      }
     } finally {
       if (cmMcp) await cmMcp.close().catch(() => {});
       cmHub.stop();
     }
 
-    console.log('[test-isolated] Hybrid Code Mode (hub_exec: all SDK namespaces, chaining, env auto-fill, hub.help(), errors, adversarial sandbox, sync/async timeouts, docs & return-shape parity) verified.');
+    console.log('[test-isolated] Hybrid Code Mode (hub_exec: all SDK namespaces, chaining, env auto-fill, hub.help(), errors, adversarial sandbox, sync/async timeouts, docs & return-shape parity, hub.inbox.markRead) verified.');
+  }
+
+  // 30. Activity-driven heartbeat refresh, stale recovery on send/wake, offline preservation, and 30-day default ttlMinutes
+  {
+    const hbDir = join(tmpDir, 'activity-heartbeat-hub');
+    mkdirSync(hbDir, { recursive: true });
+    let failWakeTarget = null;
+    const hbAdapter = {
+      name: 'hb-mock',
+      async sendMessage(cid) {
+        if (failWakeTarget && cid === failWakeTarget) {
+          return { ok: false, error: 'simulated wake failure' };
+        }
+        return { ok: true, adapter: 'hb-mock' };
+      },
+      async spawnSession() {
+        const sid = randomUUID();
+        return { ok: true, adapter: 'hb-mock', sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    };
+
+    const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+    const senderSid = randomUUID();
+    const wokenSid = randomUUID();
+    const emitterSid = randomUUID();
+    const failSid = randomUUID();
+    const offlineSid = randomUUID();
+    const storedStaleSid = randomUUID();
+    writeFileSync(
+      join(hbDir, 'state.json'),
+      JSON.stringify({
+        version: 1,
+        agents: {
+          'stale-sender': {
+            name: 'stale-sender',
+            conversationId: senderSid,
+            agentType: 'worker',
+            subscriptions: ['audit.ping'],
+            status: 'online',
+            ttlMinutes: 1,
+            registeredAt: twoHoursAgo,
+            lastHeartbeatAt: twoHoursAgo,
+          },
+          'stale-woken': {
+            name: 'stale-woken',
+            conversationId: wokenSid,
+            agentType: 'worker',
+            subscriptions: ['audit.ping'],
+            status: 'online',
+            ttlMinutes: 1,
+            registeredAt: twoHoursAgo,
+            lastHeartbeatAt: twoHoursAgo,
+          },
+          'stale-emitter': {
+            name: 'stale-emitter',
+            conversationId: emitterSid,
+            agentType: 'worker',
+            subscriptions: ['audit.ping'],
+            status: 'online',
+            ttlMinutes: 1,
+            registeredAt: twoHoursAgo,
+            lastHeartbeatAt: twoHoursAgo,
+          },
+          'stale-fail-wake': {
+            name: 'stale-fail-wake',
+            conversationId: failSid,
+            agentType: 'worker',
+            subscriptions: ['audit.ping'],
+            status: 'online',
+            ttlMinutes: 1,
+            registeredAt: twoHoursAgo,
+            lastHeartbeatAt: twoHoursAgo,
+          },
+          'explicit-offline': {
+            name: 'explicit-offline',
+            conversationId: offlineSid,
+            agentType: 'worker',
+            subscriptions: ['audit.ping'],
+            status: 'offline',
+            ttlMinutes: 1,
+            registeredAt: twoHoursAgo,
+            lastHeartbeatAt: twoHoursAgo,
+          },
+          'stored-stale-status': {
+            name: 'stored-stale-status',
+            conversationId: storedStaleSid,
+            agentType: 'worker',
+            subscriptions: ['audit.ping'],
+            status: 'stale',
+            ttlMinutes: 1,
+            registeredAt: twoHoursAgo,
+            lastHeartbeatAt: twoHoursAgo,
+          },
+        },
+        schedules: [],
+        notifications: [],
+        logs: [],
+      })
+    );
+
+    const hbHub = createHub({ dataDir: hbDir, adapter: hbAdapter });
+    try {
+      // 30a. Default ttlMinutes is 43200 (30 days); explicit ttlMinutes is honored
+      const defReg = hbHub.ops.registerAgent({ name: 'default-ttl-agent', agentType: 'worker' });
+      assert.equal(defReg.ok, true);
+      assert.equal(defReg.agent.ttlMinutes, 43200, 'Default ttlMinutes must be 43200 (30 days)');
+
+      const expReg = hbHub.ops.registerAgent({ name: 'explicit-ttl-agent', agentType: 'worker', ttlMinutes: 30 });
+      assert.equal(expReg.ok, true);
+      assert.equal(expReg.agent.ttlMinutes, 30, 'Explicit caller-supplied ttlMinutes must be honored');
+
+      // 30b. Initially all aged agents are stale (or offline) and skipped by emitEvent
+      const evBefore = await hbHub.ops.emitEvent({ topic: 'audit.ping', from: 'personal-hub', title: 'Before' });
+      assert.deepEqual(evBefore.matchedAgents, [], 'Aged stale & offline agents must initially be skipped by emitEvent');
+
+      // 30c. Sending a Hub message refreshes sender heartbeat AND successful wake delivery refreshes target heartbeat
+      const sendRes = await hbHub.ops.sendToAgent({
+        target: 'stale-woken',
+        from: 'stale-sender',
+        title: 'Activity Ping',
+        message: 'Checking in',
+      });
+      assert.equal(sendRes.ok, true);
+
+      // 30d. Emitting an event refreshes emitter heartbeat
+      const evByStale = await hbHub.ops.emitEvent({ topic: 'other.topic', from: 'stale-emitter', title: 'Emitter active' });
+      assert.equal(evByStale.ok, true);
+
+      // 30e. Stored status === 'stale' restores to 'online' on activity
+      const storedStaleSend = await hbHub.ops.sendToAgent({
+        target: 'default-ttl-agent',
+        from: 'stored-stale-status',
+        title: 'Back online',
+        message: 'Restoring from stored stale status',
+      });
+      assert.equal(storedStaleSend.ok, true);
+
+      // 30f. Failed wake delivery must NOT refresh target heartbeat
+      failWakeTarget = failSid;
+      const failSend = await hbHub.ops.sendToAgent({
+        target: 'stale-fail-wake',
+        from: 'default-ttl-agent',
+        title: 'Will fail',
+        message: 'Simulated failure',
+      });
+      assert.equal(failSend.ok, false);
+      failWakeTarget = null;
+
+      // 30g. Explicit 'offline' agent must NOT be flipped to 'online' by activity
+      const offSend = await hbHub.ops.sendToAgent({
+        target: 'explicit-offline',
+        from: 'explicit-offline',
+        title: 'Offline probe',
+        message: 'Must keep explicit offline status',
+      });
+      assert.equal(offSend.ok, true);
+
+      const discAfter = hbHub.ops.discoverAgents({ includePeers: false });
+      const byName = Object.fromEntries(discAfter.agents.map((a) => [a.name, a]));
+      assert.equal(byName['stale-sender'].effectiveStatus, 'online');
+      assert.ok(byName['stale-sender'].lastHeartbeatAt > twoHoursAgo);
+      assert.equal(byName['stale-woken'].effectiveStatus, 'online');
+      assert.ok(byName['stale-woken'].lastHeartbeatAt > twoHoursAgo);
+      assert.equal(byName['stale-emitter'].effectiveStatus, 'online');
+      assert.ok(byName['stale-emitter'].lastHeartbeatAt > twoHoursAgo);
+      assert.equal(byName['stored-stale-status'].status, 'online');
+      assert.equal(byName['stored-stale-status'].effectiveStatus, 'online');
+      assert.equal(byName['stale-fail-wake'].effectiveStatus, 'stale', 'Failed wake delivery must leave target stale');
+      assert.equal(byName['stale-fail-wake'].lastHeartbeatAt, twoHoursAgo);
+      assert.equal(byName['explicit-offline'].status, 'offline', 'Activity must NEVER override explicit offline status');
+      assert.equal(byName['explicit-offline'].effectiveStatus, 'offline');
+      assert.ok(byName['explicit-offline'].lastHeartbeatAt > twoHoursAgo);
+
+      // 30h. Subsequent emitEvent now wakes all 4 refreshed agents, while still skipping stale-fail-wake and explicit-offline
+      const evAfter = await hbHub.ops.emitEvent({ topic: 'audit.ping', from: 'personal-hub', title: 'After' });
+      assert.deepEqual(
+        evAfter.matchedAgents.sort(),
+        ['stale-emitter', 'stale-sender', 'stale-woken', 'stored-stale-status'],
+        'Refreshed active agents must receive emitEvent wakes while failed/offline agents stay excluded'
+      );
+    } finally {
+      hbHub.stop({ flush: false });
+    }
+
+    console.log('[test-isolated] Activity-driven heartbeat refresh, stale recovery on send/wake, offline preservation, and 30-day default ttlMinutes verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
