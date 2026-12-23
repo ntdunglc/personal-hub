@@ -714,7 +714,7 @@ export function createHub({
     const agentConvId = String(agent.conversationId || '').trim();
     const matched = state.schedules.filter((s) => {
       if (!s) return false;
-      const matchesName = Boolean(agentSlug && s.targetAgent && slugify(s.targetAgent) === agentSlug);
+      const matchesName = Boolean(agentSlug && s.targetAgent && !parsePeerTarget(s.targetAgent) && slugify(s.targetAgent) === agentSlug);
       const matchesConv = Boolean(agentConvId && s.conversationId && s.conversationId === agentConvId);
       return matchesName || matchesConv;
     });
@@ -879,6 +879,21 @@ export function createHub({
     }
     store.upsertAgent(rec);
     return rec;
+  }
+
+  function resolveCallerFrom(params = {}, fallback = 'personal-hub') {
+    const rawFrom = String(params?.from || '').trim();
+    if (rawFrom && rawFrom.toLowerCase() !== 'personal-hub') {
+      return rawFrom;
+    }
+    const callerId = String(params?.callerConversationId || params?.callerSessionId || '').trim();
+    if (callerId) {
+      const matched = Object.values(state.agents).find(
+        (a) => a && !a.unregistered && String(a.conversationId || '').trim() === callerId
+      );
+      if (matched?.name) return matched.name;
+    }
+    return rawFrom || fallback;
   }
 
   // -------------------------------------------------------------------------
@@ -2311,70 +2326,111 @@ export function createHub({
           sound: eventContext?.sound ?? sched.sound ?? 'Glass',
         });
       } else if (sched.action === 'wake_agent') {
-        const target = resolveAgentTarget(sched.targetAgent || sched.conversationId);
-        const cid = target?.conversationId || sched.conversationId;
         const body = `[Personal Hub Scheduled Wake-Up: ${sched.name}]\nTrigger: ${reason}\n\n${promptText}`;
-        const rt = resolveRuntimeAdapter(sched.runtime, target);
-        if (!rt.ok) {
-          result = { ok: false, error: rt.error };
+        const parsedPeer = parsePeerTarget(sched.targetAgent);
+        if (parsedPeer) {
+          const remoteTarget = `${parsedPeer.peer}:${parsedPeer.agent}`;
+          const wakeTitle = (sched.triggerType === 'watcher' && eventContext?.title) || sched.title || sched.name;
+          const sendRes = await ops.sendToAgent({
+            target: remoteTarget,
+            from: `schedule:${sched.name}`,
+            kind: 'direct',
+            topic: `schedule.${sched.id}`,
+            title: wakeTitle,
+            message: body,
+            payload: eventContext?.payload ?? null,
+          });
+          result = {
+            adapter: 'federation',
+            federated: true,
+            ok: Boolean(sendRes.ok),
+            queued: Boolean(sendRes.queued),
+            delivered: Boolean(sendRes.delivered),
+            deliveryId: sendRes.deliveryId || null,
+            peer: sendRes.peer || parsedPeer.peer,
+            target: sendRes.target || remoteTarget,
+            ...(sendRes.error ? { error: sendRes.error } : {}),
+          };
+          pushNotification({
+            kind: 'schedule_run',
+            topic: `schedule.${sched.id}`,
+            from: `schedule:${sched.name}`,
+            to: remoteTarget,
+            title: `Schedule fired: ${sched.name}`,
+            subtitle: `${sched.action} (${reason}, remote)`,
+            message: result.ok
+              ? (result.queued
+                  ? `Queued in federation outbox for ${remoteTarget}.`
+                  : `Remote agent woken successfully (${remoteTarget}).`)
+              : `Failed: ${result.error}`,
+            delivery: result,
+            read: result.ok,
+          });
         } else {
-          result = cid
-            ? await rt.adapter.sendMessage(cid, body, { title: sched.title || sched.name })
-            : { ok: false, error: 'No session/conversationId found for target agent' };
-          if (result && typeof result === 'object' && !result.adapter) {
-            result = { adapter: rt.adapter.name, ...result };
-          }
-          if (result?.ok) touchAgentActivity(target);
-
-          if (!result.ok && sched.fallbackNewConversation) {
-            addLog(`Schedule "${sched.name}" wake failed (${result.error}); falling back to new session`);
-            result = await rt.adapter.spawnSession(body, {
-              model: sched.model || '',
-              title: sched.title || sched.name,
-              ...(target?.projectId ? { projectId: target.projectId } : {}),
-            });
+          const target = resolveAgentTarget(sched.targetAgent || sched.conversationId);
+          const cid = target?.conversationId || sched.conversationId;
+          const rt = resolveRuntimeAdapter(sched.runtime, target);
+          if (!rt.ok) {
+            result = { ok: false, error: rt.error };
+          } else {
+            result = cid
+              ? await rt.adapter.sendMessage(cid, body, { title: sched.title || sched.name })
+              : { ok: false, error: 'No session/conversationId found for target agent' };
             if (result && typeof result === 'object' && !result.adapter) {
               result = { adapter: rt.adapter.name, ...result };
             }
-            const spawnedId = result.sessionId || result.conversationId;
-            if (result.ok && spawnedId) {
-              sched.conversationId = spawnedId;
-              if (target && !target.unregistered && state.agents[target.name]) {
-                const prevAgent = state.agents[target.name];
-                if (prevAgent.conversationId && prevAgent.conversationId !== spawnedId) {
-                  const chain = appendHandoffStretch(prevAgent, spawnedId, {
-                    reason: 'wake-fallback',
-                    summary: `Schedule "${sched.name}" wake failed; spawned replacement session.`,
-                    now,
-                  });
-                  state.agents[target.name] = {
-                    ...prevAgent,
-                    conversationId: spawnedId,
-                    generation: chain.generation,
-                    previousConversationId: chain.previousConversationId,
-                    handoffHistory: chain.handoffHistory,
-                    stretchStartedAt: chain.stretchStartedAt,
-                    status: 'online',
-                    lastHeartbeatAt: now,
-                  };
-                  store.upsertAgent(state.agents[target.name]);
-                  addLog(`Synced @${target.name} to fallback session ${spawnedId.slice(0, 8)}… (Gen ${chain.generation})`);
+            if (result?.ok) touchAgentActivity(target);
+
+            if (!result.ok && sched.fallbackNewConversation) {
+              addLog(`Schedule "${sched.name}" wake failed (${result.error}); falling back to new session`);
+              result = await rt.adapter.spawnSession(body, {
+                model: sched.model || '',
+                title: sched.title || sched.name,
+                ...(target?.projectId ? { projectId: target.projectId } : {}),
+              });
+              if (result && typeof result === 'object' && !result.adapter) {
+                result = { adapter: rt.adapter.name, ...result };
+              }
+              const spawnedId = result.sessionId || result.conversationId;
+              if (result.ok && spawnedId) {
+                sched.conversationId = spawnedId;
+                if (target && !target.unregistered && state.agents[target.name]) {
+                  const prevAgent = state.agents[target.name];
+                  if (prevAgent.conversationId && prevAgent.conversationId !== spawnedId) {
+                    const chain = appendHandoffStretch(prevAgent, spawnedId, {
+                      reason: 'wake-fallback',
+                      summary: `Schedule "${sched.name}" wake failed; spawned replacement session.`,
+                      now,
+                    });
+                    state.agents[target.name] = {
+                      ...prevAgent,
+                      conversationId: spawnedId,
+                      generation: chain.generation,
+                      previousConversationId: chain.previousConversationId,
+                      handoffHistory: chain.handoffHistory,
+                      stretchStartedAt: chain.stretchStartedAt,
+                      status: 'online',
+                      lastHeartbeatAt: now,
+                    };
+                    store.upsertAgent(state.agents[target.name]);
+                    addLog(`Synced @${target.name} to fallback session ${spawnedId.slice(0, 8)}… (Gen ${chain.generation})`);
+                  }
                 }
               }
             }
           }
+          pushNotification({
+            kind: 'schedule_run',
+            topic: `schedule.${sched.id}`,
+            from: `schedule:${sched.name}`,
+            to: target?.name || cid || 'new-conversation',
+            title: `Schedule fired: ${sched.name}`,
+            subtitle: `${sched.action} (${reason})`,
+            message: result.ok ? 'Agent woken successfully.' : `Failed: ${result.error}`,
+            delivery: result,
+            read: result.ok,
+          });
         }
-        pushNotification({
-          kind: 'schedule_run',
-          topic: `schedule.${sched.id}`,
-          from: `schedule:${sched.name}`,
-          to: target?.name || cid || 'new-conversation',
-          title: `Schedule fired: ${sched.name}`,
-          subtitle: `${sched.action} (${reason})`,
-          message: result.ok ? 'Agent woken successfully.' : `Failed: ${result.error}`,
-          delivery: result,
-          read: result.ok,
-        });
       } else {
         const body = `[Personal Hub Scheduled Task: ${sched.name}]\nTrigger: ${reason}\n\n${promptText}`;
         const rt = resolveRuntimeAdapter(sched.runtime);
@@ -2921,7 +2977,7 @@ export function createHub({
       const title = String(params.title || '').trim();
       const model = String(params.model || '').trim();
       const profile = String(params.profile || '').trim();
-      const from = String(params.from || 'personal-hub').trim();
+      const from = resolveCallerFrom(params);
       const regObj = typeof params.registerAs === 'object' && params.registerAs && !Array.isArray(params.registerAs)
         ? params.registerAs
         : null;
@@ -3089,7 +3145,7 @@ export function createHub({
       if (migrateSchedules) {
         for (const s of state.schedules) {
           const matchesConv = Boolean(oldId && s.conversationId === oldId);
-          const matchesTarget = Boolean(s.targetAgent && slugify(s.targetAgent) === slug);
+          const matchesTarget = Boolean(s.targetAgent && !parsePeerTarget(s.targetAgent) && slugify(s.targetAgent) === slug);
           if (!matchesConv && !matchesTarget) continue;
           s.conversationId = newConversationId;
           let promptUpdated = false;
@@ -3145,7 +3201,7 @@ export function createHub({
       const agentName = resolved && !resolved.unregistered ? resolved.name : '';
       const archived = parseBool(params.archived, true);
       const unregister = parseBool(params.unregister, false);
-      const from = String(params.from || 'personal-hub').trim();
+      const from = resolveCallerFrom(params);
 
       const rt = resolveRuntimeAdapter(params.runtime ?? params.adapter, resolved);
       if (!rt.ok) return { ok: false, statusCode: rt.statusCode || 400, error: rt.error };
@@ -3296,8 +3352,9 @@ export function createHub({
       delete state.agents[found.name];
       store.deleteAgent(found.name);
       addLog(`Agent unregistered: "${found.name}"`);
+      const resolvedFrom = resolveCallerFrom(params);
       const removedSchedules = cleanupSchedules
-        ? await cleanupSchedulesForAgent(found, { from: params.from || 'personal-hub' })
+        ? await cleanupSchedulesForAgent(found, { from: resolvedFrom })
         : [];
 
       if (parseBool(params.archive, false) && sessionId) {
@@ -3306,7 +3363,7 @@ export function createHub({
           archived: true,
           unregister: false,
           runtime: params.runtime ?? params.adapter ?? agentRuntime,
-          from: params.from || 'personal-hub',
+          from: resolvedFrom,
         });
         return {
           ok: true,
@@ -3492,11 +3549,10 @@ export function createHub({
         return { ok: false, error: 'kind must be "direct", "report", "delegation", "request", "onboarding", "handoff", or "query"' };
       }
       const topic = String(params.topic || `agent.${kind}`).trim();
-      const from = String(params.from || 'personal-hub').trim();
+      const from = resolveCallerFrom(params);
       touchAgentActivity(from);
       const title = String(params.title || `Message from ${from}`).trim();
       const inReplyTo = String(params.inReplyTo || '').trim();
-      touchAgentActivity(from);
       let threadId = String(params.threadId || '').trim();
       if (!threadId && inReplyTo) {
         const parent = state.notifications.find((n) => n.id === inReplyTo);
@@ -3853,7 +3909,7 @@ export function createHub({
       const title = String(params.title || 'Personal Hub').trim();
       const subtitle = String(params.subtitle || '').trim();
       const sound = params.sound === undefined ? 'Glass' : String(params.sound);
-      const from = String(params.from || 'personal-hub').trim();
+      const from = resolveCallerFrom(params);
       const rawItems = Array.isArray(params.items) ? params.items : [];
       const items = rawItems
         .filter((item) => item && typeof item === 'object')
@@ -3990,7 +4046,7 @@ export function createHub({
     async emitEvent(params = {}) {
       const topic = String(params.topic || '').trim();
       if (!topic) return { ok: false, error: 'topic is required' };
-      const from = String(params.from || 'personal-hub').trim();
+      const from = resolveCallerFrom(params);
       touchAgentActivity(from);
       const title = String(params.title || `Event: ${topic}`).trim();
       const message = String(params.message || '').trim();
@@ -4167,14 +4223,22 @@ export function createHub({
         return { ok: false, error: 'prompt (or message) is required' };
       }
 
-      const targetAgent = String(params.targetAgent || '').trim();
+      let targetAgent = String(params.targetAgent || '').trim();
+      const isRemoteTargetSyntax = targetAgent.includes(':') && !targetAgent.includes('://');
+      const parsedPeerTarget = parsePeerTarget(targetAgent);
+      if (isRemoteTargetSyntax && !parsedPeerTarget) {
+        return { ok: false, statusCode: 400, error: `Invalid remote targetAgent "${targetAgent}" (expected "<peer>:<agent>")` };
+      }
+      if (parsedPeerTarget) {
+        targetAgent = `${parsedPeerTarget.peer}:${parsedPeerTarget.agent}`;
+      }
       let conversationId = String(params.conversationId || params.sessionId || '').trim();
-      if (action === 'wake_agent' && !conversationId && targetAgent) {
+      if (action === 'wake_agent' && !conversationId && targetAgent && !parsedPeerTarget) {
         const resolved = resolveAgentTarget(targetAgent);
         if (resolved) conversationId = resolved.conversationId;
       }
       if (action === 'wake_agent' && !conversationId && !targetAgent) {
-        return { ok: false, error: 'wake_agent requires targetAgent (registered agent name) or conversationId/sessionId' };
+        return { ok: false, error: 'wake_agent requires targetAgent (registered agent name or "<peer>:<agent>") or conversationId/sessionId' };
       }
 
       let expiresAt = '';
@@ -4442,12 +4506,24 @@ export function createHub({
           }
         }
         if (params.targetAgent !== undefined) {
-          const nextTarget = String(params.targetAgent || '').trim();
+          let nextTarget = String(params.targetAgent || '').trim();
+          const isRemoteSyntax = nextTarget.includes(':') && !nextTarget.includes('://');
+          const parsedRemote = parsePeerTarget(nextTarget);
+          if (isRemoteSyntax && !parsedRemote) {
+            return { ok: false, statusCode: 400, error: `Invalid remote targetAgent "${nextTarget}" (expected "<peer>:<agent>")` };
+          }
+          if (parsedRemote) {
+            nextTarget = `${parsedRemote.peer}:${parsedRemote.agent}`;
+          }
           if (nextTarget !== sched.targetAgent) {
             sched.targetAgent = nextTarget;
-            if (sched.action === 'wake_agent' && nextTarget && params.conversationId === undefined && params.sessionId === undefined) {
-              const resolved = resolveAgentTarget(nextTarget);
-              if (resolved) sched.conversationId = resolved.conversationId;
+            if (sched.action === 'wake_agent' && params.conversationId === undefined && params.sessionId === undefined) {
+              if (parsedRemote) {
+                sched.conversationId = '';
+              } else if (nextTarget) {
+                const resolved = resolveAgentTarget(nextTarget);
+                if (resolved) sched.conversationId = resolved.conversationId;
+              }
             }
             changed.push('targetAgent');
           }
@@ -5158,7 +5234,7 @@ export function createHub({
 
       const filename = sanitizeTransferFilename(params.filename || params.name || basename(absSource));
       const transferId = randomUUID();
-      const fromAgent = String(params.from || 'personal-hub').trim();
+      const fromAgent = resolveCallerFrom(params);
       const threadId = String(params.threadId || '').trim() || randomUUID();
       const title = String(params.title || `File transfer: ${filename}`).trim();
       const message = String(params.message || '').trim();

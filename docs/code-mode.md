@@ -100,7 +100,7 @@ hub.agents.send(opts: {
   target?: string;      // local slug, "<peer>:<agent>", or sessionId
   targets?: string[];   // multicast sharing one threadId
   message: string;
-  from?: string;
+  from?: string;        // auto-resolved from env.conversationId when omitted (or "personal-hub") if caller is registered
   title?: string;
   kind?: "direct" | "report" | "delegation" | "request" | "onboarding" | "handoff" | "query";
   topic?: string;
@@ -119,7 +119,7 @@ hub.sessions.spawn(opts: {
   profile?: string;
   projectId?: string;
   runtime?: string;
-  from?: string;
+  from?: string;        // auto-resolved from env.conversationId when omitted (or "personal-hub") if caller is registered
   registerAs?: string | Record<string, unknown>;
 }): Promise<{ ok: boolean; sessionId: string | null; conversationId: string | null; projectId?: string; registeredAgent?: Agent | null }>
 
@@ -156,7 +156,7 @@ hub.schedules.create(opts: {
   debounceMs?: number;
   maxEventsPerMinute?: number;
   action?: "wake_agent" | "new_conversation" | "notify_user" | "emit_event"; // default: "emit_event" for watcher, "wake_agent" otherwise
-  targetAgent?: string;        // required (or conversationId) for action="wake_agent"
+  targetAgent?: string;        // required (or conversationId) for action="wake_agent"; accepts local slug or remote "<peer>:<agent>" (federated delivery + durable outbox when peer is offline)
   conversationId?: string;
   runtime?: string;
   fallbackNewConversation?: boolean;

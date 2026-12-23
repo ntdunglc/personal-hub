@@ -7393,6 +7393,306 @@ if (op === 'spawn') {
     console.log('[test-isolated] Activity-driven heartbeat refresh, stale recovery on send/wake, offline preservation, and 30-day default ttlMinutes verified.');
   }
 
+  // 31. Topology Upgrades: Auto-resolve caller slug for `from` (Fix A) + Native Remote `<peer>:<agent>` `wake_agent` Schedules (Fix B)
+  {
+    // 31a. Fix A: Auto-resolve caller slug from env.conversationId / callerConversationId across sendToAgent, emitEvent, notifyUser
+    const attrDir = join(tmpDir, 'caller-attr-hub');
+    const attrSentEnvelopes = [];
+    const attrAdapter = {
+      name: 'attr-mock',
+      async sendMessage(cid, body, opts = {}) {
+        attrSentEnvelopes.push({ cid, body, title: opts.title || '' });
+        return { ok: true, adapter: 'attr-mock' };
+      },
+      async spawnSession() {
+        const sid = randomUUID();
+        return { ok: true, adapter: 'attr-mock', sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    };
+    const attrHub = createHub({ dataDir: attrDir, adapter: attrAdapter });
+    attrHub.startIpcServer();
+    const callerConvId = randomUUID();
+    const peerConvId = randomUUID();
+    const unregConvId = randomUUID();
+    let regMcp = null;
+    let unregMcp = null;
+    try {
+      attrHub.ops.registerAgent({ name: 'caller-lead', conversationId: callerConvId, agentType: 'lead', status: 'online' });
+      attrHub.ops.registerAgent({ name: 'peer-target', conversationId: peerConvId, agentType: 'lead', status: 'online' });
+
+      regMcp = createMcpClient(
+        {
+          PERSONAL_HUB_MCP_MODE: undefined,
+          PERSONAL_HUB_HOST: 'antigravity',
+          ANTIGRAVITY_CONVERSATION_ID: callerConvId,
+        },
+        attrDir
+      );
+
+      const regExec = await regMcp.callTool('hub_exec', {
+        code: `
+          const omitted = hub.assert(await hub.agents.send({
+            target: "peer-target",
+            title: "No From Passed",
+            message: "Should attribute to caller-lead",
+          }), "omitted");
+          const defaultPlaceholder = hub.assert(await hub.agents.send({
+            target: "peer-target",
+            from: "personal-hub",
+            title: "Placeholder From Passed",
+            message: "Should also attribute to caller-lead",
+          }), "placeholder");
+          const explicitCustom = hub.assert(await hub.agents.send({
+            target: "peer-target",
+            from: "custom-alias",
+            title: "Explicit Custom From",
+            message: "Should preserve custom-alias",
+          }), "explicit");
+          const ev = hub.assert(await hub.events.emit("attr.test", {
+            title: "Event Without From",
+            message: "Emitted without explicit from",
+          }), "event");
+          const notif = hub.assert(await hub.notifyUser({
+            title: "Notify Without From",
+            message: "Needs user attention",
+            macos: false,
+          }), "notify");
+          return {
+            omittedFrom: omitted.notification.from,
+            placeholderFrom: defaultPlaceholder.notification.from,
+            explicitFrom: explicitCustom.notification.from,
+            eventFrom: ev.notification.from,
+            notifyFrom: notif.notification.from,
+            notifyReplyTo: notif.notification.replyTo,
+          };
+        `,
+      });
+      assert.equal(regExec.data.ok, true, `Caller attribution hub_exec failed: ${regExec.data.error}`);
+      const ar = regExec.data.result;
+      assert.equal(ar.omittedFrom, 'caller-lead', 'Omitting `from` must auto-resolve to registered caller slug');
+      assert.equal(ar.placeholderFrom, 'caller-lead', 'Passing `from: "personal-hub"` from a registered caller must resolve to caller slug');
+      assert.equal(ar.explicitFrom, 'custom-alias', 'Explicit non-default `from` must be preserved');
+      assert.equal(ar.eventFrom, 'caller-lead', 'emitEvent without `from` must resolve to caller slug');
+      assert.equal(ar.notifyFrom, 'caller-lead', 'notifyUser without `from` must resolve to caller slug');
+      assert.equal(ar.notifyReplyTo, 'caller-lead', 'notifyUser auto-resolved `from` must also populate replyTo');
+      assert.ok(attrSentEnvelopes[0].body.includes('From: caller-lead'), 'Delivered envelope must show resolved `From: caller-lead`');
+      assert.ok(attrSentEnvelopes[1].body.includes('From: caller-lead'), 'Placeholder `personal-hub` envelope must show resolved `From: caller-lead`');
+      assert.ok(attrSentEnvelopes[2].body.includes('From: custom-alias'), 'Explicit custom `from` envelope must show `From: custom-alias`');
+
+      // Unregistered caller conversationId must fall back cleanly to "personal-hub"
+      unregMcp = createMcpClient(
+        {
+          PERSONAL_HUB_MCP_MODE: undefined,
+          PERSONAL_HUB_HOST: 'antigravity',
+          ANTIGRAVITY_CONVERSATION_ID: unregConvId,
+        },
+        attrDir
+      );
+      const unregExec = await unregMcp.callTool('hub_exec', {
+        code: `
+          const res = hub.assert(await hub.agents.send({
+            target: "peer-target",
+            title: "Unregistered Caller",
+            message: "Falls back to personal-hub",
+          }), "unreg-send");
+          return { from: res.notification.from };
+        `,
+      });
+      assert.equal(unregExec.data.ok, true);
+      assert.equal(unregExec.data.result.from, 'personal-hub', 'Unregistered caller must fall back to "personal-hub"');
+    } finally {
+      if (regMcp) await regMcp.close().catch(() => {});
+      if (unregMcp) await unregMcp.close().catch(() => {});
+      attrHub.stop({ flush: false });
+    }
+
+    // 31b. Fix B: Native remote `<peer>:<agent>` `wake_agent` schedules (event, cron, once + offline outbox queuing + local cleanup isolation)
+    const savedFedEnabled = process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+    const savedFedDiscovery = process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+    const savedFedHost = process.env.PERSONAL_HUB_FEDERATION_HOST;
+    const savedFedPort = process.env.PERSONAL_HUB_FEDERATION_PORT;
+    process.env.PERSONAL_HUB_FEDERATION_ENABLED = '1';
+    process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = '0';
+    process.env.PERSONAL_HUB_FEDERATION_HOST = '127.0.0.1';
+    delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+
+    const rSchedDirA = join(tmpDir, 'remote-sched-hub-a');
+    const rSchedDirB = join(tmpDir, 'remote-sched-hub-b');
+    const deliveredRemoteB = [];
+    let localSpawnsOnA = 0;
+    const makeSchedAdapter = (arr, trackSpawns = false) => ({
+      name: 'remote-sched-mock',
+      async sendMessage(conversationId, body, opts = {}) {
+        arr.push({ conversationId, body, title: opts.title || '' });
+        return { ok: true, adapter: 'remote-sched-mock' };
+      },
+      async spawnSession() {
+        if (trackSpawns) localSpawnsOnA += 1;
+        const sid = randomUUID();
+        return { ok: true, adapter: 'remote-sched-mock', sessionId: sid, conversationId: sid };
+      },
+      async getSessionMetadata() {
+        return { ok: true, metadata: {} };
+      },
+    });
+
+    const probePortSrv = createHttpServer((_req, res) => res.end());
+    await new Promise((r) => probePortSrv.listen(0, '127.0.0.1', r));
+    const portRemoteB = probePortSrv.address().port;
+    await new Promise((r) => probePortSrv.close(r));
+
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'sched-hub-a', '--port', '0', '--host', '127.0.0.1', '--data-dir', rSchedDirA, '--json']);
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'sched-hub-b', '--port', String(portRemoteB), '--host', '127.0.0.1', '--data-dir', rSchedDirB, '--json']);
+
+    let rHubA = null;
+    let rHubB = null;
+    try {
+      rHubA = createHub({
+        dataDir: rSchedDirA,
+        adapter: makeSchedAdapter([], true),
+        outboxBackoffMs: [15000, 30000],
+        enableWakeHello: false,
+      });
+      const stA = await rHubA.startFederation();
+      assert.equal(stA.ok, true);
+
+      const startRHubB = async () => {
+        const h = createHub({
+          dataDir: rSchedDirB,
+          adapter: makeSchedAdapter(deliveredRemoteB, false),
+          enableWakeHello: false,
+        });
+        const st = await h.startFederation();
+        assert.equal(st.ok, true);
+        return { hub: h, url: `http://127.0.0.1:${st.port}` };
+      };
+
+      const startedB = await startRHubB();
+      rHubB = startedB.hub;
+      const urlRemoteB = startedB.url;
+      const tokenRemoteB = rHubB.ops.getPairInfo().token;
+
+      rHubB.ops.registerAgent({
+        name: 'remote-house-lead',
+        conversationId: randomUUID(),
+        agentType: 'lead',
+        status: 'online',
+      });
+      await rHubA.ops.peers({ op: 'add', name: 'sched-hub-b', url: urlRemoteB, token: tokenRemoteB, ping: true });
+
+      // Malformed remote targetAgent syntax must fail fast with 400
+      const badRemote1 = rHubA.ops.createSchedule({
+        name: 'Bad Remote Target 1',
+        triggerType: 'cron',
+        cron: '0 * * * *',
+        action: 'wake_agent',
+        targetAgent: 'sched-hub-b:',
+        prompt: 'Should fail',
+      });
+      assert.equal(badRemote1.ok, false);
+      assert.match(String(badRemote1.error || ''), /Invalid remote targetAgent/i);
+
+      // 1) Event-triggered remote wake_agent schedule
+      const evSched = rHubA.ops.createSchedule({
+        name: 'Forward House Event',
+        triggerType: 'event',
+        eventTopic: 'house.door.*',
+        action: 'wake_agent',
+        targetAgent: 'sched-hub-b:remote-house-lead',
+        prompt: 'Inspect front door event',
+      });
+      assert.equal(evSched.ok, true, `Remote event wake schedule creation failed: ${evSched.error}`);
+      assert.equal(evSched.schedule.targetAgent, 'sched-hub-b:remote-house-lead');
+      assert.equal(evSched.schedule.conversationId, '');
+
+      const evFired = await rHubA.ops.emitEvent({
+        topic: 'house.door.open',
+        from: 'ha-watcher',
+        title: 'Front Door Opened',
+        message: 'Garage entry opened',
+        payload: { sensor: 'front_door', state: 'open' },
+      });
+      assert.equal(evFired.ok, true);
+      assert.deepEqual(evFired.matchedSchedules, ['Forward House Event']);
+      assert.equal(deliveredRemoteB.length, 1, 'Event wake_agent schedule must deliver directly to remote peer:agent');
+      assert.ok(deliveredRemoteB[0].body.includes('Inspect front door event'));
+      assert.ok(deliveredRemoteB[0].body.includes('house.door.open'));
+      assert.ok(deliveredRemoteB[0].body.includes('front_door'));
+
+      // 2) Cron remote wake_agent schedule (run_now)
+      const cronSched = rHubA.ops.createSchedule({
+        name: 'Remote Daily Check',
+        triggerType: 'cron',
+        cron: '0 8 * * *',
+        enabled: false,
+        action: 'wake_agent',
+        targetAgent: 'sched-hub-b:remote-house-lead',
+        prompt: 'CRON_REMOTE_WAKE_PAYLOAD',
+      });
+      assert.equal(cronSched.ok, true);
+      const cronRun = await rHubA.ops.manageSchedule({ id: cronSched.schedule.id, op: 'run_now' });
+      assert.equal(cronRun.ok, true);
+      assert.equal(cronRun.execution?.ok, true);
+      assert.equal(cronRun.execution?.federated, true);
+      assert.equal(cronRun.execution?.delivered, true);
+      assert.equal(deliveredRemoteB.length, 2);
+      assert.ok(deliveredRemoteB[1].body.includes('CRON_REMOTE_WAKE_PAYLOAD'));
+
+      // 3) Local unregister/handoff for same slug on hub-a must NOT delete or alter remote `sched-hub-b:remote-house-lead` schedules
+      rHubA.ops.registerAgent({ name: 'remote-house-lead', conversationId: randomUUID(), agentType: 'lead', status: 'online' });
+      const unregLocalSameSlug = await rHubA.ops.unregisterAgent({ name: 'remote-house-lead', cleanupSchedules: true });
+      assert.equal(unregLocalSameSlug.ok, true);
+      assert.equal(unregLocalSameSlug.removedSchedules.length, 0, 'Unregistering local agent must NOT delete remote peer:agent schedules');
+      assert.ok(rHubA.ops.listSchedules().schedules.some((s) => s.id === evSched.schedule.id));
+
+      // 4) Once remote wake_agent schedule while peer is OFFLINE -> queues cleanly in durable federation_outbox, no local fallback spawn, delivers on peer recovery
+      rHubB.stop();
+      rHubB = null;
+
+      const onceSched = rHubA.ops.createSchedule({
+        name: 'Remote Once Offline',
+        triggerType: 'once',
+        runAt: new Date(Date.now() + 600_000).toISOString(),
+        action: 'wake_agent',
+        targetAgent: 'sched-hub-b:remote-house-lead',
+        fallbackNewConversation: true,
+        prompt: 'ONCE_OFFLINE_OUTBOX_WAKE',
+      });
+      assert.equal(onceSched.ok, true);
+      const onceRun = await rHubA.ops.manageSchedule({ id: onceSched.schedule.id, op: 'run_now' });
+      assert.equal(onceRun.ok, true);
+      assert.equal(onceRun.execution?.ok, true, 'Offline remote wake schedule must succeed by queuing in federation outbox');
+      assert.equal(onceRun.execution?.queued, true);
+      assert.equal(localSpawnsOnA, 0, 'Remote wake schedule must NEVER spawn a local fallback session when peer is offline');
+      assert.equal(rHubA.ops.status().counts.outboxQueued, 1, 'Offline remote wake must be durably queued in federation_outbox');
+
+      // Bring hub-b back online and flush outbox -> remote agent receives the scheduled wake!
+      rHubB = (await startRHubB()).hub;
+      const flushRes = await rHubA.ops.flushOutbox({ peer: 'sched-hub-b', force: true });
+      assert.equal(flushRes.ok, true);
+      assert.equal(flushRes.delivered, 1);
+      assert.equal(rHubA.ops.status().counts.outboxQueued, 0);
+      assert.equal(deliveredRemoteB.length, 3);
+      assert.ok(deliveredRemoteB[2].body.includes('ONCE_OFFLINE_OUTBOX_WAKE'));
+    } finally {
+      if (rHubA) rHubA.stop();
+      if (rHubB) rHubB.stop();
+      if (savedFedEnabled === undefined) delete process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+      else process.env.PERSONAL_HUB_FEDERATION_ENABLED = savedFedEnabled;
+      if (savedFedDiscovery === undefined) delete process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+      else process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = savedFedDiscovery;
+      if (savedFedHost === undefined) delete process.env.PERSONAL_HUB_FEDERATION_HOST;
+      else process.env.PERSONAL_HUB_FEDERATION_HOST = savedFedHost;
+      if (savedFedPort === undefined) delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+      else process.env.PERSONAL_HUB_FEDERATION_PORT = savedFedPort;
+    }
+
+    console.log('[test-isolated] Topology upgrades (auto-resolved caller slug for `from` + native remote `<peer>:<agent>` wake_agent schedules with outbox queuing) verified.');
+  }
+
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');
 } finally {
   if (mcp) await mcp.close().catch(() => {});

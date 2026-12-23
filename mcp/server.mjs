@@ -1317,10 +1317,10 @@ async function handleRequest(msg) {
         return;
       }
       const callArgs = { ...args };
+      const allowAgyEnv = process.env.PERSONAL_HUB_HOST === 'antigravity' || !IS_ISOLATED_NON_AGY_DIR;
+      const envSessionId = process.env.PERSONAL_HUB_SESSION_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_CONVERSATION_ID : '');
+      const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_PROJECT_ID : '');
       if (toolName === 'hub_register_agent') {
-        const allowAgyEnv = process.env.PERSONAL_HUB_HOST === 'antigravity' || !IS_ISOLATED_NON_AGY_DIR;
-        const envSessionId = process.env.PERSONAL_HUB_SESSION_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_CONVERSATION_ID : '');
-        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_PROJECT_ID : '');
         if (!String(callArgs.conversationId || callArgs.sessionId || '').trim() && envSessionId) {
           callArgs.conversationId = envSessionId;
         }
@@ -1328,8 +1328,6 @@ async function handleRequest(msg) {
           callArgs.projectId = envProjectId;
         }
       } else if (toolName === 'hub_spawn_session') {
-        const allowAgyEnv = process.env.PERSONAL_HUB_HOST === 'antigravity' || !IS_ISOLATED_NON_AGY_DIR;
-        const envProjectId = process.env.PERSONAL_HUB_PROJECT_ID || (allowAgyEnv ? process.env.ANTIGRAVITY_PROJECT_ID : '');
         const regProjectId = typeof callArgs.registerAs === 'object' && callArgs.registerAs && !Array.isArray(callArgs.registerAs)
           ? String(callArgs.registerAs.projectId || '').trim()
           : '';
@@ -1342,6 +1340,13 @@ async function handleRequest(msg) {
         if (callArgs.limit === undefined && !String(callArgs.id || '').trim()) {
           callArgs.limit = 20;
         }
+      }
+      if (
+        envSessionId &&
+        ['hub_send_to_agent', 'hub_emit_event', 'hub_notify_user', 'hub_spawn_session', 'hub_send_file', 'hub_archive_session', 'hub_unregister_agent'].includes(toolName) &&
+        !String(callArgs.callerConversationId || callArgs.callerSessionId || '').trim()
+      ) {
+        callArgs.callerConversationId = envSessionId;
       }
       let out;
       try {

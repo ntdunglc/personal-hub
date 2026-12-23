@@ -28,7 +28,7 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   'hub.sessions.rename(targetOrOpts: string | { target?|sessionId?|conversationId?, title }, title?: string): Promise<{ ok, sessionId, title }>',
   'hub.schedules.list(filter?: { enabled?, triggerType?, action?, targetAgent?, query? }): Promise<{ ok, count, schedules: Schedule[] }>',
   'hub.schedules.create(opts: { name, triggerType: "cron"|"once"|"event"|"watcher", enabled?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, command?, args?, cwd?, env?, cooldownSeconds?, action?: "wake_agent"|"new_conversation"|"notify_user"|"emit_event", targetAgent?, conversationId?, runtime?, fallbackNewConversation?, model?, title?, prompt?, message?, sound?, maxRuns?, deleteOnComplete?, expiresAt?, catchUp? }): Promise<{ ok, schedule }>',
-  '  // Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->targetAgent|conversationId + prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic; persisted as schedule.eventTopic; prompt optional).',
+  '  // Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->targetAgent (local slug or "<peer>:<agent>")|conversationId + prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic; persisted as schedule.eventTopic; prompt optional).',
   'hub.schedules.update(idOrName: string, patch: { newName?, name?, title?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }): Promise<{ ok, updated: string[], schedule }>',
   'hub.schedules.manage(idOrName: string, op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete", opts?): Promise<{ ok, schedule?, deleted?, execution? }>',
   'hub.inbox.list(filter?: { id?, unreadOnly?, kind?, threadId?, participant?, query?, limit?, compact? }): Promise<{ ok, compact?: true, unreadCount, total, items: InboxItem[] | CompactInboxItem[] }> // returns full InboxItem[] in-VM by default; pass compact:true for CompactInboxItem[] (<=240-char preview, omits message/payload)',
@@ -83,7 +83,7 @@ export const HUB_HELP_TOPICS = {
       'hub.agents.register(opts)': 'Opts: { name, conversationId?, sessionId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, projectId?, homeDir?, discoverable?, runtime?, status?, ttlMinutes?, metadata? }. Auto-fills conversationId & projectId from env when omitted. Returns { ok, agent: Agent }.',
       'hub.agents.unregister(name, opts?)': 'Opts: { archive?: boolean, cleanupSchedules?: boolean }. Returns { ok, removed, removedSchedules, sessionId?, archived?, archiveResult?, archiveError? }.',
       'hub.agents.handoff(opts)': 'Opts: { name, newConversationId|newSessionId, oldConversationId?, reason?, summary?, migrateSchedules? }. Returns { ok, agent: Agent }.',
-      'hub.agents.send(opts)': 'Opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }. Supports "<peer>:<agent>". Returns { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }.',
+      'hub.agents.send(opts)': 'Opts: { target?|targets?, message, from?, title?, kind?: "direct"|"report"|"delegation"|"request"|"onboarding"|"handoff"|"query", threadId?, inReplyTo? }. Supports "<peer>:<agent>". Auto-resolves caller agent slug for `from` via env.conversationId when omitted. Returns { ok, target?, threadId?, queued?, delivered?, deliveryId?, results? }.',
     },
     itemShapes: {
       Agent: '{ name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }',
@@ -101,7 +101,7 @@ export const HUB_HELP_TOPICS = {
   schedules: {
     methods: {
       'hub.schedules.list(filter?)': 'Optional filter: { enabled?, triggerType?, action?, targetAgent?, query? }. Returns { ok, count, schedules: Schedule[] }.',
-      'hub.schedules.create(opts)': 'Opts: { name, triggerType: "cron"|"once"|"event"|"watcher", enabled?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, command?, args?, cwd?, env?, cooldownSeconds?, action?: "wake_agent"|"new_conversation"|"notify_user"|"emit_event", targetAgent?, conversationId?, runtime?, fallbackNewConversation?, model?, title?, prompt?, message?, sound?, maxRuns?, deleteOnComplete?, expiresAt?, catchUp? }. Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->(targetAgent|conversationId)+prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic, persisted as schedule.eventTopic; prompt optional). Returns { ok, schedule: Schedule }.',
+      'hub.schedules.create(opts)': 'Opts: { name, triggerType: "cron"|"once"|"event"|"watcher", enabled?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, command?, args?, cwd?, env?, cooldownSeconds?, action?: "wake_agent"|"new_conversation"|"notify_user"|"emit_event", targetAgent?, conversationId?, runtime?, fallbackNewConversation?, model?, title?, prompt?, message?, sound?, maxRuns?, deleteOnComplete?, expiresAt?, catchUp? }. Required by triggerType: cron->cron; once->runAt; event->eventTopic; watcher->command. Required by action: wake_agent->(targetAgent local slug or "<peer>:<agent>" | conversationId)+prompt; notify_user/new_conversation->prompt; emit_event->eventTopic (or emitTopic/topic, persisted as schedule.eventTopic; prompt optional). Returns { ok, schedule: Schedule }.',
       'hub.schedules.update(idOrName, patch)': 'Update mutable fields in-place ({ newName?, name?, title?, cron?, timezone?, runAt?, eventTopic?, emitTopic?, prompt?, message?, enabled?, cooldownSeconds?, minIntervalSeconds?, expiresAt?, targetAgent? }). Pass newName to rename (name also renames when idOrName is an id); title updates the message/notification subject separately. Returns { ok, updated: string[], schedule: Schedule }.',
       'hub.schedules.manage(idOrName, op, opts?)': 'op: "enable"|"disable"|"pause"|"resume"|"update"|"run_now"|"restart"|"delete". Returns { ok, schedule?, deleted?, execution? }.',
     },
@@ -206,6 +206,16 @@ export function getHubHelp(topic) {
     availableTopics: Object.keys(HUB_HELP_TOPICS),
   };
 }
+
+const CALLER_ATTRIBUTED_OPS = new Set([
+  'sendToAgent',
+  'emitEvent',
+  'notifyUser',
+  'spawnSession',
+  'sendFile',
+  'archiveSession',
+  'unregisterAgent',
+]);
 
 const ALLOWED_BRIDGE_OPS = new Set([
   'status',
@@ -559,6 +569,11 @@ export async function executeHubCode({
         : '';
       if (parsedArgs.projectId === undefined && !regProjectId && envObj.projectId) {
         parsedArgs.projectId = envObj.projectId;
+      }
+    }
+    if (CALLER_ATTRIBUTED_OPS.has(op)) {
+      if (!String(parsedArgs.callerConversationId || parsedArgs.callerSessionId || '').trim() && envObj.conversationId) {
+        parsedArgs.callerConversationId = envObj.conversationId;
       }
     }
 
