@@ -137,7 +137,8 @@ function isJsonContentType(contentType) {
 export function getApiRouteTable(ops) {
   return [
     { method: 'GET', path: '/api/state', handler: () => ops.getState() },
-    { method: 'GET', path: '/api/quota', handler: () => ops.getQuota() },
+    { method: 'GET', path: '/api/status', handler: (d) => ops.getStatusLive(d) },
+    { method: 'GET', path: '/api/quota', handler: (d) => ops.getQuotaLive(d) },
     { method: 'POST', path: '/api/quota/refresh', handler: () => ops.refreshQuota() },
     { method: 'POST', path: '/api/agents/register', handler: (d) => ops.registerAgent(d) },
     { method: 'POST', path: '/api/agents/spawn', handler: (d) => ops.spawnSession(d) },
@@ -269,8 +270,11 @@ export function createHttpHandler(
   return async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
     let pathname = '/';
+    let queryParams = {};
     try {
-      pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      pathname = parsedUrl.pathname;
+      queryParams = Object.fromEntries(parsedUrl.searchParams.entries());
     } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Malformed URL' }));
@@ -346,7 +350,7 @@ export function createHttpHandler(
     const handler = routeMap.get(`${method} ${pathname}`);
     if (handler) {
       try {
-        const body = method === 'POST' ? await readJsonBody(req, { requireJsonContentType: true }) : {};
+        const body = method === 'POST' ? await readJsonBody(req, { requireJsonContentType: true }) : queryParams;
         const result = await handler(body);
         const status =
           result && result.ok === false && Number.isInteger(result.statusCode)

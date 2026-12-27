@@ -31,13 +31,14 @@ env: Readonly<{
 ```ts
 hub.assert<T extends { ok: boolean; error?: string }>(res: T, label?: string): T
 hub.help(topic?: string): HelpDoc
-hub.status(): Promise<{
+hub.status(opts?: { fresh?: boolean }): Promise<{
   ok: boolean;
   running: boolean;
   adapter: string;
   availableRuntimes: string[];
   counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply };
   federation: { enabled, listening, nodeName, port, url, peerCount, enabledPeerCount, queuedOutbox };
+  quota: QuotaStatus;
 }>
 ```
 
@@ -255,6 +256,8 @@ hub.notifyUser(opts: { title?: string; subtitle?: string; message?: string; from
 ### Inner Item Shapes
 ```ts
 StatusCounts:     { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }
+QuotaStatus:      { ok, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: QuotaBucket[] }
+QuotaBucket:      { id, label, remainingFraction, remainingPercent, remainingAmount, resetAt, resetInSeconds, disabled, window?, group? }
 Agent:            { name, agentType, role, status, effectiveStatus, reportsTo, directReports, conversationId, homeDir, description, capabilities, tags, workspace, projectId, generation, remote?, peer? }
 Schedule:         { id, name, enabled, triggerType, cron?, timezone?, runAt?, eventTopic?, action, targetAgent?, conversationId?, title, prompt, nextRunAt, runCount, lastRunAt, lastStatus, lastError, retryCount, nextRetryAt, expiresAt?, watcherState? }
 InboxItem:        { id, kind, messageKind?, topic?, from, to, threadId, inReplyTo?, title, subtitle?, message, read, createdAt, replyTo?, userResponse?, delivery?, items?, payload? }

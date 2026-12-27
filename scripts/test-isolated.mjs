@@ -6459,6 +6459,32 @@ if (op === 'spawn') {
       async getSessionMetadata() {
         return { ok: true, metadata: {} };
       },
+      getQuota() {
+        return {
+          ok: true,
+          supported: true,
+          source: 'cm-mock',
+          updatedAt: Date.now(),
+          stale: false,
+          canRefresh: true,
+          planTier: null,
+          accountHint: null,
+          buckets: [
+            {
+              id: 'gemini-5h',
+              label: 'Gemini (5h)',
+              remainingFraction: 0.92,
+              remainingPercent: 92,
+              remainingAmount: null,
+              resetAt: new Date(Date.now() + 3600_000).toISOString(),
+              resetInSeconds: 3600,
+              disabled: false,
+              window: '5h',
+              group: 'Gemini Models',
+            },
+          ],
+        };
+      },
     };
 
     const cmHub = createHub({ dataDir: cmDir, adapter: cmAdapter });
@@ -7043,6 +7069,8 @@ if (op === 'spawn') {
               },
               items: {
                 StatusCounts: status.counts,
+                QuotaStatus: status.quota,
+                QuotaBucket: status.quota.buckets[0],
                 Agent: discover.agents.find((a) => a.name === "cm-lead"),
                 Schedule: schedList.schedules.find((s) => s.id === crSched.schedule.id),
                 InboxItem: inboxFull.items[0],
@@ -7691,6 +7719,131 @@ if (op === 'spawn') {
     }
 
     console.log('[test-isolated] Topology upgrades (auto-resolved caller slug for `from` + native remote `<peer>:<agent>` wake_agent schedules with outbox queuing) verified.');
+  }
+
+  // 32. Live Antigravity Quota (`agy usage --json`), 60s caching, force-refresh, snapshot fallback, `hub.status().quota` & `GET /api/status`
+  {
+    const { parseAgyUsageJson } = await import(pathToFileURL(join(ROOT, 'adapters', 'antigravity.mjs')).href);
+    const { createHttpHandler } = await import(pathToFileURL(CORE_HTTP_MJS).href);
+
+    const reset5hIso = new Date(Date.now() + 4 * 3600_000).toISOString();
+    const resetWeeklyIso = new Date(Date.now() + 36 * 3600_000).toISOString();
+    const makeMockUsagePayload = (g5h = 0.94238, gWk = 0.35069) =>
+      JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        email: 'should-never-leak@example.com',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: gWk, reset_time: resetWeeklyIso },
+                  { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: g5h, reset_time: reset5hIso },
+                ],
+              },
+              {
+                name: 'Claude and GPT models',
+                buckets: [
+                  { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1, reset_time: resetWeeklyIso },
+                  { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: reset5hIso },
+                ],
+              },
+            ],
+          },
+        },
+      });
+
+    // 32a. Direct parser check: priority ordering, rounding, exact resetAt, zero email leakage
+    const parsed = parseAgyUsageJson(makeMockUsagePayload());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.supported, true);
+    assert.equal(parsed.source, 'antigravity-cli-usage');
+    assert.equal(parsed.accountHint, null, 'Parser must never expose raw user email');
+    assert.ok(!JSON.stringify(parsed).includes('should-never-leak@example.com'), 'Raw email must never leak into normalized quota');
+    assert.deepEqual(parsed.buckets.map((b) => b.id), ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly']);
+    assert.equal(parsed.buckets[0].remainingPercent, 94.2);
+    assert.equal(parsed.buckets[0].resetAt, reset5hIso);
+    assert.equal(parsed.buckets[0].window, '5h');
+    assert.equal(parsed.buckets[0].group, 'Gemini Models');
+    assert.ok(parsed.buckets[0].resetInSeconds > 14000);
+    assert.equal(parsed.buckets[1].remainingPercent, 35.1);
+    assert.equal(parsed.buckets[1].resetAt, resetWeeklyIso);
+
+    // 32b. Adapter 60s caching, concurrent coalescing, force-refresh, atomic snapshot persistence, and hub.status() / GET /api/status wiring
+    const liveQuotaDir = join(tmpDir, 'live-quota-hub');
+    mkdirSync(liveQuotaDir, { recursive: true });
+    let usageExecCount = 0;
+    let currentG5h = 0.885;
+    const liveQuotaAdapter = createAntigravityAdapter({
+      agyBin: '/mock/bin/agy',
+      quotaCacheTtlMs: 60_000,
+      execFn: async (cmd, args) => {
+        assert.equal(cmd, '/mock/bin/agy');
+        assert.deepEqual(args, ['usage', '--json']);
+        usageExecCount += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return { ok: true, stdout: makeMockUsagePayload(currentG5h, 0.42), stderr: '' };
+      },
+    });
+
+    const qHub = createHub({ dataDir: liveQuotaDir, adapter: liveQuotaAdapter });
+    qHub.startIpcServer();
+    const qHttpSrv = createHttpServer(createHttpHandler(qHub));
+    await new Promise((r) => qHttpSrv.listen(0, '127.0.0.1', r));
+    const qHttpPort = qHttpSrv.address().port;
+    let qMcp = null;
+    try {
+      qMcp = createMcpClient({ PERSONAL_HUB_MCP_MODE: undefined }, liveQuotaDir);
+
+      // First hub.status() warms live quota via agy usage --json
+      const st1Res = await qMcp.callTool('hub_exec', { code: 'return hub.assert(await hub.status(), "st1");' });
+      assert.equal(st1Res.data.ok, true);
+      assert.equal(usageExecCount, 1);
+      assert.equal(st1Res.data.result.quota.supported, true);
+      assert.equal(st1Res.data.result.quota.buckets[0].id, 'gemini-5h');
+      assert.equal(st1Res.data.result.quota.buckets[0].remainingPercent, 88.5);
+      assert.equal(st1Res.data.result.quota.buckets[0].resetAt, reset5hIso);
+
+      // Atomic snapshot written without PII
+      const persistedSnap = join(liveQuotaDir, 'quota-snapshot.json');
+      assert.ok(existsSync(persistedSnap), 'Live quota fetch must persist clean atomic quota-snapshot.json');
+      const snapRaw = readFileSync(persistedSnap, 'utf8');
+      assert.ok(!snapRaw.includes('should-never-leak@example.com'));
+
+      // Second call within 60s TTL (via GET /api/status) hits cache with zero extra subprocess invocations
+      currentG5h = 0.771;
+      const httpCached = await (await fetch(`http://127.0.0.1:${qHttpPort}/api/status`)).json();
+      assert.equal(httpCached.ok, true);
+      assert.equal(usageExecCount, 1, 'GET /api/status within 60s TTL must hit cache');
+      assert.equal(httpCached.quota.buckets[0].remainingPercent, 88.5);
+
+      // Force-refresh via hub.status({ fresh: true }) + GET /api/quota?fresh=1 coalesces and updates
+      const [forcedMcp, forcedHttp] = await Promise.all([
+        qMcp.callTool('hub_exec', { code: 'return hub.assert(await hub.status({ fresh: true }), "stFresh");' }),
+        fetch(`http://127.0.0.1:${qHttpPort}/api/quota?fresh=1`).then((r) => r.json()),
+      ]);
+      assert.equal(forcedMcp.data.ok, true);
+      assert.equal(forcedHttp.supported, true);
+      assert.equal(usageExecCount, 2, 'Concurrent force-refresh calls must coalesce into one agy usage invocation');
+      assert.equal(forcedMcp.data.result.quota.buckets[0].remainingPercent, 77.1);
+      assert.equal(forcedHttp.buckets[0].remainingPercent, 77.1);
+
+      // Fallback when agy binary is unavailable (`agyBin: null`): cleanly reads persisted quota-snapshot.json
+      const fallbackAdapter = createAntigravityAdapter({ agyBin: null });
+      const fallbackQ = await fallbackAdapter.fetchLiveQuota({ dataDir: liveQuotaDir });
+      assert.equal(fallbackQ.supported, true, 'Missing agy binary must fall back to persisted quota-snapshot.json');
+      assert.equal(fallbackQ.buckets[0].remainingPercent, 77.1);
+      assert.equal(fallbackQ.buckets[0].resetAt, reset5hIso);
+    } finally {
+      if (qMcp) await qMcp.close().catch(() => {});
+      await new Promise((r) => qHttpSrv.close(r));
+      qHub.stop({ flush: false });
+    }
+
+    console.log('[test-isolated] Live Antigravity quota (`agy usage --json`, 60s cache, coalesced force-refresh, snapshot fallback, hub.status().quota & GET /api/status) verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

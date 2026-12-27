@@ -1,10 +1,17 @@
 // Antigravity runtime adapter: uses ConversationService HTTP+JSON (CreateConversation, UpdateConversation, GetConversation) with agentapi CLI fallback.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execCommand } from './exec.mjs';
-import { getQuotaSnapshotPath, readQuotaSnapshotFile } from './quota.mjs';
+import {
+  DEFAULT_QUOTA_STALE_MS,
+  getQuotaSnapshotPath,
+  normalizeQuotaBuckets,
+  readQuotaSnapshotFile,
+} from './quota.mjs';
+
+const DEFAULT_LIVE_QUOTA_CACHE_TTL_MS = 60 * 1000;
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const CONVERSATION_ID_FIELD_RE = /(?:^|[^\\])"conversationId"\s*:\s*"([0-9a-f-]{36})"/i;
@@ -111,6 +118,110 @@ export function hasAgyQuotaHookConfigured() {
   }
 }
 
+/**
+ * Parse official `agy usage --json` output into a normalized, PII-free Personal Hub quota object.
+ */
+export function parseAgyUsageJson(
+  stdout,
+  {
+    now = Date.now(),
+    canRefresh = true,
+    source = 'antigravity-cli-usage',
+  } = {},
+) {
+  const rawText = String(stdout || '').trim();
+  if (!rawText) {
+    return { ok: false, error: 'agy usage --json returned empty output' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return { ok: false, error: `agy usage --json returned invalid JSON: ${err.message}` };
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: false, error: 'agy usage --json returned unexpected payload' };
+  }
+  const statusStr = String(parsed.status || '').trim().toUpperCase();
+  if (statusStr && statusStr !== 'SUCCESS' && statusStr !== 'OK') {
+    return {
+      ok: false,
+      error: parsed.error || parsed.message || `agy usage returned status "${parsed.status}"`,
+    };
+  }
+
+  const data = parsed?.command?.data && typeof parsed.command.data === 'object'
+    ? parsed.command.data
+    : parsed;
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
+
+  let rawBuckets = [];
+  if (groups.length > 0) {
+    for (const grp of groups) {
+      if (!grp || typeof grp !== 'object' || !Array.isArray(grp.buckets)) continue;
+      const groupName = String(grp.name || '').trim();
+      for (const b of grp.buckets) {
+        if (!b || typeof b !== 'object') continue;
+        rawBuckets.push({
+          id: b.id,
+          window: b.window,
+          group: groupName || undefined,
+          remaining_fraction: b.remaining_fraction ?? b.remainingFraction,
+          remainingPercent: b.remainingPercent ?? b.remaining_percent,
+          remaining_amount: b.remaining_amount ?? b.remainingAmount,
+          reset_time: b.reset_time ?? b.resetTime ?? b.resetAt ?? null,
+          reset_in_seconds: b.reset_in_seconds ?? b.resetInSeconds ?? null,
+          disabled: Boolean(b.disabled),
+        });
+      }
+    }
+  } else if (data?.buckets || data?.quota) {
+    rawBuckets = data.buckets || data.quota;
+  }
+
+  const buckets = normalizeQuotaBuckets(rawBuckets, now);
+  if (!buckets.length) {
+    return { ok: false, error: 'agy usage --json returned no quota buckets' };
+  }
+
+  const planTier = String(
+    data?.planTier || data?.plan_tier || parsed?.planTier || parsed?.plan_tier || ''
+  ).trim() || null;
+
+  return {
+    ok: true,
+    supported: true,
+    source,
+    updatedAt: now,
+    stale: false,
+    canRefresh: Boolean(canRefresh),
+    planTier,
+    accountHint: null,
+    buckets,
+  };
+}
+
+function writeQuotaSnapshotAtomic(snapshotPath, quota) {
+  if (!snapshotPath || !quota?.supported || !Array.isArray(quota.buckets) || !quota.buckets.length) return;
+  try {
+    mkdirSync(dirname(snapshotPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${snapshotPath}.${process.pid}.${Date.now()}.tmp`;
+    const payload = {
+      source: quota.source || 'antigravity-cli-usage',
+      updatedAt: quota.updatedAt || Date.now(),
+      quotaUpdatedAt: quota.updatedAt || Date.now(),
+      planTier: quota.planTier || null,
+      accountHint: null,
+      buckets: quota.buckets,
+    };
+    writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
+    try { chmodSync(tmpPath, 0o600); } catch {}
+    renameSync(tmpPath, snapshotPath);
+  } catch {
+    // Best-effort snapshot persistence; never fail live quota return.
+  }
+}
+
 /** Extract the created conversation/session UUID from agentapi new-conversation output. */
 function extractSpawnSessionId(stdout, stderr) {
   const trimmed = String(stdout || '').trim();
@@ -175,12 +286,30 @@ export function createAntigravityAdapter({
   lsAddress,
   csrfToken,
   projectId: defaultProjectId,
+  agyBin: explicitAgyBin,
   quotaSnapshotPath,
   quotaStaleAfterMs,
+  quotaCacheTtlMs,
   canRefreshQuota,
   refreshQuotaFn,
 } = {}) {
   let inFlightRefresh = null;
+  let cachedLiveQuota = null;
+
+  const effectiveCacheTtlMs = (() => {
+    const raw = quotaCacheTtlMs ?? Number(process.env.PERSONAL_HUB_QUOTA_CACHE_TTL_MS);
+    return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_LIVE_QUOTA_CACHE_TTL_MS;
+  })();
+
+  const effectiveStaleAfterMs = (() => {
+    const raw = quotaStaleAfterMs ?? Number(process.env.PERSONAL_HUB_QUOTA_STALE_MS);
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTA_STALE_MS;
+  })();
+
+  const resolveAgyBin = () => {
+    if (explicitAgyBin !== undefined) return explicitAgyBin || null;
+    return resolveAgyCliBinary();
+  };
 
   const resolveConversationServiceConfig = () => {
     const addr = String(lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? '').trim();
@@ -191,10 +320,25 @@ export function createAntigravityAdapter({
   const isRefreshAvailable = () => {
     if (typeof canRefreshQuota === 'boolean') return canRefreshQuota;
     if (typeof refreshQuotaFn === 'function') return true;
-    return process.platform !== 'win32' && Boolean(resolveAgyCliBinary()) && hasAgyQuotaHookConfigured();
+    return Boolean(resolveAgyBin());
   };
 
   const resolveSnapPath = (dataDir) => quotaSnapshotPath || getQuotaSnapshotPath(dataDir);
+
+  const hydrateCachedQuota = (entry, now = Date.now()) => {
+    if (!entry?.quota?.supported) return null;
+    const q = entry.quota;
+    const updatedAt = Number(q.updatedAt || entry.fetchedAt || now);
+    const stale = effectiveStaleAfterMs > 0 && now - updatedAt > effectiveStaleAfterMs;
+    const buckets = normalizeQuotaBuckets(q.buckets, now);
+    return {
+      ...q,
+      updatedAt,
+      stale,
+      canRefresh: isRefreshAvailable(),
+      buckets,
+    };
+  };
 
   const canUseConversationService = () => {
     const { addr, token } = resolveConversationServiceConfig();
@@ -497,19 +641,39 @@ export function createAntigravityAdapter({
     },
 
     getQuota({ dataDir } = {}) {
+      const now = Date.now();
+      const cached = hydrateCachedQuota(cachedLiveQuota, now);
+      if (cached) return cached;
       const snapPath = resolveSnapPath(dataDir);
       return readQuotaSnapshotFile(snapPath, {
         source: 'antigravity-cli-statusline',
         canRefresh: isRefreshAvailable(),
         staleAfterMs: quotaStaleAfterMs,
+        now,
       });
     },
 
-    async refreshQuota({ dataDir, timeoutMs = 10000 } = {}) {
+    async fetchLiveQuota({ dataDir, force = false, timeoutMs = 15000 } = {}) {
+      const now = Date.now();
+      if (!force && cachedLiveQuota && (now - cachedLiveQuota.fetchedAt) < effectiveCacheTtlMs) {
+        const cached = hydrateCachedQuota(cachedLiveQuota, now);
+        if (cached) return cached;
+      }
+      if (!isRefreshAvailable()) {
+        return this.getQuota({ dataDir });
+      }
+      const refreshed = await this.refreshQuota({ dataDir, timeoutMs });
+      if (refreshed && refreshed.ok && refreshed.supported) {
+        return refreshed;
+      }
+      return this.getQuota({ dataDir });
+    },
+
+    async refreshQuota({ dataDir, timeoutMs = 15000 } = {}) {
       if (!isRefreshAvailable()) {
         return {
           ok: false,
-          error: 'Zero-token quota refresh requires Antigravity CLI with an enabled statusLine hook',
+          error: 'Zero-token quota refresh requires the Antigravity CLI (`agy`) binary',
         };
       }
       if (inFlightRefresh) return inFlightRefresh;
@@ -519,31 +683,62 @@ export function createAntigravityAdapter({
         if (typeof refreshQuotaFn === 'function') {
           const custom = await refreshQuotaFn({ dataDir, snapshotPath: snapPath, timeoutMs });
           if (custom && custom.ok === false) return custom;
+          if (custom && custom.supported && Array.isArray(custom.buckets) && custom.buckets.length) {
+            const fetchedAt = Date.now();
+            cachedLiveQuota = { quota: custom, fetchedAt };
+            return hydrateCachedQuota(cachedLiveQuota, fetchedAt);
+          }
           return this.getQuota({ dataDir });
         }
-        const agyBin = resolveAgyCliBinary();
+        const agyBin = resolveAgyBin();
         if (!agyBin) {
           return { ok: false, error: 'Antigravity CLI binary not found' };
         }
-        const timeoutSec = Math.max(3, Math.min(30, Math.round(timeoutMs / 1000)));
-        const env = {
-          ...process.env,
-          PERSONAL_HUB_DATA_DIR: dataDir || '',
-          HUB_AGY_BIN: agyBin,
-          HUB_QUOTA_SNAPSHOT: snapPath,
-          HUB_QUOTA_TIMEOUT_S: String(timeoutSec),
-        };
-        const res = await execFn('python3', ['-c', PTY_REFRESH_PY], {
-          timeoutMs: (timeoutSec + 6) * 1000,
-          env,
-        });
-        if (!res.ok) {
+
+        // Primary path: official zero-token `agy usage --json` subcommand (works on macOS & headless Linux).
+        const usageRes = await execFn(agyBin, ['usage', '--json'], { timeoutMs });
+        if (usageRes.ok && usageRes.stdout) {
+          const fetchedAt = Date.now();
+          const parsed = parseAgyUsageJson(usageRes.stdout, {
+            now: fetchedAt,
+            canRefresh: true,
+          });
+          if (parsed.ok) {
+            cachedLiveQuota = { quota: parsed, fetchedAt };
+            if (!quotaSnapshotPath && dataDir) {
+              writeQuotaSnapshotAtomic(snapPath, parsed);
+            }
+            return parsed;
+          }
+        }
+
+        // Legacy fallback: PTY statusLine capture for older CLI versions without `agy usage --json`.
+        if (process.platform !== 'win32' && hasAgyQuotaHookConfigured()) {
+          const timeoutSec = Math.max(3, Math.min(30, Math.round(timeoutMs / 1000)));
+          const env = {
+            ...process.env,
+            PERSONAL_HUB_DATA_DIR: dataDir || '',
+            HUB_AGY_BIN: agyBin,
+            HUB_QUOTA_SNAPSHOT: snapPath,
+            HUB_QUOTA_TIMEOUT_S: String(timeoutSec),
+          };
+          const res = await execFn('python3', ['-c', PTY_REFRESH_PY], {
+            timeoutMs: (timeoutSec + 6) * 1000,
+            env,
+          });
+          if (res.ok) {
+            return this.getQuota({ dataDir });
+          }
           return {
             ok: false,
-            error: (res.stderr || res.stdout || res.error || 'Quota refresh timed out before statusLine update').trim(),
+            error: (res.stderr || res.stdout || res.error || 'Quota refresh failed').trim(),
           };
         }
-        return this.getQuota({ dataDir });
+
+        return {
+          ok: false,
+          error: (usageRes.stderr || usageRes.stdout || usageRes.error || 'agy usage --json failed').trim(),
+        };
       };
 
       inFlightRefresh = run().finally(() => {

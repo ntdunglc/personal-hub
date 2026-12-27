@@ -2647,6 +2647,7 @@ export function createHub({
         socketPath: SOCK_PATH,
         timezone: DEFAULT_TZ,
         federation: getPublicFederationStatus(),
+        quota: ops.getQuota(),
         counts: {
           agents: agents.length,
           onlineAgents: agents.filter((a) => a.effectiveStatus === 'online' || a.effectiveStatus === 'idle' || a.effectiveStatus === 'busy').length,
@@ -2697,6 +2698,26 @@ export function createHub({
       };
     },
 
+    async getQuotaLive(params = {}) {
+      if (typeof activeAdapter.fetchLiveQuota === 'function') {
+        try {
+          const force = parseBool(params?.fresh ?? params?.refreshQuota ?? params?.force, false);
+          return await activeAdapter.fetchLiveQuota({ dataDir: DATA_DIR, force });
+        } catch {
+          return ops.getQuota();
+        }
+      }
+      return ops.getQuota();
+    },
+
+    async getStatusLive(params = {}) {
+      const quota = await ops.getQuotaLive(params);
+      return {
+        ...ops.status(),
+        quota,
+      };
+    },
+
     async refreshQuota() {
       if (typeof activeAdapter.refreshQuota !== 'function') {
         return { ok: false, error: `Adapter "${activeAdapter.name}" does not support quota refresh` };
@@ -2713,6 +2734,9 @@ export function createHub({
     },
 
     getState() {
+      if (typeof activeAdapter.fetchLiveQuota === 'function') {
+        activeAdapter.fetchLiveQuota({ dataDir: DATA_DIR }).catch(() => {});
+      }
       const inboxAll = state.notifications.filter((n) => isInboxKind(n.kind));
       const protectedInbox = inboxAll.filter(isProtectedInboxItem);
       const readInbox = inboxAll.filter((n) => !isProtectedInboxItem(n));
@@ -5404,7 +5428,11 @@ export function createHub({
             res.end(JSON.stringify({ ok: false, error: `Unknown op "${op}"` }));
             return;
           }
-          const result = await ops[op](params || {});
+          const result = op === 'status'
+            ? await ops.getStatusLive(params || {})
+            : (op === 'getQuota'
+                ? await ops.getQuotaLive(params || {})
+                : await ops[op](params || {}));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (e) {
@@ -5482,6 +5510,9 @@ export function createHub({
   function startScheduler({ initialDelayMs = 3000 } = {}) {
     watcherManager.syncSchedules(state.schedules);
     startFederation().catch(() => {});
+    if (typeof activeAdapter.fetchLiveQuota === 'function') {
+      activeAdapter.fetchLiveQuota({ dataDir: DATA_DIR }).catch(() => {});
+    }
     if (!tickTimerRef) {
       tickTimerRef = setInterval(() => {
         schedulerTick().catch((e) => addLog(`Scheduler tick error: ${e.message}`));

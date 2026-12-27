@@ -67,7 +67,7 @@ export function normalizeQuotaBuckets(rawQuota, now = Date.now()) {
       }
     }
 
-    buckets.push({
+    const bucket = {
       id,
       label: String(val.label || '').trim() || formatBucketLabel(id),
       remainingFraction,
@@ -76,7 +76,12 @@ export function normalizeQuotaBuckets(rawQuota, now = Date.now()) {
       resetAt,
       resetInSeconds,
       disabled: Boolean(val.disabled),
-    });
+    };
+    const windowVal = String(val.window || '').trim();
+    if (windowVal) bucket.window = windowVal;
+    const groupVal = String(val.group || '').trim();
+    if (groupVal) bucket.group = groupVal;
+    buckets.push(bucket);
   }
 
   buckets.sort((a, b) => {

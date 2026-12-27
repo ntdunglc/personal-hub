@@ -19,7 +19,7 @@ Use `hub_exec({ code, timeoutMs? })` for both single calls and multi-step workfl
 env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>
 hub.assert(res, label?)                     // throws Error if !res?.ok, else returns res
 hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env")
-hub.status()                                // -> { ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation }
+hub.status(opts?)                           // -> { ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation, quota: { ok, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: [{ id, label, remainingFraction, remainingPercent, resetAt, resetInSeconds, window?, group? }] } } (pass { fresh: true } to bypass 60s quota cache)
 hub.agents.discover(filter?)                // -> { ok, count, total, agents, peerErrors? } (supports includeHidden, subscription, includePeers, fresh, etc.)
 hub.agents.register(opts)                   // -> { ok, agent } (supports discoverable, runtime, metadata, etc.; auto-fills conversationId/projectId from env)
 hub.agents.unregister(name, opts?)          // -> { ok, removed, removedSchedules, archived? }

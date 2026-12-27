@@ -17,7 +17,7 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   'env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>',
   'hub.assert<T extends { ok: boolean; error?: string }>(res: T, label?: string): T // throws Error if !res?.ok',
   'hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env"): HelpDoc',
-  'hub.status(): Promise<{ ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation }>',
+  'hub.status(opts?: { fresh?: boolean }): Promise<{ ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation, quota: QuotaStatus }>',
   'hub.agents.discover(filter?: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, subscription?, query?, includeHidden?, includePeers?, peer?, fresh?, compact?, limit?, offset? }): Promise<{ ok, count, total, agents: Agent[], peerErrors? }>',
   'hub.agents.register(opts: { name, conversationId?, sessionId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, projectId?, homeDir?, discoverable?, runtime?, status?, ttlMinutes?, metadata? }): Promise<{ ok, agent }>',
   'hub.agents.unregister(name: string, opts?: { archive?, cleanupSchedules? }): Promise<{ ok, removed, removedSchedules, sessionId?, archived?, archiveResult?, archiveError? }>',
@@ -59,7 +59,7 @@ export const HUB_HELP_TOPICS = {
       'hub.help(topic?)': 'Returns SDK docs and item shapes for all namespaces or a specific topic.',
     },
     returnShapes: {
-      'hub.status()': '{ ok, running, adapter, availableRuntimes, counts: StatusCounts, federation }',
+      'hub.status()': '{ ok, running, adapter, availableRuntimes, counts: StatusCounts, federation, quota: QuotaStatus }',
       'hub.agents.discover()': '{ ok, count, total, agents: Agent[], peerErrors? }',
       'hub.schedules.list()': '{ ok, count, schedules: Schedule[] }',
       'hub.inbox.list()': '{ ok, unreadCount, total, items: InboxItem[] }',
@@ -75,6 +75,8 @@ export const HUB_HELP_TOPICS = {
     },
     itemShapes: {
       StatusCounts: '{ agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }',
+      QuotaStatus: '{ ok, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: QuotaBucket[] }',
+      QuotaBucket: '{ id, label, remainingFraction, remainingPercent, remainingAmount, resetAt, resetInSeconds, disabled, window?, group? }',
     },
   },
   agents: {
@@ -326,7 +328,7 @@ const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
   const hub = Object.freeze({
     assert: assertOk,
     help,
-    status: async () => rpc('status', {}),
+    status: async (opts) => rpc('status', opts || {}),
     agents: Object.freeze({
       discover: async (filter) => rpc('discoverAgents', filter || {}),
       register: async (opts) => rpc('registerAgent', opts || {}),
