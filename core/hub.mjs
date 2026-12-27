@@ -3933,7 +3933,12 @@ export function createHub({
       const title = String(params.title || 'Personal Hub').trim();
       const subtitle = String(params.subtitle || '').trim();
       const sound = params.sound === undefined ? 'Glass' : String(params.sound);
-      const from = resolveCallerFrom(params);
+      let replyTo = String(params.replyTo || '').trim().replace(/^@+/, '');
+      const resolvedReplyTarget = replyTo ? resolveAgentTarget(replyTo) : null;
+      const replyFromFallback = resolvedReplyTarget && !resolvedReplyTarget.unregistered
+        ? resolvedReplyTarget.name
+        : replyTo;
+      const from = resolveCallerFrom(params, replyFromFallback || 'personal-hub');
       const rawItems = Array.isArray(params.items) ? params.items : [];
       const items = rawItems
         .filter((item) => item && typeof item === 'object')
@@ -3950,7 +3955,6 @@ export function createHub({
       }
       if (!message) return { ok: false, error: 'message (or non-empty items) is required' };
 
-      let replyTo = String(params.replyTo || '').trim().replace(/^@+/, '');
       if (!replyTo) {
         const resolvedFrom = resolveAgentTarget(from);
         if (resolvedFrom) {

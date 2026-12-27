@@ -7526,11 +7526,41 @@ if (op === 'spawn') {
             title: "Unregistered Caller",
             message: "Falls back to personal-hub",
           }), "unreg-send");
-          return { from: res.notification.from };
+          const notifWithReplyTo = hub.assert(await hub.notifyUser({
+            title: "Shared MCP Notify With ReplyTo",
+            message: "Should fall back from -> replyTo when callerConversationId does not match",
+            replyTo: "@peer-target",
+            macos: false,
+          }), "notif-replyto");
+          const notifExplicitFrom = hub.assert(await hub.notifyUser({
+            title: "Shared MCP Notify With Explicit From",
+            message: "Explicit from must beat replyTo",
+            from: "explicit-sender",
+            replyTo: "peer-target",
+            macos: false,
+          }), "notif-explicit-from");
+          const notifBare = hub.assert(await hub.notifyUser({
+            title: "Bare Notify",
+            message: "No from, no replyTo, unregistered caller",
+            macos: false,
+          }), "notif-bare");
+          return {
+            from: res.notification.from,
+            replyToFrom: notifWithReplyTo.notification.from,
+            replyToField: notifWithReplyTo.notification.replyTo,
+            explicitFrom: notifExplicitFrom.notification.from,
+            explicitReplyTo: notifExplicitFrom.notification.replyTo,
+            bareFrom: notifBare.notification.from,
+          };
         `,
       });
       assert.equal(unregExec.data.ok, true);
       assert.equal(unregExec.data.result.from, 'personal-hub', 'Unregistered caller must fall back to "personal-hub"');
+      assert.equal(unregExec.data.result.replyToFrom, 'peer-target', 'notifyUser omitting from without matching caller must fall back to replyTo');
+      assert.equal(unregExec.data.result.replyToField, 'peer-target');
+      assert.equal(unregExec.data.result.explicitFrom, 'explicit-sender', 'notifyUser explicit from must be preserved over replyTo');
+      assert.equal(unregExec.data.result.explicitReplyTo, 'peer-target');
+      assert.equal(unregExec.data.result.bareFrom, 'personal-hub', 'notifyUser without from, replyTo, or registered caller must fall back to personal-hub');
     } finally {
       if (regMcp) await regMcp.close().catch(() => {});
       if (unregMcp) await unregMcp.close().catch(() => {});
