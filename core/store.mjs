@@ -467,6 +467,7 @@ const SCHEMA_SQL = `
     remote_node_name TEXT,
     last_seen_at INTEGER,
     last_error TEXT,
+    quota_json TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
@@ -549,6 +550,11 @@ export function createStore({
 
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA_SQL);
+  try {
+    db.exec('ALTER TABLE peers ADD COLUMN quota_json TEXT');
+  } catch {
+    // Column already exists on fresh or already-migrated databases
+  }
   enforceDbPermissions(dbPath);
 
   let closed = false;
@@ -592,18 +598,18 @@ export function createStore({
   const stmtDeleteSchedule = db.prepare('DELETE FROM schedules WHERE id = ?');
 
   const stmtAllPeers = db.prepare(`
-    SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at
+    SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, quota_json, created_at, updated_at
     FROM peers
     ORDER BY name ASC
   `);
   const stmtGetPeer = db.prepare(`
-    SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at
+    SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, quota_json, created_at, updated_at
     FROM peers
     WHERE name = ?
   `);
   const stmtUpsertPeer = db.prepare(`
-    INSERT INTO peers (name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO peers (name, url, token, enabled, remote_node_name, last_seen_at, last_error, quota_json, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET
       url = excluded.url,
       token = excluded.token,
@@ -611,6 +617,7 @@ export function createStore({
       remote_node_name = excluded.remote_node_name,
       last_seen_at = excluded.last_seen_at,
       last_error = excluded.last_error,
+      quota_json = excluded.quota_json,
       updated_at = excluded.updated_at
   `);
   const stmtDeletePeer = db.prepare('DELETE FROM peers WHERE name = ?');
@@ -849,6 +856,7 @@ export function createStore({
       remoteNodeName: row.remote_node_name ? String(row.remote_node_name) : '',
       lastSeenAt: row.last_seen_at !== null && row.last_seen_at !== undefined ? Number(row.last_seen_at) : null,
       lastError: row.last_error ? String(row.last_error) : null,
+      quota: row.quota_json ? safeJsonParse(row.quota_json, null) : null,
       createdAt: Number(row.created_at) || 0,
       updatedAt: Number(row.updated_at) || 0,
     };
@@ -1141,6 +1149,7 @@ export function createStore({
         peer.remoteNodeName ? String(peer.remoteNodeName) : null,
         peer.lastSeenAt !== null && peer.lastSeenAt !== undefined ? Number(peer.lastSeenAt) : null,
         peer.lastError ? String(peer.lastError) : null,
+        peer.quota && typeof peer.quota === 'object' ? JSON.stringify(peer.quota) : null,
         Number(peer.createdAt) || now,
         Number(peer.updatedAt) || now
       );
@@ -1453,7 +1462,7 @@ export function readStoreSnapshot(dataDir) {
 
       const peers = [];
       try {
-        for (const row of db.prepare('SELECT name, url, token, enabled, remote_node_name, last_seen_at, last_error, created_at, updated_at FROM peers ORDER BY name ASC').all()) {
+        for (const row of db.prepare('SELECT * FROM peers ORDER BY name ASC').all()) {
           peers.push({
             name: String(row.name),
             url: String(row.url),
@@ -1462,6 +1471,7 @@ export function readStoreSnapshot(dataDir) {
             remoteNodeName: row.remote_node_name ? String(row.remote_node_name) : '',
             lastSeenAt: row.last_seen_at !== null && row.last_seen_at !== undefined ? Number(row.last_seen_at) : null,
             lastError: row.last_error ? String(row.last_error) : null,
+            quota: row.quota_json ? safeJsonParse(row.quota_json, null) : null,
             createdAt: Number(row.created_at) || 0,
             updatedAt: Number(row.updated_at) || 0,
           });

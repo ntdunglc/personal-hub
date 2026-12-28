@@ -16,8 +16,9 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   '```ts',
   'env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>',
   'hub.assert<T extends { ok: boolean; error?: string }>(res: T, label?: string): T // throws Error if !res?.ok',
-  'hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env"): HelpDoc',
-  'hub.status(opts?: { fresh?: boolean }): Promise<{ ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation, quota: QuotaStatus }>',
+  'hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"quota"|"events"|"notifyUser"|"env"): HelpDoc',
+  'hub.status(opts?: { fresh?: boolean }): Promise<{ ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation, quota: QuotaStatus, peers: Peer[] }>',
+  'hub.quota(opts?: { includePeers?: boolean, fresh?: boolean }): Promise<{ ok, nodeName, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: QuotaBucket[], peers?: PeerQuota[] }>',
   'hub.agents.discover(filter?: { agentType?, reportsTo?, capability?, workspace?, projectId?, tag?, status?, subscription?, query?, includeHidden?, includePeers?, peer?, fresh?, compact?, limit?, offset? }): Promise<{ ok, count, total, agents: Agent[], peerErrors? }>',
   'hub.agents.register(opts: { name, conversationId?, sessionId?, agentType?, reportsTo?, role?, description?, capabilities?, tags?, subscriptions?, workspace?, projectId?, homeDir?, discoverable?, runtime?, status?, ttlMinutes?, metadata? }): Promise<{ ok, agent }>',
   'hub.agents.unregister(name: string, opts?: { archive?, cleanupSchedules? }): Promise<{ ok, removed, removedSchedules, sessionId?, archived?, archiveResult?, archiveError? }>',
@@ -37,8 +38,8 @@ export const HUB_EXEC_SDK_SIGNATURE = [
   'hub.memory.search(query: string | { query, agent?, dirs?, limit?, full? }, opts?: { agent?, dirs?, limit?, full? }): Promise<{ ok, mode, query, ftsQuery, fallbackOr, count, total, results: MemoryHit[], sync }>',
   'hub.memory.outline(opts?: { agent?, path?, dirs? }): Promise<{ ok, mode, fileCount, sectionCount, files: OutlineFile[], sync }> // path matches relPath, absPath, or basename',
   'hub.memory.stats(opts?: { agent?, dirs?, oversizedLines? }): Promise<{ ok, mode, dbPath, totalFiles, totalSections, totalLines, totalBytes, byAgent, files: StatsFile[], advisories, sync }>',
-  'hub.peers.list(): Promise<{ ok, count, federation, peers: Peer[] }>',
-  'hub.peers.status(): Promise<{ ok, federation, peers: Peer[] }>',
+  'hub.peers.list(opts?: { fresh?: boolean }): Promise<{ ok, count, federation, peers: Peer[] }>',
+  'hub.peers.status(opts?: { fresh?: boolean }): Promise<{ ok, federation, peers: Peer[] }>',
   'hub.peers.ping(name?: string): Promise<{ ok, count, results: PingResult[] }>',
   'hub.peers.outbox(filter?: { peer?, status?, limit? }): Promise<{ ok, queuedCount, queuedByPeer, count, items: OutboxItem[] }>',
   'hub.peers.flush(peer?: string): Promise<{ ok, attempted, delivered, expired, failed, remaining, peers }>',
@@ -52,14 +53,15 @@ export const HUB_HELP_TOPICS = {
   overview: {
     summary: 'Personal Hub Code Mode (`hub_exec`) runs async JS in an isolated VM against local Personal Hub IPC. Always unwrap response keys (e.g. `(await hub.agents.discover()).agents`).',
     errorContract: 'SDK methods return `{ ok: false, error }` instead of throwing. Use `hub.assert(res, label?)` to throw on failure and return `res` on success.',
-    namespaces: ['status', 'agents', 'sessions', 'schedules', 'inbox', 'memory', 'peers', 'events', 'notifyUser', 'env'],
+    namespaces: ['status', 'quota', 'agents', 'sessions', 'schedules', 'inbox', 'memory', 'peers', 'events', 'notifyUser', 'env'],
     tip: 'Call hub.help("<namespace>") for exact method signatures, inner item shapes, and copy-pasteable recipes.',
     helpers: {
       'hub.assert(res, label?)': 'Throws Error(label ? `${label}: ${res.error}` : res.error) if !res || res.ok === false; otherwise returns res.',
       'hub.help(topic?)': 'Returns SDK docs and item shapes for all namespaces or a specific topic.',
     },
     returnShapes: {
-      'hub.status()': '{ ok, running, adapter, availableRuntimes, counts: StatusCounts, federation, quota: QuotaStatus }',
+      'hub.status()': '{ ok, running, adapter, availableRuntimes, counts: StatusCounts, federation, quota: QuotaStatus, peers: Peer[] }',
+      'hub.quota()': '{ ok, nodeName, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: QuotaBucket[], peers?: PeerQuota[] }',
       'hub.agents.discover()': '{ ok, count, total, agents: Agent[], peerErrors? }',
       'hub.schedules.list()': '{ ok, count, schedules: Schedule[] }',
       'hub.inbox.list()': '{ ok, unreadCount, total, items: InboxItem[] }',
@@ -140,19 +142,28 @@ export const HUB_HELP_TOPICS = {
   },
   peers: {
     methods: {
-      'hub.peers.list()': 'Returns { ok, count, federation, peers: Peer[] }.',
-      'hub.peers.status()': 'Returns { ok, federation, peers: Peer[] }.',
-      'hub.peers.ping(name?)': 'Ping one or all enabled peers. Returns { ok, count, results: PingResult[] }.',
+      'hub.peers.list(opts?)': 'Optional { fresh?: boolean } to live-ping enabled peers before listing. Returns { ok, count, federation, peers: Peer[] } (each Peer includes cached `quota`).',
+      'hub.peers.status(opts?)': 'Optional { fresh?: boolean }. Returns { ok, federation, peers: Peer[] }.',
+      'hub.peers.ping(name?)': 'Ping one or all enabled peers and refresh cached `peer.quota`. Returns { ok, count, results: PingResult[] }.',
       'hub.peers.outbox(filter?)': 'Filter: { peer?, status?, limit? }. Returns { ok, queuedCount, queuedByPeer, count, items: OutboxItem[] }.',
       'hub.peers.flush(peer?)': 'Force immediate FIFO retry for one or all peers. Returns { ok, attempted, delivered, expired, failed, remaining, peers }.',
       'hub.peers.sendFile(opts)': 'Stream local file to peer. Opts: { peer, sourcePath, filename?, targetAgent?, threadId?, title?, message?, from? }. Returns { ok, transferId, bytes, sha256, remotePath }.',
     },
     itemShapes: {
-      Peer: '{ name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount }',
-      PingResult: '{ name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, error? }',
+      Peer: '{ name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount, quota }',
+      PingResult: '{ name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, quota?, error? }',
       OutboxItem: '{ deliveryId, peerName, targetAgent, fromAgent, kind, title, threadId, status, attempts, lastError, createdAt, nextRetryAt, expiresAt, deliveredAt }',
     },
-    example: 'const [p, ping] = await Promise.all([hub.peers.list(), hub.peers.ping()]); return { peers: p.peers.map(x => ({ name: x.name, queued: x.queuedCount })), ping: ping.results };',
+    example: 'const [p, ping] = await Promise.all([hub.peers.list(), hub.peers.ping()]); return { peers: p.peers.map(x => ({ name: x.name, queued: x.queuedCount, quota: x.quota?.buckets })), ping: ping.results };',
+  },
+  quota: {
+    methods: {
+      'hub.quota(opts?)': 'Fetch local 60s-cached live quota, optionally including all paired peers. Opts: { includePeers?: boolean, fresh?: boolean }. Returns { ok, nodeName, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: QuotaBucket[], peers?: PeerQuota[] }.',
+    },
+    itemShapes: {
+      PeerQuota: '{ name, remoteNodeName, enabled, lastSeenAt, lastError, quota }',
+    },
+    example: 'return hub.assert(await hub.quota({ includePeers: true }));',
   },
   events: {
     methods: {
@@ -193,6 +204,7 @@ export function getHubHelp(topic) {
     peer: 'peers',
     peers: 'peers',
     outbox: 'peers',
+    quota: 'quota',
     event: 'events',
     events: 'events',
     notify: 'notifyUser',
@@ -221,6 +233,7 @@ const CALLER_ATTRIBUTED_OPS = new Set([
 
 const ALLOWED_BRIDGE_OPS = new Set([
   'status',
+  'getQuota',
   'discoverAgents',
   'registerAgent',
   'unregisterAgent',
@@ -329,6 +342,7 @@ const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
     assert: assertOk,
     help,
     status: async (opts) => rpc('status', opts || {}),
+    quota: async (opts) => rpc('getQuota', opts || {}),
     agents: Object.freeze({
       discover: async (filter) => rpc('discoverAgents', filter || {}),
       register: async (opts) => rpc('registerAgent', opts || {}),
@@ -449,8 +463,8 @@ const VM_BOOTSTRAP_SRC = `(function(__bridge, __envJson, __helpJson) {
       stats: async (opts) => rpc('memorySearch', Object.assign({}, opts || {}, { mode: 'stats' })),
     }),
     peers: Object.freeze({
-      list: async () => rpc('peers', { op: 'list' }),
-      status: async () => rpc('peers', { op: 'status' }),
+      list: async (opts) => rpc('peers', Object.assign({}, opts || {}, { op: 'list' })),
+      status: async (opts) => rpc('peers', Object.assign({}, opts || {}, { op: 'status' })),
       ping: async (name) => rpc('peers', name ? { op: 'ping', name } : { op: 'ping' }),
       outbox: async (filter) => rpc('listOutbox', filter || {}),
       flush: async (peerOrOpts) => {

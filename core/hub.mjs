@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import { createAdapter, createAdapterRegistry, normalizeRuntimeName } from '../adapters/index.mjs';
 import { execCommand } from '../adapters/exec.mjs';
+import { DEFAULT_QUOTA_STALE_MS, normalizeQuotaBuckets } from '../adapters/quota.mjs';
 import {
   computeNextCronRun,
   getZonedParts,
@@ -975,6 +976,42 @@ export function createHub({
     return { enabled, host, port, nodeName, token, discoveryEnabled, discoveryPort };
   }
 
+  function sanitizeQuotaForFederation(q, now = Date.now()) {
+    if (!q || typeof q !== 'object') return null;
+    const rawBuckets = Array.isArray(q.buckets) ? q.buckets : (q.quota || []);
+    const buckets = normalizeQuotaBuckets(rawBuckets, now);
+    const supported = Boolean(q.supported && buckets.length > 0);
+    const updatedAt = Number.isFinite(Number(q.updatedAt)) && Number(q.updatedAt) > 0
+      ? Number(q.updatedAt)
+      : null;
+    const staleAfterMs = Number(process.env.PERSONAL_HUB_QUOTA_STALE_MS) || DEFAULT_QUOTA_STALE_MS;
+    const stale = supported && updatedAt !== null && staleAfterMs > 0
+      ? (now - updatedAt > staleAfterMs)
+      : Boolean(q.stale);
+    return {
+      ok: true,
+      supported,
+      source: String(q.source || 'none'),
+      updatedAt: supported ? updatedAt : null,
+      stale,
+      planTier: q.planTier ? String(q.planTier) : null,
+      accountHint: null,
+      buckets: supported ? buckets : [],
+    };
+  }
+
+  function applyPeerInfoUpdate(peer, infoData, now = Date.now()) {
+    peer.lastSeenAt = now;
+    peer.lastError = null;
+    if (infoData?.nodeName) peer.remoteNodeName = sanitizeNodeName(infoData.nodeName);
+    if (infoData?.quota && typeof infoData.quota === 'object') {
+      peer.quota = sanitizeQuotaForFederation(infoData.quota, now);
+    }
+    peer.updatedAt = now;
+    store.upsertPeer(peer);
+    return peer;
+  }
+
   function sanitizePeerPublic(peer) {
     if (!peer) return null;
     return {
@@ -986,6 +1023,7 @@ export function createHub({
       lastSeenAt: peer.lastSeenAt ?? null,
       lastError: peer.lastError || null,
       queuedCount: store.countQueuedOutboxForPeer(peer.name),
+      quota: peer.quota ? sanitizeQuotaForFederation(peer.quota) : null,
       createdAt: peer.createdAt || 0,
       updatedAt: peer.updatedAt || 0,
     };
@@ -1386,14 +1424,10 @@ export function createHub({
     if (!enabledPeers.length) return { ok: true, pinged: 0, results: [] };
 
     const pingOne = async (peer) => {
-      const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
+      const info = await fetchPeerInfo(peer, { timeoutMs: 5000, fromNode: cfg.nodeName });
       const now = Date.now();
       if (info.ok && info.data?.ok !== false) {
-        peer.lastSeenAt = now;
-        peer.lastError = null;
-        if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
-        peer.updatedAt = now;
-        store.upsertPeer(peer);
+        applyPeerInfoUpdate(peer, info.data, now);
         triggerPeerOutboxFlushAsync(peer.name);
         return { name: peer.name, ok: true, latencyMs: info.latencyMs };
       }
@@ -1447,7 +1481,7 @@ export function createHub({
     peerDiscoveryCache.delete(slug);
   }
 
-  function upsertPeerState({ name, url, token, enabled = true, remoteNodeName = '', lastSeenAt = null, lastError = null }) {
+  function upsertPeerState({ name, url, token, enabled = true, remoteNodeName = '', lastSeenAt = null, lastError = null, quota = undefined }) {
     const slug = sanitizePeerSlug(name);
     const now = Date.now();
     const existingIdx = state.peers.findIndex((p) => sanitizePeerSlug(p.name) === slug);
@@ -1460,6 +1494,7 @@ export function createHub({
       remoteNodeName: remoteNodeName || prev?.remoteNodeName || '',
       lastSeenAt: lastSeenAt ?? prev?.lastSeenAt ?? null,
       lastError,
+      quota: quota !== undefined ? (quota ? sanitizeQuotaForFederation(quota, now) : null) : (prev?.quota ?? null),
       createdAt: prev?.createdAt || now,
       updatedAt: now,
     };
@@ -2051,14 +2086,20 @@ export function createHub({
 
   const federationServer = createFederationServer({
     getConfig: getEffectiveFederationConfig,
-    getInfo: () => {
+    getInfo: async ({ includeQuota = true } = {}) => {
       const cfg = getEffectiveFederationConfig();
       const discoverableCount = Object.values(state.agents).filter((a) => a.discoverable !== false).length;
+      let quota;
+      if (includeQuota) {
+        const liveQ = await ops.getQuotaLive({ fresh: false, includePeers: false });
+        quota = sanitizeQuotaForFederation(liveQ);
+      }
       return {
         nodeName: cfg.nodeName,
         version: HUB_PKG_VERSION,
         agentCount: discoverableCount,
         totalAgents: Object.keys(state.agents).length,
+        ...(includeQuota ? { quota } : {}),
       };
     },
     getDiscoverableAgents: getDiscoverableAgentsSummary,
@@ -2648,6 +2689,7 @@ export function createHub({
         timezone: DEFAULT_TZ,
         federation: getPublicFederationStatus(),
         quota: ops.getQuota(),
+        peers: state.peers.map(sanitizePeerPublic),
         counts: {
           agents: agents.length,
           onlineAgents: agents.filter((a) => a.effectiveStatus === 'online' || a.effectiveStatus === 'idle' || a.effectiveStatus === 'busy').length,
@@ -2699,19 +2741,65 @@ export function createHub({
     },
 
     async getQuotaLive(params = {}) {
+      const force = parseBool(params?.fresh ?? params?.refreshQuota ?? params?.force, false);
+      const includePeers = parseBool(params?.includePeers, false);
+      let localQuota;
       if (typeof activeAdapter.fetchLiveQuota === 'function') {
         try {
-          const force = parseBool(params?.fresh ?? params?.refreshQuota ?? params?.force, false);
-          return await activeAdapter.fetchLiveQuota({ dataDir: DATA_DIR, force });
+          localQuota = await activeAdapter.fetchLiveQuota({ dataDir: DATA_DIR, force });
         } catch {
-          return ops.getQuota();
+          localQuota = ops.getQuota();
         }
+      } else {
+        localQuota = ops.getQuota();
       }
-      return ops.getQuota();
+      const cfg = getEffectiveFederationConfig();
+      if (!includePeers) {
+        return { ...localQuota, nodeName: cfg.nodeName };
+      }
+
+      const enabledPeers = state.peers.filter((p) => p.enabled !== false);
+      const peersToRefresh = force
+        ? enabledPeers
+        : enabledPeers.filter((p) => !p.quota);
+      if (peersToRefresh.length > 0) {
+        await runWithConcurrency(peersToRefresh, BOUNDED_CONCURRENCY, async (peer) => {
+          const info = await fetchPeerInfo(peer, { timeoutMs: 5000, fromNode: cfg.nodeName });
+          const now = Date.now();
+          if (info.ok && info.data?.ok !== false) {
+            applyPeerInfoUpdate(peer, info.data, now);
+            triggerPeerOutboxFlushAsync(peer.name);
+          } else {
+            peer.lastError = info.error || 'Unreachable';
+            peer.updatedAt = now;
+            store.upsertPeer(peer);
+          }
+        });
+      }
+
+      const peerQuotas = state.peers.map((p) => {
+        const pub = sanitizePeerPublic(p);
+        return {
+          name: pub.name,
+          remoteNodeName: pub.remoteNodeName,
+          enabled: pub.enabled,
+          lastSeenAt: pub.lastSeenAt,
+          lastError: pub.lastError,
+          quota: pub.quota,
+        };
+      });
+      return {
+        ...localQuota,
+        nodeName: cfg.nodeName,
+        peers: peerQuotas,
+      };
     },
 
     async getStatusLive(params = {}) {
-      const quota = await ops.getQuotaLive(params);
+      const quota = await ops.getQuotaLive({
+        fresh: params?.fresh ?? params?.refreshQuota ?? params?.force,
+        includePeers: false,
+      });
       return {
         ...ops.status(),
         quota,
@@ -4896,14 +4984,30 @@ export function createHub({
 
     async peers(params = {}) {
       const op = String(params.op || 'list').trim().toLowerCase();
-      if (op === 'status') {
-        return {
-          ok: true,
-          federation: getPublicFederationStatus(),
-          peers: state.peers.map(sanitizePeerPublic),
-        };
-      }
-      if (op === 'list') {
+      if (op === 'status' || op === 'list') {
+        if (parseBool(params.fresh, false)) {
+          const cfg = getEffectiveFederationConfig();
+          const enabledPeers = state.peers.filter((p) => p.enabled !== false);
+          await runWithConcurrency(enabledPeers, BOUNDED_CONCURRENCY, async (peer) => {
+            const info = await fetchPeerInfo(peer, { timeoutMs: 5000, fromNode: cfg.nodeName });
+            const now = Date.now();
+            if (info.ok && info.data?.ok !== false) {
+              applyPeerInfoUpdate(peer, info.data, now);
+              triggerPeerOutboxFlushAsync(peer.name);
+            } else {
+              peer.lastError = info.error || 'Unreachable';
+              peer.updatedAt = now;
+              store.upsertPeer(peer);
+            }
+          });
+        }
+        if (op === 'status') {
+          return {
+            ok: true,
+            federation: getPublicFederationStatus(),
+            peers: state.peers.map(sanitizePeerPublic),
+          };
+        }
         return {
           ok: true,
           count: state.peers.length,
@@ -4931,25 +5035,24 @@ export function createHub({
         let pingRes = null;
         if (params.ping !== false) {
           const cfg = getEffectiveFederationConfig();
-          const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
+          const info = await fetchPeerInfo(peer, { timeoutMs: 5000, fromNode: cfg.nodeName });
           const pingNow = Date.now();
           if (info.ok && info.data?.ok !== false) {
-            peer.lastSeenAt = pingNow;
-            peer.lastError = null;
-            if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
+            applyPeerInfoUpdate(peer, info.data, pingNow);
             pingRes = {
               ok: true,
               latencyMs: info.latencyMs,
               remoteNodeName: peer.remoteNodeName,
               version: info.data?.version || null,
               agentCount: info.data?.agentCount ?? null,
+              quota: peer.quota ? sanitizeQuotaForFederation(peer.quota, pingNow) : null,
             };
           } else {
             peer.lastError = info.error || 'Unreachable';
+            peer.updatedAt = pingNow;
+            store.upsertPeer(peer);
             pingRes = { ok: false, latencyMs: info.latencyMs, error: peer.lastError };
           }
-          peer.updatedAt = pingNow;
-          store.upsertPeer(peer);
           if (pingRes.ok) triggerPeerOutboxFlushAsync(peer.name);
         }
         addLog(`Peer "${slug}" saved (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
@@ -4988,25 +5091,24 @@ export function createHub({
         let pingRes = null;
         if (params.ping !== false) {
           const cfg = getEffectiveFederationConfig();
-          const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
+          const info = await fetchPeerInfo(peer, { timeoutMs: 5000, fromNode: cfg.nodeName });
           const pingNow = Date.now();
           if (info.ok && info.data?.ok !== false) {
-            peer.lastSeenAt = pingNow;
-            peer.lastError = null;
-            if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
+            applyPeerInfoUpdate(peer, info.data, pingNow);
             pingRes = {
               ok: true,
               latencyMs: info.latencyMs,
               remoteNodeName: peer.remoteNodeName,
               version: info.data?.version || null,
               agentCount: info.data?.agentCount ?? null,
+              quota: peer.quota ? sanitizeQuotaForFederation(peer.quota, pingNow) : null,
             };
           } else {
             peer.lastError = info.error || 'Unreachable';
+            peer.updatedAt = pingNow;
+            store.upsertPeer(peer);
             pingRes = { ok: false, latencyMs: info.latencyMs, error: peer.lastError };
           }
-          peer.updatedAt = pingNow;
-          store.upsertPeer(peer);
           if (pingRes.ok) triggerPeerOutboxFlushAsync(peer.name);
         }
         addLog(`Peer "${peer.name}" updated (${peer.url}${pingRes ? (pingRes.ok ? ', ping ok' : ', ping failed: ' + pingRes.error) : ''})`);
@@ -5026,14 +5128,10 @@ export function createHub({
         const cfg = getEffectiveFederationConfig();
         const results = await runWithConcurrency(list, BOUNDED_CONCURRENCY, async (peer) => {
           invalidatePeerDiscoveryCache(peer.name);
-          const info = await fetchPeerInfo(peer, { timeoutMs: 3000, fromNode: cfg.nodeName });
+          const info = await fetchPeerInfo(peer, { timeoutMs: 5000, fromNode: cfg.nodeName });
           const now = Date.now();
           if (info.ok && info.data?.ok !== false) {
-            peer.lastSeenAt = now;
-            peer.lastError = null;
-            if (info.data?.nodeName) peer.remoteNodeName = sanitizeNodeName(info.data.nodeName);
-            peer.updatedAt = now;
-            store.upsertPeer(peer);
+            applyPeerInfoUpdate(peer, info.data, now);
             triggerPeerOutboxFlushAsync(peer.name);
             return {
               name: peer.name,
@@ -5044,6 +5142,7 @@ export function createHub({
               version: info.data?.version || null,
               agentCount: info.data?.agentCount ?? null,
               queuedCount: store.countQueuedOutboxForPeer(peer.name),
+              quota: peer.quota ? sanitizeQuotaForFederation(peer.quota, now) : null,
             };
           }
           peer.lastError = info.error || 'Unreachable';

@@ -1201,7 +1201,7 @@ try {
       const uiHtml = await uiHtmlRes.text();
       assert.ok(uiHtml.includes('<title>Personal Hub</title>'));
       assert.ok(uiHtml.includes('id="tab-inbox" aria-selected="true"'), 'Inbox must be the default primary tab');
-      assert.ok(uiHtml.includes('/styles.css?v=39') && uiHtml.includes('/app.js?v=39'));
+      assert.ok(uiHtml.includes('/styles.css?v=40') && uiHtml.includes('/app.js?v=40'));
       assert.ok(uiHtml.includes('data-sfilter="watcher"'), 'Schedules filter bar must expose Watcher pill');
       assert.ok(uiHtml.includes('id="row-watcher"'), 'New Schedule modal must expose watcher inputs');
       assert.ok(uiHtml.includes('id="peers-section"'), 'Agents tab must include Peer Hubs section');
@@ -4820,7 +4820,7 @@ if (op === 'spawn') {
       assert.match(appJsSrc, /addEventListener\(['"]visibilitychange['"]/, 'ui/app.js must pause/resume polling on visibilitychange');
       assert.match(appJsSrc, /document\.hidden/, 'ui/app.js must check document.hidden to pause polling');
       assert.match(appJsSrc, /clearInterval\(/, 'ui/app.js must clear poll interval when hidden');
-      assert.match(indexHtmlSrc, /\/app\.js\?v=39/, 'ui/index.html must bump app.js cache-bust version');
+      assert.match(indexHtmlSrc, /\/app\.js\?v=40/, 'ui/index.html must bump app.js cache-bust version');
       const stylesCssSrc = readFileSync(join(ROOT, 'ui', 'styles.css'), 'utf8');
       assert.match(stylesCssSrc, /\.card-row > :first-child\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-inline-size:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/, 'card-row left column must shrink and wrap long paths');
       assert.match(stylesCssSrc, /\.card-row > \.badge\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?white-space:\s*nowrap;[\s\S]*?width:\s*max-content;/, 'card-row status pill must never shrink or overflow its border');
@@ -6939,11 +6939,36 @@ if (op === 'spawn') {
         return { required, optional, all: [...required, ...optional] };
       };
 
-      // Spin up a tiny loopback mock peer so Peer, PingResult, and OutboxItem are tested on real runtime objects
+      // Spin up a tiny loopback mock peer so Peer, PingResult, PeerQuota, and OutboxItem are tested on real runtime objects
       const shapePeerSrv = createHttpServer((req, res) => {
         if (req.url === '/api/federation/info') {
           res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
-          res.end(JSON.stringify({ ok: true, nodeName: 'shape-peer', version: '1.0.0', agentCount: 1 }));
+          res.end(JSON.stringify({
+            ok: true,
+            nodeName: 'shape-peer',
+            version: '1.0.0',
+            agentCount: 1,
+            quota: {
+              ok: true,
+              supported: true,
+              source: 'antigravity-cli-usage',
+              updatedAt: Date.now(),
+              stale: false,
+              planTier: null,
+              accountHint: null,
+              buckets: [
+                {
+                  id: 'gemini-5h',
+                  group: 'Gemini Models',
+                  label: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remainingPercent: 64.5,
+                  remainingFraction: 0.645,
+                  resetAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
+                },
+              ],
+            },
+          }));
           return;
         }
         res.writeHead(404, { 'Content-Type': 'application/json', Connection: 'close' });
@@ -7006,6 +7031,7 @@ if (op === 'spawn') {
             }), "create-shape-sched");
 
             const status = hub.assert(await hub.status(), "status");
+            const quotaAll = hub.assert(await hub.quota({ includePeers: true }), "quota");
             const discover = hub.assert(await hub.agents.discover({ includePeers: false }), "discover");
             const schedList = hub.assert(await hub.schedules.list(), "schedules.list");
             const inboxFull = hub.assert(await hub.inbox.list({ threadId: "cm-shape-thread", limit: 5 }), "inbox.list.full");
@@ -7046,6 +7072,7 @@ if (op === 'spawn') {
             return {
               returns: {
                 'hub.status()': status,
+                'hub.quota()': quotaAll,
                 'hub.agents.discover()': discover,
                 'hub.schedules.list()': schedList,
                 'hub.inbox.list()': inboxFull,
@@ -7071,6 +7098,7 @@ if (op === 'spawn') {
                 StatusCounts: status.counts,
                 QuotaStatus: status.quota,
                 QuotaBucket: status.quota.buckets[0],
+                PeerQuota: quotaAll.peers.find((p) => p.name === "shape-peer"),
                 Agent: discover.agents.find((a) => a.name === "cm-lead"),
                 Schedule: schedList.schedules.find((s) => s.id === crSched.schedule.id),
                 InboxItem: inboxFull.items[0],
@@ -7089,6 +7117,9 @@ if (op === 'spawn') {
         assert.equal(shapeRes.data.ok, true, `Shape parity hub_exec failed: ${shapeRes.data.error}`);
 
         const { returns: actualReturns, inboxCompact, inboxOne, hiddenCheck, items: actualItems } = shapeRes.data.result;
+        assert.ok(Array.isArray(actualReturns['hub.status()'].peers), 'hub.status() must expose peers array');
+        assert.equal(actualReturns['hub.status()'].peers.find((p) => p.name === 'shape-peer')?.quota?.buckets?.[0]?.remainingPercent, 64.5);
+        assert.equal(actualItems.PeerQuota?.quota?.buckets?.[0]?.remainingPercent, 64.5);
 
         // Verify hidden ephemeral agent lifecycle & unregister removedSchedules shape
         assert.equal(hiddenCheck.presentByDefault, false, 'discoverable:false agent must be omitted from default discover()');
@@ -7874,6 +7905,186 @@ if (op === 'spawn') {
     }
 
     console.log('[test-isolated] Live Antigravity quota (`agy usage --json`, 60s cache, coalesced force-refresh, snapshot fallback, hub.status().quota & GET /api/status) verified.');
+  }
+
+  // 33. Federated Per-Peer Live Quota (GET /api/federation/info, hub.quota({ includePeers: true }), SQLite persistence, zero PII leakage, HTTP GET /api/quota?includePeers=1)
+  {
+    const { createHttpHandler } = await import(pathToFileURL(CORE_HTTP_MJS).href);
+    const savedFedEnabled = process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+    const savedFedDiscovery = process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+    const savedFedHost = process.env.PERSONAL_HUB_FEDERATION_HOST;
+    const savedFedPort = process.env.PERSONAL_HUB_FEDERATION_PORT;
+    process.env.PERSONAL_HUB_FEDERATION_ENABLED = '1';
+    process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = '0';
+    process.env.PERSONAL_HUB_FEDERATION_HOST = '127.0.0.1';
+    delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+
+    const fqDirA = join(tmpDir, 'fed-quota-hub-a');
+    const fqDirB = join(tmpDir, 'fed-quota-hub-b');
+    mkdirSync(fqDirA, { recursive: true });
+    mkdirSync(fqDirB, { recursive: true });
+
+    const resetA5h = new Date(Date.now() + 3 * 3600_000).toISOString();
+    const resetAWk = new Date(Date.now() + 48 * 3600_000).toISOString();
+    const resetB5h = new Date(Date.now() + 1.5 * 3600_000).toISOString();
+    const resetBWk = new Date(Date.now() + 72 * 3600_000).toISOString();
+
+    const makePeerUsageJson = (email, g5h, gWk, r5h, rWk) =>
+      JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        email,
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: g5h, reset_time: r5h },
+                  { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: gWk, reset_time: rWk },
+                ],
+              },
+            ],
+          },
+        },
+      });
+
+    let bG5h = 0.15;
+    let bGWk = 0.91;
+    const fqAdapterA = createAntigravityAdapter({
+      agyBin: '/mock/bin/agy-a',
+      quotaCacheTtlMs: 60_000,
+      execFn: async () => ({ ok: true, stdout: makePeerUsageJson('secret-a@example.com', 0.82, 0.4, resetA5h, resetAWk), stderr: '' }),
+    });
+    const fqAdapterB = createAntigravityAdapter({
+      agyBin: '/mock/bin/agy-b',
+      quotaCacheTtlMs: 0, // always fresh on B so updates reflect immediately on peer ping/refresh
+      execFn: async () => ({ ok: true, stdout: makePeerUsageJson('secret-b@example.com', bG5h, bGWk, resetB5h, resetBWk), stderr: '' }),
+    });
+
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'fq-hub-a', '--port', '0', '--host', '127.0.0.1', '--data-dir', fqDirA, '--json']);
+    execFileSync(process.execPath, [DAEMON_MJS, 'peer', 'init', '--name', 'fq-hub-b', '--port', '0', '--host', '127.0.0.1', '--data-dir', fqDirB, '--json']);
+
+    let fqHubA = null;
+    let fqHubB = null;
+    let fqMcpA = null;
+    let fqHttpSrvA = null;
+    try {
+      fqHubA = createHub({ dataDir: fqDirA, adapter: fqAdapterA, enableWakeHello: false });
+      fqHubB = createHub({ dataDir: fqDirB, adapter: fqAdapterB, enableWakeHello: false });
+      const stA = await fqHubA.startFederation();
+      const stB = await fqHubB.startFederation();
+      assert.equal(stA.ok, true);
+      assert.equal(stB.ok, true);
+      fqHubA.startIpcServer();
+      fqHttpSrvA = createHttpServer(createHttpHandler(fqHubA));
+      await new Promise((r) => fqHttpSrvA.listen(0, '127.0.0.1', r));
+      const fqHttpPortA = fqHttpSrvA.address().port;
+
+      const urlB = `http://127.0.0.1:${stB.port}`;
+      const tokenB = fqHubB.ops.getPairInfo().token;
+
+      // Direct federation /info endpoint must include sanitized PII-free quota
+      const rawInfoRes = await fetch(`${urlB}/api/federation/info`, {
+        headers: { Authorization: `Bearer ${tokenB}` },
+      });
+      assert.equal(rawInfoRes.status, 200);
+      const rawInfoText = await rawInfoRes.text();
+      assert.ok(!rawInfoText.includes('secret-b@example.com'), 'Federation /info must never leak raw email');
+      const rawInfo = JSON.parse(rawInfoText);
+      assert.equal(rawInfo.quota?.supported, true);
+      assert.equal(rawInfo.quota?.accountHint, null);
+      assert.equal(rawInfo.quota?.buckets?.[0]?.remainingPercent, 15);
+      assert.equal(rawInfo.quota?.buckets?.[1]?.remainingPercent, 91);
+
+      // Pair A -> B with ping: false first -> cached peer.quota starts null
+      await fqHubA.ops.peers({ op: 'add', name: 'fq-hub-b', url: urlB, token: tokenB, ping: false });
+      const coldList = await fqHubA.ops.peers({ op: 'list' });
+      assert.equal(coldList.peers[0].quota, null, 'Unpinged peer should start with null cached quota');
+
+      // Code Mode hub.quota({ includePeers: true }) auto-warms cold peer and returns both hosts' distinct quotas cleanly
+      fqMcpA = createMcpClient({ PERSONAL_HUB_MCP_MODE: undefined }, fqDirA);
+      const qExec1 = await fqMcpA.callTool('hub_exec', {
+        code: `
+          const q = hub.assert(await hub.quota({ includePeers: true }), "quota-all");
+          const st = hub.assert(await hub.status(), "status");
+          return { q, st };
+        `,
+      });
+      assert.equal(qExec1.data.ok, true, `Federated hub.quota failed: ${qExec1.data.error}`);
+      const serializedQ1 = JSON.stringify(qExec1.data.result);
+      assert.ok(!serializedQ1.includes('secret-a@example.com') && !serializedQ1.includes('secret-b@example.com'), 'Zero PII leakage across federated quota');
+      assert.equal(qExec1.data.result.q.nodeName, 'fq-hub-a');
+      assert.equal(qExec1.data.result.q.buckets[0].remainingPercent, 82);
+      assert.equal(qExec1.data.result.q.buckets[1].remainingPercent, 40);
+      assert.equal(qExec1.data.result.q.buckets[0].resetAt, resetA5h);
+      assert.equal(qExec1.data.result.q.peers.length, 1);
+      assert.equal(qExec1.data.result.q.peers[0].name, 'fq-hub-b');
+      assert.equal(qExec1.data.result.q.peers[0].remoteNodeName, 'fq-hub-b');
+      assert.equal(qExec1.data.result.q.peers[0].quota.accountHint, null);
+      assert.equal(qExec1.data.result.q.peers[0].quota.buckets[0].remainingPercent, 15);
+      assert.equal(qExec1.data.result.q.peers[0].quota.buckets[0].resetAt, resetB5h);
+      assert.equal(qExec1.data.result.q.peers[0].quota.buckets[1].remainingPercent, 91);
+      assert.equal(qExec1.data.result.q.peers[0].quota.buckets[1].resetAt, resetBWk);
+      assert.equal(qExec1.data.result.st.peers[0].quota.buckets[0].remainingPercent, 15);
+
+      // Update B's quota -> hub.peers.ping refreshes PingResult.quota, Peer.quota, and hub.status().peers
+      bG5h = 0.55;
+      const qExec2 = await fqMcpA.callTool('hub_exec', {
+        code: `
+          const pinged = hub.assert(await hub.peers.ping("fq-hub-b"), "ping-b");
+          const listed = hub.assert(await hub.peers.list(), "list-b");
+          const st = hub.assert(await hub.status(), "status-2");
+          return { pinged, listed, st };
+        `,
+      });
+      assert.equal(qExec2.data.ok, true);
+      assert.equal(qExec2.data.result.pinged.results[0].quota.buckets[0].remainingPercent, 55);
+      assert.equal(qExec2.data.result.listed.peers[0].quota.buckets[0].remainingPercent, 55);
+      assert.equal(qExec2.data.result.st.peers[0].quota.buckets[0].remainingPercent, 55);
+
+      // HTTP GET /api/quota?includePeers=1 returns local + peers quota cleanly
+      const httpQuotaAll = await (await fetch(`http://127.0.0.1:${fqHttpPortA}/api/quota?includePeers=1`)).json();
+      assert.equal(httpQuotaAll.ok, true);
+      assert.equal(httpQuotaAll.nodeName, 'fq-hub-a');
+      assert.equal(httpQuotaAll.buckets[0].remainingPercent, 82);
+      assert.equal(httpQuotaAll.peers[0].name, 'fq-hub-b');
+      assert.equal(httpQuotaAll.peers[0].quota.buckets[0].remainingPercent, 55);
+
+      // Restart hub A while hub B is offline -> cached peer.quota survives SQLite restart!
+      await fqMcpA.close().catch(() => {});
+      fqMcpA = null;
+      await new Promise((r) => fqHttpSrvA.close(r));
+      fqHttpSrvA = null;
+      fqHubA.stop();
+      fqHubA = null;
+      fqHubB.stop();
+      fqHubB = null;
+
+      fqHubA = createHub({ dataDir: fqDirA, adapter: fqAdapterA, enableWakeHello: false });
+      const persistedPeers = await fqHubA.ops.peers({ op: 'list' });
+      assert.equal(persistedPeers.peers.length, 1);
+      assert.equal(persistedPeers.peers[0].quota?.supported, true, 'Cached peer.quota must survive SQLite restart');
+      assert.equal(persistedPeers.peers[0].quota?.buckets?.[0]?.remainingPercent, 55);
+      assert.equal(persistedPeers.peers[0].quota?.buckets?.[1]?.remainingPercent, 91);
+      assert.equal(persistedPeers.peers[0].quota?.accountHint, null);
+    } finally {
+      if (fqMcpA) await fqMcpA.close().catch(() => {});
+      if (fqHttpSrvA) await new Promise((r) => fqHttpSrvA.close(r));
+      if (fqHubA) fqHubA.stop();
+      if (fqHubB) fqHubB.stop();
+      if (savedFedEnabled === undefined) delete process.env.PERSONAL_HUB_FEDERATION_ENABLED;
+      else process.env.PERSONAL_HUB_FEDERATION_ENABLED = savedFedEnabled;
+      if (savedFedDiscovery === undefined) delete process.env.PERSONAL_HUB_FEDERATION_DISCOVERY;
+      else process.env.PERSONAL_HUB_FEDERATION_DISCOVERY = savedFedDiscovery;
+      if (savedFedHost === undefined) delete process.env.PERSONAL_HUB_FEDERATION_HOST;
+      else process.env.PERSONAL_HUB_FEDERATION_HOST = savedFedHost;
+      if (savedFedPort === undefined) delete process.env.PERSONAL_HUB_FEDERATION_PORT;
+      else process.env.PERSONAL_HUB_FEDERATION_PORT = savedFedPort;
+    }
+
+    console.log('[test-isolated] Federated per-peer live quota (GET /api/federation/info, hub.quota({ includePeers: true }), SQLite persistence, zero PII leakage, GET /api/quota?includePeers=1) verified.');
   }
 
   console.log('[test-isolated] ALL_ISOLATED_E2E_CHECKS_PASSED');

@@ -39,6 +39,21 @@ hub.status(opts?: { fresh?: boolean }): Promise<{
   counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply };
   federation: { enabled, listening, nodeName, port, url, peerCount, enabledPeerCount, queuedOutbox };
   quota: QuotaStatus;
+  peers: Peer[];
+}>
+
+hub.quota(opts?: { includePeers?: boolean; fresh?: boolean }): Promise<{
+  ok: boolean;
+  nodeName: string;
+  supported: boolean;
+  source: string;
+  updatedAt: number | null;
+  stale: boolean;
+  canRefresh: boolean;
+  planTier: string | null;
+  accountHint: string | null;
+  buckets: QuotaBucket[];
+  peers?: PeerQuota[];
 }>
 ```
 
@@ -236,8 +251,8 @@ hub.memory.stats(opts?: { agent?: string; dirs?: string | string[]; oversizedLin
 
 ### Peers & Federation Outbox (`hub.peers`)
 ```ts
-hub.peers.list(): Promise<{ ok: boolean; count: number; federation: FederationStatus; peers: Peer[] }>
-hub.peers.status(): Promise<{ ok: boolean; federation: FederationStatus; peers: Peer[] }>
+hub.peers.list(opts?: { fresh?: boolean }): Promise<{ ok: boolean; count: number; federation: FederationStatus; peers: Peer[] }>
+hub.peers.status(opts?: { fresh?: boolean }): Promise<{ ok: boolean; federation: FederationStatus; peers: Peer[] }>
 hub.peers.ping(name?: string): Promise<{ ok: boolean; count: number; results: PingResult[] }>
 hub.peers.outbox(filter?: { peer?: string; status?: "queued" | "delivered" | "expired" | "failed"; limit?: number }): Promise<{ ok: boolean; queuedCount: number; queuedByPeer: Record<string, number>; count: number; items: OutboxItem[] }>
 hub.peers.flush(peer?: string): Promise<{ ok: boolean; attempted: number; delivered: number; expired: number; failed: number; remaining: number; peers: unknown[] }>
@@ -266,8 +281,9 @@ MemoryHit:        { agent, relPath, absPath, heading, headingPath, level, tags, 
 OutlineFile:      { agent, relPath, absPath, lineCount, size, sections: OutlineSection[] }
 OutlineSection:   { heading, headingPath, level, tags, startLine, endLine, bytes }
 StatsFile:        { agent, relPath, absPath, lineCount, sectionCount, size }
-Peer:             { name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount }
-PingResult:       { name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, error? }
+Peer:             { name, url, tokenMasked, enabled, remoteNodeName, lastSeenAt, lastError, queuedCount, quota }
+PingResult:       { name, url, ok, latencyMs, remoteNodeName?, version?, agentCount?, queuedCount?, quota?, error? }
+PeerQuota:        { name, remoteNodeName, enabled, lastSeenAt, lastError, quota }
 OutboxItem:       { deliveryId, peerName, targetAgent, fromAgent, kind, title, threadId, status, attempts, lastError, createdAt, nextRetryAt, expiresAt, deliveredAt }
 ```
 

@@ -18,8 +18,9 @@ Use `hub_exec({ code, timeoutMs? })` for both single calls and multi-step workfl
 ```ts
 env: Readonly<{ conversationId: string; projectId: string; dataDir: string }>
 hub.assert(res, label?)                     // throws Error if !res?.ok, else returns res
-hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"events"|"notifyUser"|"env")
-hub.status(opts?)                           // -> { ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation, quota: { ok, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: [{ id, label, remainingFraction, remainingPercent, resetAt, resetInSeconds, window?, group? }] } } (pass { fresh: true } to bypass 60s quota cache)
+hub.help(topic?: "agents"|"sessions"|"schedules"|"inbox"|"memory"|"peers"|"quota"|"events"|"notifyUser"|"env")
+hub.status(opts?)                           // -> { ok, running, adapter, availableRuntimes, counts: { agents, onlineAgents, schedules, activeSchedules, watchers, runningWatchers, peers, outboxQueued, notifications, unreadNotifications, inboxMessages, unreadInbox, needsReply }, federation, quota: QuotaStatus, peers: Peer[] } (pass { fresh: true } to bypass 60s quota cache)
+hub.quota(opts?)                            // -> { ok, nodeName, supported, source, updatedAt, stale, canRefresh, planTier, accountHint, buckets: QuotaBucket[], peers?: PeerQuota[] } (pass { includePeers: true, fresh?: boolean } for per-host federated quota across local + paired peers)
 hub.agents.discover(filter?)                // -> { ok, count, total, agents, peerErrors? } (supports includeHidden, subscription, includePeers, fresh, etc.)
 hub.agents.register(opts)                   // -> { ok, agent } (supports discoverable, runtime, metadata, etc.; auto-fills conversationId/projectId from env)
 hub.agents.unregister(name, opts?)          // -> { ok, removed, removedSchedules, archived? }
@@ -38,9 +39,9 @@ hub.inbox.markRead(idOrOpts)                // -> { ok, markedCount, ids, unread
 hub.memory.search(queryOrOpts, opts?)       // -> { ok, mode, query, ftsQuery, fallbackOr, count, total, results, sync } (MemoryHit uses score; supports OR / AND / NOT)
 hub.memory.outline(opts?)                   // -> { ok, mode, fileCount, sectionCount, files, sync } (path matches relPath/absPath/basename; OutlineFile.sections)
 hub.memory.stats(opts?)                     // -> { ok, mode, dbPath, totalFiles, totalSections, totalLines, totalBytes, byAgent, files, advisories, sync }
-hub.peers.list()                            // -> { ok, count, federation, peers }
-hub.peers.status()                          // -> { ok, federation, peers }
-hub.peers.ping(name?)                       // -> { ok, count, results } (PingResult: { name, url, ok, latencyMs, version, agentCount, queuedCount })
+hub.peers.list(opts?)                       // -> { ok, count, federation, peers } (each Peer includes cached `quota`; pass { fresh: true } to ping & refresh)
+hub.peers.status(opts?)                     // -> { ok, federation, peers }
+hub.peers.ping(name?)                       // -> { ok, count, results } (PingResult: { name, url, ok, latencyMs, version, agentCount, queuedCount, quota? })
 hub.peers.outbox(filter?)                   // -> { ok, queuedCount, queuedByPeer, count, items }
 hub.peers.flush(peer?)                      // -> { ok, attempted, delivered, expired, failed, remaining, peers }
 hub.peers.sendFile(opts)                    // -> { ok, transferId, bytes, sha256, remotePath }

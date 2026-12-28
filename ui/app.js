@@ -266,6 +266,34 @@ function stopPairCountdown() {
   }
 }
 
+function compactQuotaBucketLabel(b) {
+  const id = String(b?.id || '').toLowerCase();
+  if (id === 'gemini-5h') return 'G 5h';
+  if (id === 'gemini-weekly') return 'G wk';
+  if (id === '3p-5h') return '3P 5h';
+  if (id === '3p-weekly') return '3P wk';
+  return String(b?.label || b?.id || 'Quota').slice(0, 12);
+}
+
+function renderPeerQuotaBadges(q, maxCount = 2) {
+  const buckets = Array.isArray(q?.buckets) ? q.buckets : [];
+  if (!q?.supported || !buckets.length) return '';
+  const shown = buckets.slice(0, maxCount);
+  const fullSummary = buckets.map((b) => {
+    const pct = typeof b.remainingPercent === 'number' ? `${Math.round(b.remainingPercent)}%` : '—';
+    const reset = b.resetInSeconds !== null && b.resetInSeconds !== undefined
+      ? ` (resets in ${fmtDurationSec(b.resetInSeconds)})`
+      : (b.resetAt ? ` (resets ${fmtTime(b.resetAt)})` : '');
+    return `${b.label || b.id}: ${pct}${reset}`;
+  }).join('\n');
+  return shown.map((b) => {
+    const hasPct = typeof b.remainingPercent === 'number';
+    const pct = hasPct ? `${Math.round(b.remainingPercent)}%` : '—';
+    const tone = quotaTone(b.remainingPercent, Boolean(q.stale));
+    return `<span class="badge badge-xs mono ${tone}" title="${esc(fullSummary)}">${esc(compactQuotaBucketLabel(b))} ${esc(pct)}</span>`;
+  }).join('');
+}
+
 function renderPeers() {
   const wrap = $('#peers-section');
   if (!wrap) return;
@@ -289,6 +317,7 @@ function renderPeers() {
           ? `err: ${p.lastError}`
           : (p.lastSeenAt ? `seen ${ago(p.lastSeenAt)}` : 'unverified');
         const queuedCount = Number(p.queuedCount) || 0;
+        const quotaBadges = renderPeerQuotaBadges(p.quota, 2);
         return `
           <div class="peer-row">
             <div class="peer-info">
@@ -296,6 +325,7 @@ function renderPeers() {
               <strong>${esc(p.name)}</strong>
               <span class="muted mono">${esc(p.url)}</span>
               ${p.remoteNodeName && p.remoteNodeName !== p.name ? `<span class="badge badge-xs">node:${esc(p.remoteNodeName)}</span>` : ''}
+              ${quotaBadges}
               ${queuedCount > 0 ? `<span class="badge warn badge-xs">${esc(String(queuedCount))} queued</span>` : ''}
               <span class="muted">${esc(stText)}</span>
             </div>
@@ -405,7 +435,7 @@ function renderQuota() {
   }
 
   if (bucketsEl) {
-    bucketsEl.innerHTML = buckets.map((b) => {
+    const localHtml = buckets.map((b) => {
       const hasPct = typeof b.remainingPercent === 'number';
       const pct = hasPct ? Math.max(0, Math.min(100, b.remainingPercent)) : null;
       const valText = hasPct
@@ -428,6 +458,19 @@ function renderQuota() {
           ${resetLabel ? `<div class="quota-bucket-sub muted" title="${esc(fmtTime(b.resetAt))}">${esc(resetLabel)}</div>` : ''}
         </div>`;
     }).join('');
+    const peerQuotaList = (Array.isArray(hubState.peers) ? hubState.peers : [])
+      .filter((p) => p?.quota?.supported && Array.isArray(p.quota.buckets) && p.quota.buckets.length > 0);
+    const peersHtml = peerQuotaList.length
+      ? `<div class="quota-peers-sep">
+          <div class="quota-peers-head muted">Peer Hosts</div>
+          ${peerQuotaList.map((p) => `
+            <div class="quota-peer-row">
+              <span class="quota-peer-name mono">${esc(p.name)}</span>
+              <span class="quota-peer-badges">${renderPeerQuotaBadges(p.quota, 2)}</span>
+            </div>`).join('')}
+        </div>`
+      : '';
+    bucketsEl.innerHTML = localHtml + peersHtml;
   }
 }
 
@@ -1727,6 +1770,15 @@ async function loadState(force = false) {
             buckets: (next.quota.buckets || []).map(({ resetInSeconds, ...b }) => b),
           }
         : null,
+      peers: (next.peers || []).map((p) => ({
+        ...p,
+        quota: p.quota
+          ? {
+              ...p.quota,
+              buckets: (p.quota.buckets || []).map(({ resetInSeconds, ...b }) => b),
+            }
+          : null,
+      })),
       agents: (next.agents || []).map(({ lastSeenAgoMs, ...rest }) => rest),
       schedules: next.schedules,
       notifications: next.notifications,

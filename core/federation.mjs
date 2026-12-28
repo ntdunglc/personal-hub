@@ -576,7 +576,7 @@ export function createFederationServer({
     if (isInfo) {
       stats.infoRequests += 1;
       notifyPeerActivity();
-      const info = typeof getInfo === 'function' ? getInfo() : {};
+      const info = typeof getInfo === 'function' ? await getInfo({ includeQuota: true }) : {};
       return sendJson(res, 200, { ok: true, ...info });
     }
 
@@ -584,7 +584,7 @@ export function createFederationServer({
       stats.agentsRequests += 1;
       notifyPeerActivity();
       const agents = typeof getDiscoverableAgents === 'function' ? getDiscoverableAgents() : [];
-      const info = typeof getInfo === 'function' ? getInfo() : {};
+      const info = typeof getInfo === 'function' ? await getInfo({ includeQuota: false }) : {};
       return sendJson(res, 200, {
         ok: true,
         nodeName: info.nodeName || cfg?.nodeName || defaultNodeName(),
@@ -929,7 +929,7 @@ async function peerFetchJson(url, { method = 'GET', token, body = null, timeoutM
   }
 }
 
-export function fetchPeerInfo(peer, { timeoutMs = 3000, fromNode = '' } = {}) {
+export function fetchPeerInfo(peer, { timeoutMs = 5000, fromNode = '' } = {}) {
   return peerFetchJson(`${peer.url}/api/federation/info`, {
     method: 'GET',
     token: peer.token,
